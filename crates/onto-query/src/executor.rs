@@ -13559,6 +13559,22 @@ impl QueryExecutor {
         let relation_types = Self::extract_relation_types(pattern);
         let start_pinned = Self::graph_start_is_pinned(pattern, filter);
 
+        // Every edge label must resolve to a relation class — an unknown label
+        // is a query error, not an empty match (both the JOIN and graph-store
+        // paths used to answer empty rows for misspelled/unmaterialized edges).
+        for rt in &relation_types {
+            if rt.is_empty() {
+                continue;
+            }
+            let candidates = Self::resolve_graph_class_candidates(rt);
+            if !self.graph_relation_class_exists(engine, &candidates) {
+                return Err(CoreError::InvalidArgument(format!(
+                    "GRAPH MATCH edge '{}' resolves to no relation class (materialize the edge as relation rows with source/target, or fix the label)",
+                    rt
+                )));
+            }
+        }
+
         // Routing decision
         // 1. Start vertex pinned (`d.id = X`) → graph hop from that vertex (ms-level).
         // 2. Relation cache already warm → in-memory graph match.
@@ -14025,8 +14041,9 @@ impl QueryExecutor {
         relation_label: &str,
     ) -> Result<Vec<Map<String, Value>>> {
         let mut empty = Vec::new();
-        for rel_class in Self::resolve_graph_class_candidates(relation_label) {
-            let rel_scan_plan = self.build_scan_plan(&rel_class, &None)?;
+        let candidates = Self::resolve_graph_class_candidates(relation_label);
+        for rel_class in &candidates {
+            let rel_scan_plan = self.build_scan_plan(rel_class, &None)?;
             if let QueryResult::Rows(rows) = self.execute_plan(&rel_scan_plan, engine)? {
                 if !rows.is_empty() {
                     return Ok(rows);
@@ -14034,7 +14051,33 @@ impl QueryExecutor {
                 empty = rows;
             }
         }
+        // Rows-empty is a valid answer only when the label maps to a real
+        // relation class. An unknown label is a query error — silently
+        // returning an empty match hid misspellings and unmaterialized edges
+        // behind a false "no path found".
+        if !self.graph_relation_class_exists(engine, &candidates) {
+            return Err(CoreError::InvalidArgument(format!(
+                "GRAPH MATCH edge '{}' resolves to no relation class (expected relation rows with source/target, e.g. class '{}')",
+                relation_label, relation_label
+            )));
+        }
         Ok(empty)
+    }
+
+    /// True when any candidate name is a known class: ontology-registered or
+    /// observed in the row-count cache (INSERT-registered classes).
+    fn graph_relation_class_exists(&self, engine: &LsmEngine, candidates: &[String]) -> bool {
+        let merged = self.get_merged_ontology(engine);
+        for c in candidates {
+            if merged.classes.contains_key(c) {
+                return true;
+            }
+            let cache = self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.contains_key(c) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Does this pattern need full entity rows (beyond the bound `var.id`)?
@@ -14161,7 +14204,12 @@ impl QueryExecutor {
             let target_label = target_node.and_then(|n| n.label.as_deref()).unwrap_or("");
 
             if relation_label.is_empty() {
-                continue;
+                // Unlabeled edges (`-[r]->`, `-[]->`) previously skipped
+                // silently and produced empty matches. There is no
+                // "any relation" traversal in the LSM path — say so.
+                return Err(CoreError::InvalidArgument(
+                    "GRAPH MATCH edge must declare a label: -[var:label]-> or -[label]->".to_string(),
+                ));
             }
 
             let rel_rows = self.scan_graph_relation_rows(engine, relation_label)?;
@@ -15018,7 +15066,7 @@ impl QueryExecutor {
             expr
         };
         match expr {
-            FilterExpr::Eq(col, val) => doc.get(col).is_some_and(|v| {
+            FilterExpr::Eq(col, val) => Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
                 if col == "__class__" {
                     self.class_value_matches_read(engine, v, val)
                 } else {
@@ -15027,7 +15075,7 @@ impl QueryExecutor {
             }),
             FilterExpr::Ne(col, val) => {
                 // SQL semantics: NULL != anything is NULL (falsy)
-                match doc.get(col) {
+                match Self::resolve_column_value_raw(doc, col) {
                     Some(v) => {
                         let eq = if col == "__class__" {
                             self.class_value_matches_read(engine, v, val)
@@ -15039,25 +15087,26 @@ impl QueryExecutor {
                     None => false,
                 }
             }
-            FilterExpr::Gt(col, val) => doc.get(col).is_some_and(|v| self.value_gt(v, val)),
-            FilterExpr::Lt(col, val) => doc.get(col).is_some_and(|v| self.value_lt(v, val)),
-            FilterExpr::Gte(col, val) => doc
-                .get(col)
+            FilterExpr::Gt(col, val) => {
+                Self::resolve_column_value_raw(doc, col).is_some_and(|v| self.value_gt(v, val))
+            }
+            FilterExpr::Lt(col, val) => {
+                Self::resolve_column_value_raw(doc, col).is_some_and(|v| self.value_lt(v, val))
+            }
+            FilterExpr::Gte(col, val) => Self::resolve_column_value_raw(doc, col)
                 .is_some_and(|v| self.value_gt(v, val) || self.value_matches(v, val)),
-            FilterExpr::Lte(col, val) => doc
-                .get(col)
+            FilterExpr::Lte(col, val) => Self::resolve_column_value_raw(doc, col)
                 .is_some_and(|v| self.value_lt(v, val) || self.value_matches(v, val)),
-            FilterExpr::Like(col, pattern) => doc.get(col).is_some_and(|v| {
+            FilterExpr::Like(col, pattern) => Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
                 let s = match v {
                     Value::String(s) => s.clone(),
                     _ => v.to_string(),
                 };
                 Self::like_match(&s, pattern)
             }),
-            FilterExpr::Between(col, low, high) => doc
-                .get(col)
+            FilterExpr::Between(col, low, high) => Self::resolve_column_value_raw(doc, col)
                 .is_some_and(|v| self.value_gte(v, low) && self.value_lte(v, high)),
-            FilterExpr::In(col, values) => doc.get(col).is_some_and(|v| {
+            FilterExpr::In(col, values) => Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
                 if col == "__class__" {
                     values
                         .iter()
@@ -15068,8 +15117,11 @@ impl QueryExecutor {
                         .any(|val| self.property_value_matches_read(engine, doc, col, val))
                 }
             }),
-            FilterExpr::IsNull(col) => doc.get(col).is_none_or(|v| matches!(v, Value::Null)),
-            FilterExpr::IsNotNull(col) => doc.get(col).is_some_and(|v| !matches!(v, Value::Null)),
+            FilterExpr::IsNull(col) => {
+                Self::resolve_column_value_raw(doc, col).is_none_or(|v| matches!(v, Value::Null))
+            }
+            FilterExpr::IsNotNull(col) => Self::resolve_column_value_raw(doc, col)
+                .is_some_and(|v| !matches!(v, Value::Null)),
             FilterExpr::Not(expr) => !self.eval_filter_read(engine, doc, expr),
             FilterExpr::And(left, right) => {
                 self.eval_filter_read(engine, doc, left)
@@ -15106,7 +15158,7 @@ impl QueryExecutor {
         val: &LiteralValue,
     ) -> bool {
         // 1. Direct match
-        if let Some(v) = doc.get(col) {
+        if let Some(v) = Self::resolve_column_value_raw(doc, col) {
             if self.value_matches(v, val) {
                 return true;
             }
@@ -15116,7 +15168,7 @@ impl QueryExecutor {
         let aliases = self.get_property_aliases_read(engine, col);
         for alias in &aliases {
             if alias != col {
-                if let Some(v) = doc.get(alias) {
+                if let Some(v) = Self::resolve_column_value_raw(doc, alias) {
                     if self.value_matches(v, val) {
                         return true;
                     }
@@ -18299,7 +18351,7 @@ impl QueryExecutor {
             expr
         };
         match expr {
-            FilterExpr::Eq(col, val) => doc.get(col).is_some_and(|v| {
+            FilterExpr::Eq(col, val) => Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
                 if col == "__class__" {
                     self.class_value_matches(engine, v, val)
                 } else {
@@ -18308,7 +18360,7 @@ impl QueryExecutor {
             }),
             FilterExpr::Ne(col, val) => {
                 // SQL semantics: NULL != anything is NULL (falsy)
-                match doc.get(col) {
+                match Self::resolve_column_value_raw(doc, col) {
                     Some(v) => {
                         let eq = if col == "__class__" {
                             self.class_value_matches(engine, v, val)
@@ -18320,25 +18372,26 @@ impl QueryExecutor {
                     None => false, // missing column -> NULL -> NE is false
                 }
             }
-            FilterExpr::Gt(col, val) => doc.get(col).is_some_and(|v| self.value_gt(v, val)),
-            FilterExpr::Lt(col, val) => doc.get(col).is_some_and(|v| self.value_lt(v, val)),
-            FilterExpr::Gte(col, val) => doc
-                .get(col)
+            FilterExpr::Gt(col, val) => {
+                Self::resolve_column_value_raw(doc, col).is_some_and(|v| self.value_gt(v, val))
+            }
+            FilterExpr::Lt(col, val) => {
+                Self::resolve_column_value_raw(doc, col).is_some_and(|v| self.value_lt(v, val))
+            }
+            FilterExpr::Gte(col, val) => Self::resolve_column_value_raw(doc, col)
                 .is_some_and(|v| self.value_gt(v, val) || self.value_matches(v, val)),
-            FilterExpr::Lte(col, val) => doc
-                .get(col)
+            FilterExpr::Lte(col, val) => Self::resolve_column_value_raw(doc, col)
                 .is_some_and(|v| self.value_lt(v, val) || self.value_matches(v, val)),
-            FilterExpr::Like(col, pattern) => doc.get(col).is_some_and(|v| {
+            FilterExpr::Like(col, pattern) => Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
                 let s = match v {
                     Value::String(s) => s.clone(),
                     _ => v.to_string(),
                 };
                 Self::like_match(&s, pattern)
             }),
-            FilterExpr::Between(col, low, high) => doc
-                .get(col)
+            FilterExpr::Between(col, low, high) => Self::resolve_column_value_raw(doc, col)
                 .is_some_and(|v| self.value_gte(v, low) && self.value_lte(v, high)),
-            FilterExpr::In(col, values) => doc.get(col).is_some_and(|v| {
+            FilterExpr::In(col, values) => Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
                 if col == "__class__" {
                     values
                         .iter()
@@ -18352,15 +18405,17 @@ impl QueryExecutor {
             FilterExpr::InSubquery(col, subquery) => {
                 let sub_result = self.execute_with_engine_inner(subquery, engine);
                 match sub_result {
-                    Ok(QueryResult::Rows(rows)) => doc.get(col).is_some_and(|v| {
-                        rows.iter().any(|row| {
-                            row.values().any(|sv| match (v, sv) {
-                                (Value::String(a), Value::String(b)) => a == b,
-                                (Value::Number(a), Value::Number(b)) => a == b,
-                                _ => *v == *sv,
+                    Ok(QueryResult::Rows(rows)) => {
+                        Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
+                            rows.iter().any(|row| {
+                                row.values().any(|sv| match (v, sv) {
+                                    (Value::String(a), Value::String(b)) => a == b,
+                                    (Value::Number(a), Value::Number(b)) => a == b,
+                                    _ => *v == *sv,
+                                })
                             })
                         })
-                    }),
+                    }
                     _ => false,
                 }
             }
@@ -18664,7 +18719,7 @@ impl QueryExecutor {
         val: &LiteralValue,
     ) -> bool {
         // 1. Direct match
-        if let Some(v) = doc.get(col) {
+        if let Some(v) = Self::resolve_column_value_raw(doc, col) {
             if self.value_matches(v, val) {
                 return true;
             }
@@ -18674,7 +18729,7 @@ impl QueryExecutor {
         let aliases = self.get_property_aliases(engine, col);
         for alias in &aliases {
             if alias != col {
-                if let Some(v) = doc.get(alias) {
+                if let Some(v) = Self::resolve_column_value_raw(doc, alias) {
                     if self.value_matches(v, val) {
                         return true;
                     }
@@ -27049,6 +27104,164 @@ mod tests {
                 assert_eq!(rows.len(), 0);
             }
             _ => panic!("expected 0 rows from empty subquery"),
+        }
+    }
+
+    #[test]
+    fn test_subquery_in_cross_table() {
+        // Regression: `col IN (SELECT ... FROM other_class)` silently returned
+        // empty for cross-class subqueries while same-class worked.
+        let (executor, _dir) = setup();
+        let ins = |class: &str, cols: Vec<&str>, vals: Vec<LiteralValue>| {
+            executor
+                .execute(&QueryAst::Insert {
+                    class: class.to_string(),
+                    columns: cols.into_iter().map(String::from).collect(),
+                    values: vals,
+                })
+                .unwrap();
+        };
+        ins(
+            "Event",
+            vec!["event_id", "event_level"],
+            vec![
+                LiteralValue::String("EVT-1".into()),
+                LiteralValue::Int(1),
+            ],
+        );
+        ins(
+            "WorkOrder",
+            vec!["wo_id", "from_event"],
+            vec![
+                LiteralValue::String("WO-1".into()),
+                LiteralValue::String("EVT-1".into()),
+            ],
+        );
+        executor.engine().flush_all().unwrap();
+
+        let ast = QueryParser::parse(
+            "SELECT wo_id FROM WorkOrder WHERE from_event IN (SELECT event_id FROM Event WHERE event_level = 1)",
+        )
+        .unwrap();
+        let result = executor.execute(&ast).unwrap();
+        match &result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows.len(), 1, "cross-table IN subquery must match, got {:?}", rows);
+            }
+            _ => panic!("expected rows from cross-table IN subquery"),
+        }
+    }
+
+    #[test]
+    fn test_comma_join_unqualified_columns() {
+        // Regression: multi-table `FROM a, b` with unqualified column names
+        // silently returned empty while the aliased form matched.
+        let (executor, _dir) = setup();
+        let ins = |class: &str, cols: Vec<&str>, vals: Vec<LiteralValue>| {
+            executor
+                .execute(&QueryAst::Insert {
+                    class: class.to_string(),
+                    columns: cols.into_iter().map(String::from).collect(),
+                    values: vals,
+                })
+                .unwrap();
+        };
+        ins(
+            "Event",
+            vec!["event_id", "event_level"],
+            vec![LiteralValue::String("EVT-1".into()), LiteralValue::Int(1)],
+        );
+        ins(
+            "WorkOrder",
+            vec!["wo_id", "from_event"],
+            vec![
+                LiteralValue::String("WO-1".into()),
+                LiteralValue::String("EVT-1".into()),
+            ],
+        );
+        executor.engine().flush_all().unwrap();
+
+        // Unqualified form must match exactly like the aliased form.
+        let ast = QueryParser::parse(
+            "SELECT wo_id FROM WorkOrder, Event WHERE from_event = event_id AND event_level = 1",
+        )
+        .unwrap();
+        let result = executor.execute(&ast).unwrap();
+        match &result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows.len(), 1, "unqualified comma join must match, got {:?}", rows);
+            }
+            other => panic!("expected 1 row, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_graph_match_unknown_edge_label_errors() {
+        // Regression: unknown/unmaterialized edge labels returned empty rows
+        // instead of an error — hiding misspellings behind "no path found".
+        let (executor, _dir) = setup();
+        let ast = QueryParser::parse(
+            "GRAPH MATCH (e:Event) -[triggers]-> (w:WorkOrder) RETURN e.id, w.id",
+        )
+        .unwrap();
+        let result = executor.execute(&ast);
+        assert!(result.is_err(), "unknown edge label must error, got {:?}", result);
+        assert!(
+            result.unwrap_err().to_string().contains("no relation class"),
+            "error should name the problem"
+        );
+    }
+
+    #[test]
+    fn test_graph_match_materialized_relation_edges() {
+        // Relation edges are rows of a class with `source`/`target` referencing
+        // entity ids (`Class::key` — the entity `id` column, not the hash pk).
+        let (executor, _dir) = setup();
+        let ins = |class: &str, cols: Vec<&str>, vals: Vec<LiteralValue>| {
+            executor
+                .execute(&QueryAst::Insert {
+                    class: class.to_string(),
+                    columns: cols.into_iter().map(String::from).collect(),
+                    values: vals,
+                })
+                .unwrap();
+        };
+        ins(
+            "Event",
+            vec!["id", "event_id"],
+            vec![
+                LiteralValue::String("Event::EVT-1".into()),
+                LiteralValue::String("EVT-1".into()),
+            ],
+        );
+        ins(
+            "WorkOrder",
+            vec!["id", "wo_id"],
+            vec![
+                LiteralValue::String("WorkOrder::WO-1".into()),
+                LiteralValue::String("WO-1".into()),
+            ],
+        );
+        ins(
+            "triggers",
+            vec!["source", "target"],
+            vec![
+                LiteralValue::String("Event::EVT-1".into()),
+                LiteralValue::String("WorkOrder::WO-1".into()),
+            ],
+        );
+        executor.engine().flush_all().unwrap();
+
+        let ast = QueryParser::parse(
+            "GRAPH MATCH (e:Event) -[triggers]-> (w:WorkOrder) RETURN e.id, w.id",
+        )
+        .unwrap();
+        let result = executor.execute(&ast).unwrap();
+        match &result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows.len(), 1, "materialized edge must match, got {:?}", rows);
+            }
+            other => panic!("expected 1 row, got {:?}", other),
         }
     }
 

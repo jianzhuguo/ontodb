@@ -227,6 +227,17 @@ impl OntologyParser {
         Ok((class_name.to_string(), columns))
     }
 
+    /// Find a whole-word keyword (case-insensitive) in a token slice, from `from`.
+    /// Whole-word matching avoids `detector_range_km`-style names tripping `RANGE`.
+    fn find_keyword(words: &[&str], kw: &str, from: usize) -> Option<usize> {
+        words
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find(|(_, w)| w.eq_ignore_ascii_case(kw))
+            .map(|(i, _)| i)
+    }
+
     fn parse_property(input: &str) -> Result<Property> {
         let rest = input
             .strip_prefix("PROPERTY")
@@ -234,36 +245,28 @@ impl OntologyParser {
             .ok_or_else(|| CoreError::InvalidArgument("expected 'PROPERTY'".to_string()))?
             .trim();
 
-        let upper = rest.to_uppercase();
+        // Tokenize; keywords must match as whole words so property names
+        // like `detector_range_km` (contains "RANGE") don't confuse parsing.
+        let words: Vec<&str> = rest.split_whitespace().collect();
 
-        // Find DOMAIN and RANGE keywords
-        let domain_pos = upper.find("DOMAIN").ok_or_else(|| {
+        // Grammar: <name> DOMAIN <class> RANGE <type> [REQUIRED] [MULTI_VALUED]
+        // DOMAIN starts at index >= 1 (index 0 is the property name).
+        let domain_idx = Self::find_keyword(&words, "DOMAIN", 1).ok_or_else(|| {
             CoreError::InvalidArgument("expected 'DOMAIN' in property".to_string())
         })?;
-        let range_pos = upper.find("RANGE").ok_or_else(|| {
+        let range_idx = Self::find_keyword(&words, "RANGE", domain_idx + 1).ok_or_else(|| {
             CoreError::InvalidArgument("expected 'RANGE' in property".to_string())
         })?;
 
-        if domain_pos >= range_pos {
+        if domain_idx >= range_idx {
             return Err(CoreError::InvalidArgument(
                 "DOMAIN must come before RANGE".to_string(),
             ));
         }
 
-        let prop_name = rest[..domain_pos].trim();
-        let domain = if domain_pos + 6 < rest.len() {
-            &rest[domain_pos + 6..range_pos]
-        } else {
-            ""
-        }
-        .trim();
-        // Safe: range_pos found by find(), "RANGE" is 5 chars
-        let after_range = if range_pos + 5 < rest.len() {
-            &rest[range_pos + 5..]
-        } else {
-            ""
-        }
-        .trim();
+        let prop_name = words[..domain_idx].join(" ");
+        let domain = words[domain_idx + 1..range_idx].join(" ");
+        let after_range = &words[range_idx + 1..];
 
         if prop_name.is_empty() {
             return Err(CoreError::InvalidArgument(
@@ -272,17 +275,18 @@ impl OntologyParser {
         }
 
         // Parse optional modifiers (REQUIRED, MULTI_VALUED) after the data type
-        let upper_after = after_range.to_uppercase();
-        let required = upper_after.contains("REQUIRED");
-        let multi_valued = upper_after.contains("MULTI_VALUED");
+        let required = after_range.iter().any(|w| w.eq_ignore_ascii_case("REQUIRED"));
+        let multi_valued = after_range
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case("MULTI_VALUED"));
 
         // Extract the data type (everything before any modifier keyword)
         let range_str = after_range
-            .split_whitespace()
+            .iter()
             .take_while(|w| {
-                let u = w.to_uppercase();
-                u != "REQUIRED" && u != "MULTI_VALUED"
+                !(w.eq_ignore_ascii_case("REQUIRED") || w.eq_ignore_ascii_case("MULTI_VALUED"))
             })
+            .cloned()
             .collect::<Vec<_>>()
             .join(" ");
 
@@ -441,5 +445,37 @@ mod tests {
         let result = OntologyParser::parse(input);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("unknown class"));
+    }
+
+    #[test]
+    fn test_property_name_containing_range_substring() {
+        // Regression: naive find("RANGE") matched inside the property name
+        // `detector_range_km`, yielding "DOMAIN must come before RANGE".
+        let input = r#"
+            CREATE ONTOLOGY guardops (
+                CLASS Detector,
+                PROPERTY detection_radius_km DOMAIN Detector RANGE FLOAT64,
+                PROPERTY detector_range_km DOMAIN Detector RANGE FLOAT64
+            );
+        "#;
+
+        let onto = OntologyParser::parse(input).unwrap();
+        let prop = &onto.properties["detector_range_km"];
+        assert_eq!(prop.domain, "Detector");
+        assert_eq!(prop.range, DataType::Float64);
+    }
+
+    #[test]
+    fn test_property_name_containing_domain_substring() {
+        // Same class of bug for DOMAIN: a name like `domain_score` must parse.
+        let input = r#"
+            CREATE ONTOLOGY t (
+                CLASS Item,
+                PROPERTY domain_score DOMAIN Item RANGE INT64
+            );
+        "#;
+
+        let onto = OntologyParser::parse(input).unwrap();
+        assert!(onto.properties.contains_key("domain_score"));
     }
 }

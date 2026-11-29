@@ -295,6 +295,10 @@ pub enum OntoFilterExpr {
     Lte(String, OntoValueExpr),
     Like(String, String),
     In(String, Vec<OntoValueExpr>),
+    /// column IN (SELECT ...) — raw subquery text passed through to SQL
+    /// re-parsing. Without this, the value-list path silently mangles the
+    /// SELECT into a bogus identifier comparison (empty results).
+    InSubquery(String, String),
     IsNull(String),
     IsNotNull(String),
     Between(String, OntoValueExpr, OntoValueExpr),
@@ -1568,11 +1572,20 @@ impl OntoQLParser {
             return Err(CoreError::InvalidArgument("Expected AND in BETWEEN".into()));
         }
 
-        // IN (val1, val2, ...)
+        // IN (val1, val2, ...) or IN (SELECT ...)
         if starts_with_ignore_ascii_case(rest, "IN") {
             let after = safe_slice_from(rest, 2).trim_start();
             if after.starts_with('(') {
                 if let Ok((inner_str, rest)) = Self::extract_paren_content(after) {
+                    let trimmed = inner_str.trim_start();
+                    // Subquery form: keep the SELECT text verbatim; it is
+                    // re-parsed as a real subquery by the SQL layer.
+                    if starts_with_ignore_ascii_case(trimmed, "SELECT") {
+                        return Ok((
+                            OntoFilterExpr::InSubquery(left, trimmed.to_string()),
+                            rest.trim_start(),
+                        ));
+                    }
                     let vals: Vec<OntoValueExpr> = split_quoted(inner_str, ',')
                         .iter()
                         .map(|s| Self::parse_value_expr(s.trim()).map(|(v, _)| v))
@@ -2555,6 +2568,7 @@ impl OntoQLAst {
                 let vals_str: Vec<String> = vals.iter().map(Self::expr_to_sql).collect();
                 Ok(format!("{} IN ({})", col, vals_str.join(", ")))
             }
+            OntoFilterExpr::InSubquery(col, sub) => Ok(format!("{} IN ({})", col, sub)),
             OntoFilterExpr::IsNull(col) => Ok(format!("{} IS NULL", col)),
             OntoFilterExpr::IsNotNull(col) => Ok(format!("{} IS NOT NULL", col)),
             OntoFilterExpr::Between(col, lo, hi) => Ok(format!(
@@ -3488,6 +3502,39 @@ mod tests {
                 ..
             } => {}
             other => panic!("expected Not, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_in_subquery_not_mangled_to_value_list() {
+        // Regression: `IN (SELECT ...)` fell into the literal-list path which
+        // mangled the SELECT into a bogus identifier comparison — the filter
+        // "succeeded" but matched nothing (silent empty results over HTTP).
+        let ast = OntoQLParser::parse(
+            "SELECT wo_id FROM WorkOrder WHERE from_event IN (SELECT event_id FROM Event WHERE event_level = 1)",
+        )
+        .unwrap();
+        match &ast {
+            OntoQLAst::Select {
+                filter: Some(OntoFilterExpr::InSubquery(col, sub)),
+                ..
+            } => {
+                assert_eq!(col, "from_event");
+                assert!(
+                    sub.to_uppercase().starts_with("SELECT"),
+                    "subquery must be kept raw, got: {}",
+                    sub
+                );
+            }
+            other => panic!("expected InSubquery, got {:?}", other),
+        }
+        // Round-trip to the SQL layer: must become a real FilterExpr::InSubquery.
+        match ast.to_query_ast().unwrap() {
+            QueryAst::Select {
+                filter: Some(crate::parser::FilterExpr::InSubquery(col, _)),
+                ..
+            } => assert_eq!(col, "from_event"),
+            other => panic!("expected SQL-layer InSubquery, got {:?}", other),
         }
     }
 

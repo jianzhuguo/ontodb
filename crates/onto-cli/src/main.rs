@@ -643,6 +643,63 @@ fn run_single_query(stream: TcpStream, query: &str) {
 //  File execution mode
 // ─────────────────────────────────────────────────────────────
 
+/// Split a SQL script into statements on `;` boundaries that respect quoted
+/// strings (so `'a; b'` literals survive), handle SQL escaped quotes (`''`),
+/// and skip `--` / `#` line comments. Multi-line statements (e.g. a full
+/// `CREATE ONTOLOGY`) stay intact — the old line-by-line split shattered them.
+fn split_script(content: &str) -> Vec<String> {
+    let mut stmts = Vec::new();
+    let mut buf = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut in_line_comment = false;
+    let mut chars = content.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_line_comment {
+            if c == '\n' {
+                in_line_comment = false;
+            }
+            continue;
+        }
+        match in_quote {
+            Some(q) => {
+                buf.push(c);
+                if c == q {
+                    // SQL escaped quote ('' or "") stays inside the literal.
+                    if chars.peek() == Some(&q) {
+                        buf.push(chars.next().unwrap());
+                    } else {
+                        in_quote = None;
+                    }
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    in_quote = Some(c);
+                    buf.push(c);
+                } else if c == '-' && chars.peek() == Some(&'-') {
+                    chars.next();
+                    in_line_comment = true;
+                } else if c == '#' {
+                    in_line_comment = true;
+                } else if c == ';' {
+                    let s = buf.trim().to_string();
+                    if !s.is_empty() {
+                        stmts.push(s);
+                    }
+                    buf.clear();
+                } else {
+                    buf.push(c);
+                }
+            }
+        }
+    }
+    let s = buf.trim().to_string();
+    if !s.is_empty() {
+        stmts.push(s);
+    }
+    stmts
+}
+
 fn run_file(stream: TcpStream, file_path: &str) {
     let content = match std::fs::read_to_string(file_path) {
         Ok(c) => c,
@@ -655,19 +712,11 @@ fn run_file(stream: TcpStream, file_path: &str) {
     let mut ok = 0u32;
     let mut err = 0u32;
 
-    for (i, line) in content.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("--") {
-            continue;
-        }
-        let query = line.trim_end_matches(';').trim();
-        if query.is_empty() {
-            continue;
-        }
-        match send_query(&stream, query) {
+    for (idx, query) in split_script(&content).into_iter().enumerate() {
+        match send_query(&stream, &query) {
             Ok(resp) => {
                 if resp.starts_with("ERR:") {
-                    eprintln!("Line {}: {}", i + 1, resp);
+                    eprintln!("Statement {}: {}", idx + 1, resp);
                     err += 1;
                 } else {
                     if !resp.is_empty() {
@@ -677,7 +726,7 @@ fn run_file(stream: TcpStream, file_path: &str) {
                 }
             }
             Err(e) => {
-                eprintln!("Line {}: Connection error: {}", i + 1, e);
+                eprintln!("Statement {}: Connection error: {}", idx + 1, e);
                 err += 1;
             }
         }
@@ -761,11 +810,31 @@ fn run_repl(stream: TcpStream, addr: &str) {
 
 fn find_statement_end(input: &str) -> Option<usize> {
     let mut in_quote: Option<char> = None;
-    for (i, c) in input.char_indices() {
+    let mut in_line_comment = false;
+    let mut chars = input.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if in_line_comment {
+            if c == '\n' {
+                in_line_comment = false;
+            }
+            continue;
+        }
         match in_quote {
-            Some(q) if c == q => in_quote = None,
+            Some(q) if c == q => {
+                // SQL escaped quote ('' or "") stays inside the literal.
+                match chars.peek() {
+                    Some((_, q2)) if *q2 == q => {
+                        chars.next();
+                    }
+                    _ => in_quote = None,
+                }
+            }
             Some(_) => {}
             None if c == '\'' || c == '"' => in_quote = Some(c),
+            None if c == '-' && matches!(chars.peek(), Some((_, '-'))) => {
+                chars.next();
+                in_line_comment = true;
+            }
             None if c == ';' => return Some(i),
             None => {}
         }
@@ -1076,5 +1145,42 @@ mod tests {
         assert_eq!(parse_cell_value("42"), serde_json::json!(42));
         assert_eq!(parse_cell_value("3.14"), serde_json::json!(3.14));
         assert_eq!(parse_cell_value("hello"), serde_json::json!("hello"));
+    }
+
+    #[test]
+    fn test_split_script_semicolon_in_string() {
+        // Regression: a `;` inside a string literal must not split the statement.
+        let stmts = split_script("INSERT INTO t (a) VALUES ('x; y'); SELECT 1;");
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0].contains("x; y"), "got: {:?}", stmts[0]);
+        assert_eq!(stmts[1], "SELECT 1");
+    }
+
+    #[test]
+    fn test_split_script_multiline_statement() {
+        // Regression: multi-line statements (CREATE ONTOLOGY ...) must stay intact.
+        let stmts = split_script(
+            "CREATE ONTOLOGY a (\n  CLASS X,\n  PROPERTY p DOMAIN X RANGE STRING\n);\nINSERT INTO X (p) VALUES ('v');",
+        );
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0].starts_with("CREATE ONTOLOGY"));
+        assert!(stmts[0].contains("RANGE STRING"));
+        assert!(stmts[1].starts_with("INSERT"));
+    }
+
+    #[test]
+    fn test_split_script_comments_and_escaped_quotes() {
+        // `;` inside comments is ignored; '' escaped quotes stay inside literals.
+        let stmts = split_script("-- comment; with semicolon\nSELECT 'it''s; ok'; # hash; c\nSELECT 2");
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0].contains("it''s; ok"), "got: {:?}", stmts[0]);
+        assert_eq!(stmts[1], "SELECT 2");
+    }
+
+    #[test]
+    fn test_find_statement_end_ignores_comment_semicolons() {
+        assert_eq!(find_statement_end("SELECT 1; -- a; b"), Some(8));
+        assert_eq!(find_statement_end("SELECT 'a;b'"), None);
+        assert_eq!(find_statement_end("SELECT 'it''s'; x"), Some(14));
     }
 }

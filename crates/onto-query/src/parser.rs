@@ -5663,8 +5663,16 @@ impl QueryParser {
             let label = if label.is_empty() { None } else { Some(label) };
             Ok((var, label))
         } else {
-            // Just a variable name
-            Ok((Some(inner.trim().to_string()), None))
+            // Bare identifier: the relationship LABEL (Cypher-style shorthand
+            // `-[KNOWS]->`). It used to be taken as a bare variable with no
+            // label, which made the edge unmatchable — GRAPH MATCH silently
+            // returned empty rows for `-[triggers]->`-style patterns.
+            let inner = inner.trim();
+            if inner.is_empty() {
+                Ok((None, None))
+            } else {
+                Ok((None, Some(inner.to_string())))
+            }
         }
     }
 
@@ -6861,6 +6869,39 @@ mod tests {
     fn test_parse_graph_analyze_is_read_only() {
         let ast = QueryParser::parse("GRAPH ANALYZE pagerank FROM treats").unwrap();
         assert!(ast.is_read_only());
+    }
+
+    #[test]
+    fn test_graph_edge_bare_identifier_is_label() {
+        // Regression: `-[triggers]->` (no colon) was parsed as a bare edge
+        // VARIABLE with no label — the edge silently matched nothing and
+        // GRAPH MATCH returned empty rows.
+        let ast = QueryParser::parse(
+            "GRAPH MATCH (e:Event) -[triggers]-> (w:WorkOrder) RETURN e.id, w.id",
+        )
+        .unwrap();
+        match &ast {
+            QueryAst::GraphMatch { pattern, .. } => {
+                assert_eq!(pattern.edges.len(), 1);
+                assert_eq!(
+                    pattern.edges[0].label.as_deref(),
+                    Some("triggers"),
+                    "bare identifier in -[...]-> must be the edge label"
+                );
+            }
+            other => panic!("expected GraphMatch, got {:?}", other),
+        }
+        // Canonical var:label form is unchanged.
+        let ast = QueryParser::parse(
+            "GRAPH MATCH (e:Event) -[r:triggers]-> (w:WorkOrder) RETURN e.id",
+        )
+        .unwrap();
+        match &ast {
+            QueryAst::GraphMatch { pattern, .. } => {
+                assert_eq!(pattern.edges[0].label.as_deref(), Some("triggers"));
+            }
+            other => panic!("expected GraphMatch, got {:?}", other),
+        }
     }
 
     // ===== Hybrid Query Tests =====

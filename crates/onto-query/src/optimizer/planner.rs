@@ -565,16 +565,22 @@ impl QueryPlanner {
             // Check if this is an equality predicate referencing two different tables.
             // The parser may represent `c.source = v.id` as Eq("c.source", String("v.id"))
             // since it doesn't distinguish column refs from string literals.
+            // Bare (unqualified) column-shaped pairs also count as join conditions
+            // when there is exactly one cross join to attribute them to; words
+            // carrying ':' (GO:0005575-style ids) stay string values per the
+            // parser contract ("bare words without a dot stay strings").
             let col_pair = match &pred {
                 FilterExpr::Eq(col_a, LiteralValue::String(col_b))
-                    if col_a.contains('.') && col_b.contains('.') =>
-                {
-                    Some((col_a.clone(), col_b.clone()))
-                }
-                FilterExpr::Eq(col_a, LiteralValue::Column(col_b))
-                    if col_a.contains('.') && col_b.contains('.') =>
-                {
-                    Some((col_a.clone(), col_b.clone()))
+                | FilterExpr::Eq(col_a, LiteralValue::Column(col_b)) => {
+                    let dotted_pair = col_a.contains('.') && col_b.contains('.');
+                    let bare_pair = cross_joins.len() == 1
+                        && Self::is_column_shaped(col_a)
+                        && Self::is_column_shaped(col_b);
+                    if dotted_pair || bare_pair {
+                        Some((col_a.clone(), col_b.clone()))
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -583,6 +589,28 @@ impl QueryPlanner {
                 let cross_refs: Vec<JoinClause> = cross_joins.iter().map(|j| (*j).clone()).collect();
                 let table_a = Self::table_for_column(&col_a, main_table, main_alias, &cross_refs);
                 let table_b = Self::table_for_column(&col_b, main_table, main_alias, &cross_refs);
+
+                // Unqualified pair with a single cross join: attribute directly
+                // (main vs the lone cross join). Join execution self-orients the
+                // columns via build/probe side detection, so pairing direction
+                // does not matter here.
+                if table_a.is_none() && table_b.is_none() && cross_joins.len() == 1 {
+                    let cj = cross_joins[0];
+                    let key = cj.alias.clone().unwrap_or_else(|| cj.table.clone());
+                    if !resolved_cross.contains(&key) {
+                        resolved.push(JoinClause {
+                            table: cj.table.clone(),
+                            alias: cj.alias.clone(),
+                            on: JoinOn {
+                                left: col_a,
+                                right: col_b,
+                            },
+                            join_type: JoinType::Inner,
+                        });
+                        resolved_cross.insert(key);
+                    }
+                    continue; // Don't add to remaining
+                }
 
                 if let (Some(ta), Some(tb)) = (&table_a, &table_b) {
                     if ta != tb {
@@ -700,6 +728,18 @@ impl QueryPlanner {
     }
 
     /// Determine which table a column belongs to based on its prefix.
+    /// True when `s` looks like a column name rather than a value: letters,
+    /// digits, underscore and dot separators only — explicitly no `:` so
+    /// GO/curie-style ids (`GO:0005575`) never count as columns.
+    fn is_column_shaped(s: &str) -> bool {
+        let mut chars = s.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+            _ => return false,
+        }
+        chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    }
+
     fn table_for_column(
         col: &str,
         main_table: &str,
@@ -1094,8 +1134,16 @@ impl QueryPlanner {
             }
         }
 
-        // No prefix - assume main table
-        Some(main_table.to_string())
+        // No prefix: single-table queries can push to the main table. With
+        // joins present the unqualified name may belong to any table —
+        // pushing it into the main scan silently drops every row when it
+        // actually belongs elsewhere. Keep it as a residual join-level
+        // filter instead (evaluated on merged rows, alias-aware).
+        if joins.is_empty() {
+            Some(main_table.to_string())
+        } else {
+            None
+        }
     }
 
     /// Create a sequential scan plan.
