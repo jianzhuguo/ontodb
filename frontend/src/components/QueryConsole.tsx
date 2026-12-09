@@ -6,6 +6,53 @@ interface QueryResult {
   rows: unknown[][]
   elapsed_ms: number
   rows_affected?: number
+  message?: string
+}
+
+/** Normalize /api/query success payloads: SELECT returns rows[], DDL/DML often returns { message }. */
+export function parseQueryPayload(payload: unknown): {
+  columns: string[]
+  rows: unknown[][]
+  message?: string
+  rowCount: number
+} {
+  if (Array.isArray(payload)) {
+    const columns = payload.length > 0 && payload[0] && typeof payload[0] === 'object'
+      ? Object.keys(payload[0] as Record<string, unknown>)
+      : []
+    const rows = payload.map((r: Record<string, unknown>) => columns.map(c => r[c]))
+    return { columns, rows, rowCount: payload.length }
+  }
+
+  if (payload && typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>
+    if (typeof obj.message === 'string') {
+      return { columns: [], rows: [], message: obj.message, rowCount: 0 }
+    }
+    return {
+      columns: [],
+      rows: [],
+      message: JSON.stringify(obj),
+      rowCount: 0,
+    }
+  }
+
+  if (payload == null) {
+    return { columns: [], rows: [], message: 'OK', rowCount: 0 }
+  }
+
+  return { columns: [], rows: [], message: String(payload), rowCount: 0 }
+}
+
+function formatExecuteError(err: unknown): string {
+  if (err instanceof TypeError) {
+    // fetch() network failures typically surface as TypeError
+    return `Connection error: ${err.message}`
+  }
+  if (err instanceof Error) {
+    return err.message
+  }
+  return String(err)
 }
 
 export function QueryConsole() {
@@ -14,7 +61,7 @@ export function QueryConsole() {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [showHistory, setShowHistory] = useState(false)
-  const { history, addEntry, clearHistory } = useQueryHistory()
+  const { history, addEntry } = useQueryHistory()
 
   const executeQuery = useCallback(async () => {
     if (!sql.trim()) return
@@ -38,23 +85,22 @@ export function QueryConsole() {
         setError(data.error)
         addEntry({ sql, timestamp: Date.now(), elapsed_ms: elapsed, rows: 0, error: data.error })
       } else {
-        const rows = data.data || []
-        const columns = rows.length > 0 ? Object.keys(rows[0]) : []
-        const values = rows.map((r: Record<string, unknown>) => columns.map(c => r[c]))
-
+        const parsed = parseQueryPayload(data.data)
         const result: QueryResult = {
-          columns,
-          rows: values,
+          columns: parsed.columns,
+          rows: parsed.rows,
           elapsed_ms: data.elapsed_ms || elapsed,
           rows_affected: data.rows_affected,
+          message: parsed.message,
         }
         setResults(result)
-        addEntry({ sql, timestamp: Date.now(), elapsed_ms: result.elapsed_ms, rows: rows.length })
+        addEntry({ sql, timestamp: Date.now(), elapsed_ms: result.elapsed_ms, rows: parsed.rowCount })
       }
     } catch (err) {
       const elapsed = performance.now() - startTime
-      setError(`Connection error: ${err}`)
-      addEntry({ sql, timestamp: Date.now(), elapsed_ms: elapsed, rows: 0, error: String(err) })
+      const message = formatExecuteError(err)
+      setError(message)
+      addEntry({ sql, timestamp: Date.now(), elapsed_ms: elapsed, rows: 0, error: message })
     } finally {
       setLoading(false)
     }
@@ -136,7 +182,9 @@ export function QueryConsole() {
           <div className="flex-1" />
           {results && (
             <span className="text-gray-400 text-xs">
-              {results.rows.length} 行 · {results.elapsed_ms.toFixed(1)}ms
+              {results.message
+                ? `${results.elapsed_ms.toFixed(1)}ms`
+                : `${results.rows.length} 行 · ${results.elapsed_ms.toFixed(1)}ms`}
             </span>
           )}
         </div>
@@ -188,6 +236,12 @@ SQL 示例:
             {error && (
               <div className="m-3 p-3 bg-red-900/30 border border-red-700 rounded text-red-400 text-sm">
                 ❌ {error}
+              </div>
+            )}
+
+            {results?.message && (
+              <div className="m-3 p-3 bg-green-900/30 border border-green-700 rounded text-green-400 text-sm">
+                ✅ {results.message}
               </div>
             )}
 
