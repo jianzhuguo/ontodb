@@ -369,6 +369,46 @@ describe('VectorSearch Component', () => {
 });
 
 // ============================================================
+// parseQueryPayload (issue #5)
+// ============================================================
+describe('parseQueryPayload', () => {
+  it('parses SELECT row arrays into columns/rows', async () => {
+    const { parseQueryPayload } = await import('../components/QueryConsole');
+    const parsed = parseQueryPayload([
+      { id: 1, name: 'Alice' },
+      { id: 2, name: 'Bob' },
+    ]);
+    expect(parsed.columns).toEqual(['id', 'name']);
+    expect(parsed.rows).toEqual([[1, 'Alice'], [2, 'Bob']]);
+    expect(parsed.message).toBeUndefined();
+    expect(parsed.rowCount).toBe(2);
+  });
+
+  it('parses INSERT message objects without calling Array.map', async () => {
+    const { parseQueryPayload } = await import('../components/QueryConsole');
+    const parsed = parseQueryPayload({ message: '1 row inserted' });
+    expect(parsed.columns).toEqual([]);
+    expect(parsed.rows).toEqual([]);
+    expect(parsed.message).toBe('1 row inserted');
+    expect(parsed.rowCount).toBe(0);
+  });
+
+  it('parses CREATE CLASS message objects', async () => {
+    const { parseQueryPayload } = await import('../components/QueryConsole');
+    const parsed = parseQueryPayload({
+      message: "Ontology 'Person' created successfully",
+    });
+    expect(parsed.message).toBe("Ontology 'Person' created successfully");
+  });
+
+  it('treats null/undefined payload as OK', async () => {
+    const { parseQueryPayload } = await import('../components/QueryConsole');
+    expect(parseQueryPayload(null).message).toBe('OK');
+    expect(parseQueryPayload(undefined).message).toBe('OK');
+  });
+});
+
+// ============================================================
 // QueryConsole Component
 // ============================================================
 describe('QueryConsole Component', () => {
@@ -376,18 +416,18 @@ describe('QueryConsole Component', () => {
     const { QueryConsole } = await import('../components/QueryConsole');
     render(React.createElement(QueryConsole));
 
-    const textarea = screen.getByPlaceholderText('输入 SQL 查询...');
+    const textarea = screen.getByPlaceholderText(/输入 SQL 或 OntoQL 查询/);
     expect(textarea).toBeInTheDocument();
-    expect(textarea).toHaveValue('SELECT * FROM users LIMIT 10');
+    expect(textarea).toHaveValue('SELECT * FROM Person LIMIT 10');
   });
 
   it('should render execute and history buttons', async () => {
     const { QueryConsole } = await import('../components/QueryConsole');
     render(React.createElement(QueryConsole));
 
-    expect(screen.getByText(/执行/)).toBeInTheDocument();
-    expect(screen.getByText(/历史/)).toBeInTheDocument();
-    expect(screen.getByText(/清空/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /执行 \(Ctrl\+Enter\)/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /历史/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /清空/ })).toBeInTheDocument();
   });
 
   it('should show placeholder hint when no results', async () => {
@@ -395,7 +435,7 @@ describe('QueryConsole Component', () => {
     render(React.createElement(QueryConsole));
 
     expect(screen.getByText('按 Ctrl+Enter 执行查询')).toBeInTheDocument();
-    expect(screen.getByText('支持 SQL、SPARQL、GRAPH TRAVERSE')).toBeInTheDocument();
+    expect(screen.getByText(/支持 OntoQL · SQL · SPARQL · GRAPH TRAVERSE/)).toBeInTheDocument();
   });
 
   it('should execute query on button click and display results', async () => {
@@ -410,20 +450,58 @@ describe('QueryConsole Component', () => {
     const { QueryConsole } = await import('../components/QueryConsole');
     render(React.createElement(QueryConsole));
 
-    const executeButton = screen.getByText(/执行/);
-    fireEvent.click(executeButton);
+    fireEvent.click(screen.getByRole('button', { name: /执行 \(Ctrl\+Enter\)/ }));
 
     await waitFor(() => {
       expect(mockFetch).toHaveBeenCalledWith('/api/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: 'SELECT * FROM users LIMIT 10' }),
+        body: JSON.stringify({ query: 'SELECT * FROM Person LIMIT 10' }),
       });
     });
 
     // Should display result row count
     await waitFor(() => {
       expect(screen.getByText(/2 行/)).toBeInTheDocument();
+    });
+  });
+
+  it('should show success message for INSERT object payload (issue #5)', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: () => Promise.resolve({
+        data: { message: '1 row inserted' },
+        elapsed_ms: 1.2,
+      }),
+    });
+
+    const { QueryConsole } = await import('../components/QueryConsole');
+    render(React.createElement(QueryConsole));
+
+    fireEvent.click(screen.getByRole('button', { name: /执行 \(Ctrl\+Enter\)/ }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/1 row inserted/)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Connection error/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/rows\.map is not a function/)).not.toBeInTheDocument();
+  });
+
+  it('should show success message for CREATE CLASS object payload (issue #5)', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: () => Promise.resolve({
+        data: { message: "Ontology 'Person' created successfully" },
+      }),
+    });
+
+    const { QueryConsole } = await import('../components/QueryConsole');
+    render(React.createElement(QueryConsole));
+
+    fireEvent.click(screen.getByRole('button', { name: /执行 \(Ctrl\+Enter\)/ }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Ontology 'Person' created successfully/)).toBeInTheDocument();
     });
   });
 
@@ -436,25 +514,23 @@ describe('QueryConsole Component', () => {
     const { QueryConsole } = await import('../components/QueryConsole');
     render(React.createElement(QueryConsole));
 
-    const executeButton = screen.getByText(/执行/);
-    fireEvent.click(executeButton);
+    fireEvent.click(screen.getByRole('button', { name: /执行 \(Ctrl\+Enter\)/ }));
 
     await waitFor(() => {
       expect(screen.getByText(/Syntax error near FROM/)).toBeInTheDocument();
     });
   });
 
-  it('should display error on network failure', async () => {
-    mockFetch.mockRejectedValueOnce(new Error('Connection refused'));
+  it('should display Connection error only on network TypeError', async () => {
+    mockFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
 
     const { QueryConsole } = await import('../components/QueryConsole');
     render(React.createElement(QueryConsole));
 
-    const executeButton = screen.getByText(/执行/);
-    fireEvent.click(executeButton);
+    fireEvent.click(screen.getByRole('button', { name: /执行 \(Ctrl\+Enter\)/ }));
 
     await waitFor(() => {
-      expect(screen.getByText(/Connection error/)).toBeInTheDocument();
+      expect(screen.getByText(/Connection error: Failed to fetch/)).toBeInTheDocument();
     });
   });
 
@@ -462,7 +538,7 @@ describe('QueryConsole Component', () => {
     const { QueryConsole } = await import('../components/QueryConsole');
     render(React.createElement(QueryConsole));
 
-    const textarea = screen.getByPlaceholderText('输入 SQL 查询...');
+    const textarea = screen.getByPlaceholderText(/输入 SQL 或 OntoQL 查询/);
     fireEvent.change(textarea, { target: { value: 'SELECT count(*) FROM orders' } });
 
     expect(textarea).toHaveValue('SELECT count(*) FROM orders');
