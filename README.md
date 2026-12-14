@@ -284,7 +284,7 @@ The first two layers capture the **static world**: the T-Box is the world's **vo
 
 | # | Innovation | One-liner |
 |---|-----------|-----------|
-| 11 | **OntoQL Unified Query** | One syntax for SQL + graph traversal + vector search + ontology reasoning + temporal + spatial |
+| 11 | **OntoQL Unified Query** | One syntax for SQL + graph traversal + vector search + ontology reasoning + temporal + spatial + runtime schema extension (ALTER ONTOLOGY ADD CLASS/PROPERTY) |
 | 12 | **SPARQL Support** | Standard SPARQL 1.1, FILTER/OPTIONAL/UNION/EXISTS |
 | 13 | **Inference Clause** | Real-time reasoning in queries, `SELECT * FROM Device` auto-includes all subclasses |
 | 14 | **Semantic Cache** | Queries with same semantic meaning hit same cache, regardless of text differences |
@@ -505,6 +505,10 @@ docker compose up -d
 -- Define ontology
 CREATE CLASS Device;
 CREATE CLASS Sensor SUBCLASS OF Device;
+
+-- Extend ontology at runtime (add classes / properties to existing ontology)
+ALTER ONTOLOGY kb ADD CLASS HumiditySensor SUBCLASS OF Sensor;
+ALTER ONTOLOGY kb ADD PROPERTY humidity DOMAIN HumiditySensor RANGE FLOAT64;
 
 -- Insert data (auto-completes 7-step pipeline: build/key/validate/serialize/sync/WAL+MemTable+B-tree/vector/N-gram/commit)
 INSERT INTO Sensor (id, location, temperature)

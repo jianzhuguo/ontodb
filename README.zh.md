@@ -520,6 +520,10 @@ docker compose up -d
 CREATE CLASS Device;
 CREATE CLASS Sensor SUBCLASS OF Device;
 
+-- 运行时扩展本体（向已有本体追加类/属性）
+ALTER ONTOLOGY kb ADD CLASS HumiditySensor SUBCLASS OF Sensor;
+ALTER ONTOLOGY kb ADD PROPERTY humidity DOMAIN HumiditySensor RANGE FLOAT64;
+
 -- 插入数据（自动完成 7 步联动：构建/主键/校验/序列化/同步/WAL+MemTable+B树/向量/N-gram/提交）
 INSERT INTO Sensor (id, location, temperature) 
 VALUES ('T1', 'Factory_A', 36.5);
