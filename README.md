@@ -4,7 +4,7 @@ English | **[中文](README.zh.md)**
 
 **The world's first multi-modal semantic database embedding an OWL reasoning engine in the database kernel.**
 
-Unified storage of 12 data types, 7-step write-on-insert pipeline (build -> key -> validate -> serialize -> semantic-sync -> LSM-write -> commit), embedded incremental reasoning 100x faster than external solutions.
+Unified storage of 12 data types, 7-step write-on-insert pipeline (build -> key -> validate -> serialize -> semantic-sync -> WAL+MemTable+3-indexes -> commit), embedded incremental reasoning 100x faster than external solutions.
 
 ---
 
@@ -17,7 +17,7 @@ OntoDB solves this in one engine:
 | Dimension | Traditional | OntoDB |
 |-----------|------------|--------|
 | **Architecture** | MySQL + Neo4j + Milvus + InfluxDB + PostGIS + Jena (6 systems) | **1 system**, 12 data types unified |
-| **Semantics** | ETL after write, seconds to minutes | **Semantic-on-Insert**, 7-step atomic pipeline (build -> key -> validate -> serialize -> sync -> write -> commit), microseconds |
+| **Semantics** | ETL after write, seconds to minutes | **Semantic-on-Insert**, 7-step atomic pipeline (build -> key -> validate -> serialize -> sync -> WAL+MemTable+indexes -> commit), microseconds |
 | **Reasoning** | External engine, data shuffling | **OWL reasoning embedded in the database**, zero data movement |
 | **Query** | SQL + Cypher + SPARQL + proprietary API (4 languages) | **OntoQL**, one syntax for relational + graph + vector + reasoning |
 | **Semantic Metadata** | Metadata only describes table structure (`pg_catalog`); taxonomy lives in application code | **Ontology IS the metadata**: class inheritance / equivalence / disjointness are inferable; `subClassOf` queries auto-expand subclasses |
@@ -218,7 +218,7 @@ All data linked via **unified semantic anchor** (`{Class}::{PrimaryKey}`), zero 
 | # | Innovation | One-liner |
 |---|-----------|-----------|
 | 1 | **Unified Semantic Anchor** | `{Class}::PK` serves as storage key, graph vertex, vector doc key, and triple subject simultaneously |
-| 2 | **7-Step Write Pipeline** | Single INSERT: build doc -> gen key -> constraint gate -> serialize -> graph+triple+score -> LSM write -> 3-phase commit |
+| 2 | **7-Step Write Pipeline** | Single INSERT: build doc -> gen key -> constraint gate -> serialize -> graph+triple+score -> WAL+MemTable+B-tree/vector/N-gram indexes -> 3-phase commit |
 | 3 | **Full-Modal Unified Storage** | LSM-Tree + key-prefix routing, 12 data types coexist in one engine |
 | 4 | **Binary Row Zero-Copy Filtering** | Filter on binary data without deserialization, 60% parse time reduction |
 | 5 | **3-Phase Lock Commit** | Prepare -> pre-commit -> commit, avoids write/index lock deadlock |
@@ -506,7 +506,7 @@ docker compose up -d
 CREATE CLASS Device;
 CREATE CLASS Sensor SUBCLASS OF Device;
 
--- Insert data (auto-completes 7-step pipeline: build/key/validate/serialize/sync/write/commit)
+-- Insert data (auto-completes 7-step pipeline: build/key/validate/serialize/sync/WAL+MemTable+indexes/commit)
 INSERT INTO Sensor (id, location, temperature)
 VALUES ('T1', 'Factory_A', 36.5);
 
