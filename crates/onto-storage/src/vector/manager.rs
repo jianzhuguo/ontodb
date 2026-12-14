@@ -88,8 +88,7 @@ impl VectorIndexManager {
 
     /// Marks the manager as ready to serve searches (post-reconcile).
     pub fn mark_ready(&self) {
-        self.ready
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// True once restore/reconcile has finished and searches are safe.
@@ -105,13 +104,19 @@ impl VectorIndexManager {
 
     /// Subtracts `n` from the pending-backfill counter (after insert/skip).
     pub fn sub_pending_backfill(&self, n: usize) {
-        self.pending_backfill
-            .fetch_sub(n.min(self.pending_backfill.load(std::sync::atomic::Ordering::Relaxed)), std::sync::atomic::Ordering::AcqRel);
+        self.pending_backfill.fetch_sub(
+            n.min(
+                self.pending_backfill
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            std::sync::atomic::Ordering::AcqRel,
+        );
     }
 
     /// Vectors still waiting for background backfill (0 when idle).
     pub fn pending_backfill_count(&self) -> usize {
-        self.pending_backfill.load(std::sync::atomic::Ordering::Acquire)
+        self.pending_backfill
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Live node count of one index (for schema introspection / probes).
@@ -347,12 +352,7 @@ impl VectorIndexManager {
     }
 
     /// Installs an already-deserialized HNSW index. Returns node count.
-    pub fn install_graph(
-        &mut self,
-        class: &str,
-        column: &str,
-        index: HnswIndex,
-    ) -> Result<usize> {
+    pub fn install_graph(&mut self, class: &str, column: &str, index: HnswIndex) -> Result<usize> {
         if index.is_empty() {
             return Err(CoreError::InvalidArgument(
                 "HNSW graph snapshot has 0 nodes; rebuild required".to_string(),
@@ -646,7 +646,13 @@ impl VectorIndexManager {
     ///
     /// When the graph node already holds an equal vector, its `Arc` is reused
     /// (zero-copy) instead of storing a second payload.
-    pub fn note_doc_vector(&mut self, doc_key: Vec<u8>, class: String, column: String, data: VecData) {
+    pub fn note_doc_vector(
+        &mut self,
+        doc_key: Vec<u8>,
+        class: String,
+        column: String,
+        data: VecData,
+    ) {
         self.deleted_keys.remove(&doc_key);
         // Reconcile feeds the RAW document vector here, but graph nodes hold
         // the insert-path form (Cosine Dense vectors are L2-normalized).
@@ -667,10 +673,7 @@ impl VectorIndexManager {
             }
             packed => packed,
         };
-        let map = self
-            .doc_vectors
-            .entry((class, column))
-            .or_default();
+        let map = self.doc_vectors.entry((class, column)).or_default();
         match map.entry(doc_key) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
                 if !e.get().matches_data(&data) {
@@ -824,7 +827,10 @@ impl VectorIndexManager {
         let deleted = self.deleted_keys.len().min(index.len());
         let live_estimate = index.len().saturating_sub(deleted).max(1);
         let boost = index.len().div_ceil(live_estimate).clamp(2, 8);
-        let over_fetch = k.saturating_mul(boost).min(index.len()).max(k.min(index.len()));
+        let over_fetch = k
+            .saturating_mul(boost)
+            .min(index.len())
+            .max(k.min(index.len()));
         let results = match ef_override {
             Some(ef) => index.search_with_ef(&actual_query, over_fetch, ef),
             None => index.search(&actual_query, over_fetch),
@@ -1110,11 +1116,9 @@ mod tests {
 
         // Simulate the restore window: graph loaded, reconcile not done yet.
         let mut mgr2 = VectorIndexManager::new();
-        mgr2
-            .create_index("P", "e", 3, DistanceMetric::L2, 8, 50, 30)
+        mgr2.create_index("P", "e", 3, DistanceMetric::L2, 8, 50, 30)
             .unwrap();
-        mgr2
-            .ready
+        mgr2.ready
             .store(false, std::sync::atomic::Ordering::Release);
         assert!(mgr2.search("P", "e", &[1.0, 0.0, 0.0], 3).is_err());
         assert!(mgr2
@@ -1199,9 +1203,7 @@ mod tests {
             VecData::from_f32(&[0.1, 0.2, 0.3]),
         );
 
-        let hits = mgr
-            .search("Car", "embedding", &[0.1, 0.2, 0.3], 5)
-            .unwrap();
+        let hits = mgr.search("Car", "embedding", &[0.1, 0.2, 0.3], 5).unwrap();
         assert_eq!(
             hits.len(),
             1,
@@ -1222,8 +1224,18 @@ mod tests {
 
         // Background backfill still holds the (now stale) queued copy.
         let (inserted, skipped) = mgr.index_vector_data_owned_guarded(vec![
-            (b"a".to_vec(), "Product".to_string(), "embedding".to_string(), VecData::from_f32(&[1.0, 0.0, 0.0])),
-            (b"b".to_vec(), "Product".to_string(), "embedding".to_string(), VecData::from_f32(&[0.0, 1.0, 0.0])),
+            (
+                b"a".to_vec(),
+                "Product".to_string(),
+                "embedding".to_string(),
+                VecData::from_f32(&[1.0, 0.0, 0.0]),
+            ),
+            (
+                b"b".to_vec(),
+                "Product".to_string(),
+                "embedding".to_string(),
+                VecData::from_f32(&[0.0, 1.0, 0.0]),
+            ),
         ]);
         assert_eq!(inserted, 1);
         assert_eq!(skipped, 1);

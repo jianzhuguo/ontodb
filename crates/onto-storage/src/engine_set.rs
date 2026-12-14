@@ -102,7 +102,10 @@ pub struct EngineSet {
 /// A router transaction: unbound until its first write picks an engine.
 enum TxnBinding {
     Unbound,
-    Bound { engine: Arc<LsmEngine>, engine_seq: SeqNo },
+    Bound {
+        engine: Arc<LsmEngine>,
+        engine_seq: SeqNo,
+    },
 }
 
 impl EngineSet {
@@ -438,7 +441,8 @@ impl EngineSet {
     }
 
     pub fn multi_get(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Value>>> {
-        let mut out: Vec<Option<Value>> = std::iter::repeat_with(|| None).take(keys.len()).collect();
+        let mut out: Vec<Option<Value>> =
+            std::iter::repeat_with(|| None).take(keys.len()).collect();
         let mut groups: Vec<(Arc<LsmEngine>, Vec<usize>)> = Vec::new();
         for (i, key) in keys.iter().enumerate() {
             let engine = self.engine_for_key(key);
@@ -664,7 +668,8 @@ impl EngineSet {
     }
 
     pub fn activate(&self, class: &str, pk: &str, delta: f64, reason: &str) -> Result<()> {
-        self.engine_for_class(class).activate(class, pk, delta, reason)
+        self.engine_for_class(class)
+            .activate(class, pk, delta, reason)
     }
 
     pub fn has_vector_index(&self, class: &str, column: &str) -> bool {
@@ -726,7 +731,10 @@ impl EngineSet {
     fn bind_txn(&self, txn: SeqNo, engine: Arc<LsmEngine>) -> Result<(Arc<LsmEngine>, SeqNo)> {
         let mut txns = self.txns.lock().unwrap_or_else(|e| e.into_inner());
         match txns.get(&txn) {
-            Some(TxnBinding::Bound { engine: bound, engine_seq }) => {
+            Some(TxnBinding::Bound {
+                engine: bound,
+                engine_seq,
+            }) => {
                 if Arc::ptr_eq(bound, &engine) {
                     Ok((Arc::clone(bound), *engine_seq))
                 } else {
@@ -791,11 +799,7 @@ impl EngineSet {
     /// Transaction-aware prefix scan, merged in key order across engines.
     /// The bound engine contributes its transaction view; other engines
     /// contribute committed state (cross-namespace writes cannot exist).
-    pub fn txn_scan_prefix(
-        &self,
-        txn: SeqNo,
-        prefix: &[u8],
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    pub fn txn_scan_prefix(&self, txn: SeqNo, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let binding = self.txn_binding(txn);
         let engines = self.engines_for_prefix(prefix);
         let single = engines.len() == 1;
@@ -817,12 +821,7 @@ impl EngineSet {
 
     /// Transaction-aware prefix iteration. The bound engine contributes its
     /// transaction view; other engines iterate committed state.
-    pub fn txn_for_each_live_prefix<F>(
-        &self,
-        txn: SeqNo,
-        prefix: &[u8],
-        mut f: F,
-    ) -> Result<()>
+    pub fn txn_for_each_live_prefix<F>(&self, txn: SeqNo, prefix: &[u8], mut f: F) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> Result<()>,
     {
@@ -947,7 +946,10 @@ mod tests {
             &set.namespace_engine("sempet").unwrap()
         ));
         // Bare and unknown-namespace classes fall back to the default engine.
-        assert!(Arc::ptr_eq(&set.engine_for_class("Product"), &set.default_engine()));
+        assert!(Arc::ptr_eq(
+            &set.engine_for_class("Product"),
+            &set.default_engine()
+        ));
         assert!(Arc::ptr_eq(
             &set.engine_for_class("vet.PetDrug"),
             &set.default_engine()
@@ -976,7 +978,10 @@ mod tests {
             EngineSet::key_namespace(b"__idx_meta__sempet.Drug__price").as_deref(),
             Some("sempet")
         );
-        assert_eq!(EngineSet::key_namespace(b"__idx_meta__Product__price"), None);
+        assert_eq!(
+            EngineSet::key_namespace(b"__idx_meta__Product__price"),
+            None
+        );
         // Global system keys.
         assert_eq!(EngineSet::key_namespace(b"__ontology__sembio::Drug"), None);
         assert_eq!(EngineSet::key_namespace(b"__ns__sembio"), None);
@@ -988,9 +993,15 @@ mod tests {
     fn index_key_routes_by_class() {
         let (_root, set) = test_set();
         let key = IndexManager::make_index_key("sempet.Drug", "price", b"10", b"p1");
-        assert!(Arc::ptr_eq(&set.engine_for_key(&key), &set.namespace_engine("sempet").unwrap()));
+        assert!(Arc::ptr_eq(
+            &set.engine_for_key(&key),
+            &set.namespace_engine("sempet").unwrap()
+        ));
         let key = IndexManager::make_index_key("Product", "price", b"10", b"p1");
-        assert!(Arc::ptr_eq(&set.engine_for_key(&key), &set.default_engine()));
+        assert!(Arc::ptr_eq(
+            &set.engine_for_key(&key),
+            &set.default_engine()
+        ));
     }
 
     #[test]
@@ -1020,9 +1031,11 @@ mod tests {
     #[test]
     fn routed_put_get_scan() {
         let (_root, set) = test_set();
-        set.put(b"sempet.Drug::001".to_vec(), b"alpha".to_vec()).unwrap();
+        set.put(b"sempet.Drug::001".to_vec(), b"alpha".to_vec())
+            .unwrap();
         set.put(b"Product::001".to_vec(), b"beta".to_vec()).unwrap();
-        set.put(b"sembio.Compound::001".to_vec(), b"gamma".to_vec()).unwrap();
+        set.put(b"sembio.Compound::001".to_vec(), b"gamma".to_vec())
+            .unwrap();
 
         assert_eq!(set.get(b"sempet.Drug::001").unwrap().unwrap(), b"alpha");
         assert_eq!(set.get(b"Product::001").unwrap().unwrap(), b"beta");
@@ -1057,10 +1070,16 @@ mod tests {
         set.txn_put(txn, b"sempet.Drug::001".to_vec(), b"v1".to_vec())
             .unwrap();
         let (engine, _) = set.txn_binding(txn).unwrap();
-        assert!(Arc::ptr_eq(&engine, &set.namespace_engine("sempet").unwrap()));
+        assert!(Arc::ptr_eq(
+            &engine,
+            &set.namespace_engine("sempet").unwrap()
+        ));
 
         // Read-your-own-writes on the bound engine.
-        assert_eq!(set.txn_get(txn, b"sempet.Drug::001").unwrap().unwrap(), b"v1");
+        assert_eq!(
+            set.txn_get(txn, b"sempet.Drug::001").unwrap().unwrap(),
+            b"v1"
+        );
         // Not visible outside the transaction before commit.
         assert!(set.get(b"sempet.Drug::001").unwrap().is_none());
 
@@ -1114,7 +1133,8 @@ mod tests {
     #[test]
     fn multi_get_preserves_order() {
         let (_root, set) = test_set();
-        set.put(b"sempet.Drug::001".to_vec(), b"a".to_vec()).unwrap();
+        set.put(b"sempet.Drug::001".to_vec(), b"a".to_vec())
+            .unwrap();
         set.put(b"Product::001".to_vec(), b"b".to_vec()).unwrap();
         let keys = vec![b"Product::001".to_vec(), b"sempet.Drug::001".to_vec()];
         let vals = set.multi_get(&keys).unwrap();

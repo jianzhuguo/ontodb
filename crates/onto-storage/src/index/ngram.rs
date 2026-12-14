@@ -34,7 +34,10 @@ impl NgramIndex {
                 vec![value.to_string()]
             };
         }
-        chars.windows(GRAM_LEN).map(|w| w.iter().collect()).collect()
+        chars
+            .windows(GRAM_LEN)
+            .map(|w| w.iter().collect())
+            .collect()
     }
 
     pub fn index(&mut self, value: &str, pk: &[u8]) {
@@ -119,7 +122,8 @@ impl NgramManager {
     }
 
     pub fn has(&self, class: &str, column: &str) -> bool {
-        self.map.contains_key(&(class.to_string(), column.to_string()))
+        self.map
+            .contains_key(&(class.to_string(), column.to_string()))
     }
 
     pub fn index_document(&mut self, class: &str, pk: &[u8], doc: &serde_json::Map<String, Value>) {
@@ -186,7 +190,10 @@ mod tests {
     #[test]
     fn ngram_short_needle_falls_back() {
         let idx = NgramIndex::default();
-        assert!(idx.candidates("应").is_none(), "single-char needle falls back to scan");
+        assert!(
+            idx.candidates("应").is_none(),
+            "single-char needle falls back to scan"
+        );
         assert!(idx.candidates("").is_none());
     }
 
@@ -197,6 +204,9 @@ mod tests {
         let doc = serde_json::json!({"name_zh": "应急演练计划"});
         mgr.index_document("T", b"pk1", doc.as_object().unwrap());
         assert!(mgr.candidates("T", "name_zh", "演练").unwrap().len() == 1);
-        assert!(mgr.candidates("T", "other", "演练").is_none(), "unindexed column -> None (scan fallback)");
+        assert!(
+            mgr.candidates("T", "other", "演练").is_none(),
+            "unindexed column -> None (scan fallback)"
+        );
     }
 }

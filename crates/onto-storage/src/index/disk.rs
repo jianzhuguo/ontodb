@@ -340,11 +340,7 @@ impl<'a> DiskRangeCursor<'a> {
             // Signalled as "entry_idx >= num" on the next seek_valid pass when
             // the left leaf is empty; for a clean step we load the left leaf here
             // and set entry_idx to its last slot (or 0 if empty).
-            let left = self
-                .leaf
-                .header()
-                .map(|h| h.left_leaf)
-                .unwrap_or(NULL_PAGE);
+            let left = self.leaf.header().map(|h| h.left_leaf).unwrap_or(NULL_PAGE);
             if left == NULL_PAGE {
                 self.finish();
             } else {
@@ -362,11 +358,7 @@ impl<'a> DiskRangeCursor<'a> {
 
     /// Walk to the previous non-empty leaf. False when at the start.
     fn step_to_left_leaf(&mut self) -> Result<bool> {
-        let mut left = self
-            .leaf
-            .header()
-            .map(|h| h.left_leaf)
-            .unwrap_or(NULL_PAGE);
+        let mut left = self.leaf.header().map(|h| h.left_leaf).unwrap_or(NULL_PAGE);
         while left != NULL_PAGE {
             let p = self.idx.get_page(left)?;
             let n = p.num_entries();
@@ -591,9 +583,11 @@ impl DiskPage {
         // Allocate space from the data area (grows backward).
         // checked_sub: data_start is u16; a bare `-=` wraps and produces a
         // garbage offset past the page (range start index 65412 on a 4096 page).
-        let new_data_start = (header.data_start as usize).checked_sub(entry_size).ok_or_else(
-            || onto_core::CoreError::Custom("page full: data_start underflow".into()),
-        )?;
+        let new_data_start = (header.data_start as usize)
+            .checked_sub(entry_size)
+            .ok_or_else(|| {
+                onto_core::CoreError::Custom("page full: data_start underflow".into())
+            })?;
         if new_data_start < new_slot_end {
             return Err(onto_core::CoreError::Custom(
                 "page full: data collides with slot array".into(),
@@ -1535,10 +1529,7 @@ impl BTreeIndex {
     /// Entries are stored as `value||0x00||pk`, so equal values form a run —
     /// O(entries) zero-copy walk that never materializes pk lists.
     /// `f` returns `false` to stop early.
-    pub fn for_each_value_count(
-        &mut self,
-        mut f: impl FnMut(&[u8], u64) -> bool,
-    ) -> Result<()> {
+    pub fn for_each_value_count(&mut self, mut f: impl FnMut(&[u8], u64) -> bool) -> Result<()> {
         let mut leaf = self.find_leftmost_leaf()?;
         let mut start_idx = 0;
         let mut cur_val: Vec<u8> = Vec::new();
@@ -2396,7 +2387,9 @@ impl BTreeIndex {
         // New unique key — try in-place insert first; split when the page is
         // full by either entry count OR byte size.
         if num < Self::max_leaf_entries()
-            && leaf.insert_leaf(insert_pos, &full_key, &[pk.clone()]).is_ok()
+            && leaf
+                .insert_leaf(insert_pos, &full_key, &[pk.clone()])
+                .is_ok()
         {
             self.put_page(&leaf)?;
         } else {
@@ -2437,11 +2430,11 @@ impl BTreeIndex {
         {
             // Seal the current leaf into the level and open the next one.
             let seal = |leaf: &mut DiskPage,
-                            leaf_id: u32,
-                            prev_id: &mut u32,
-                            min_key: &mut Vec<u8>,
-                            leaf_level: &mut Vec<(u32, Vec<u8>)>,
-                            this: &mut Self|
+                        leaf_id: u32,
+                        prev_id: &mut u32,
+                        min_key: &mut Vec<u8>,
+                        leaf_level: &mut Vec<(u32, Vec<u8>)>,
+                        this: &mut Self|
              -> Result<u32> {
                 if *prev_id != NULL_PAGE {
                     let mut prev = this.get_page(*prev_id)?;
@@ -2458,8 +2451,9 @@ impl BTreeIndex {
             for (k, pk) in &full {
                 let one: &[Vec<u8>] = std::slice::from_ref(pk);
                 if leaf_count == 0 {
-                    leaf.append_leaf(k, one)
-                        .map_err(|_| onto_core::CoreError::Custom("bulk_load: entry exceeds page".into()))?;
+                    leaf.append_leaf(k, one).map_err(|_| {
+                        onto_core::CoreError::Custom("bulk_load: entry exceeds page".into())
+                    })?;
                     min_key = k.clone();
                     leaf_count = 1;
                     continue;
@@ -2512,10 +2506,7 @@ impl BTreeIndex {
                 let node_min = level[i].1.clone();
                 let mut j = i + 1;
                 while j < level.len() && page.num_entries() < Self::max_internal_entries() {
-                    if page
-                        .append_internal(&level[j].1, level[j].0)
-                        .is_err()
-                    {
+                    if page.append_internal(&level[j].1, level[j].0).is_err() {
                         break;
                     }
                     j += 1;
@@ -2577,7 +2568,9 @@ impl BTreeIndex {
 
         for i in 0..num {
             let (k, pks) = leaf.get_leaf(i).ok_or_else(|| {
-                onto_core::CoreError::Corruption("insert_and_split_leaf: unreadable leaf slot".into())
+                onto_core::CoreError::Corruption(
+                    "insert_and_split_leaf: unreadable leaf slot".into(),
+                )
             })?;
             if !inserted && i == insert_pos {
                 all_entries.push((key.to_vec(), vec![pk.clone()]));
@@ -2725,7 +2718,9 @@ impl BTreeIndex {
             let (k, child) = match parent.get_internal(i) {
                 Some(entry) => entry,
                 None => {
-                    tracing::warn!("split_internal_and_insert: corrupted entry at slot {i}/{num}, skipping");
+                    tracing::warn!(
+                        "split_internal_and_insert: corrupted entry at slot {i}/{num}, skipping"
+                    );
                     continue;
                 }
             };
@@ -3776,7 +3771,8 @@ mod tests {
         for i in 0..2000u32 {
             let value = format!("sembio::ClinVar::{}", 1_000_000 + i);
             let pk = format!("sembio::associated_with::{}::Gene::ABC{}", i, i % 97);
-            idx.insert(value.as_bytes(), pk.into_bytes()).expect("insert");
+            idx.insert(value.as_bytes(), pk.into_bytes())
+                .expect("insert");
 
             let hits = idx.lookup(value0.as_bytes()).expect("lookup0");
             let ok = hits.iter().any(|p| p.as_slice() == pk0.as_bytes());
@@ -3852,7 +3848,8 @@ mod tests {
             for i in 0..n {
                 let value = format!("sembio::ClinVar::{}", 1_000_000 + i);
                 let pk = format!("sembio::associated_with::{}::Gene::ABC{}", i, i % 97);
-                idx.insert(value.as_bytes(), pk.into_bytes()).expect("insert");
+                idx.insert(value.as_bytes(), pk.into_bytes())
+                    .expect("insert");
             }
             let scanned = idx.range_scan(None, None).expect("scan").len();
             let mut looked = 0u32;
@@ -3883,7 +3880,9 @@ mod tests {
                     &missing[..missing.len().min(10)]
                 );
                 // First keys the leaf chain actually yields
-                let pairs = idx.range_scan_pairs(None, None, Some(5)).unwrap_or_default();
+                let pairs = idx
+                    .range_scan_pairs(None, None, Some(5))
+                    .unwrap_or_default();
                 eprintln!("  first5 pairs on chain: {:?}", pairs);
 
                 // Walk root → first_child chain (private, same module)
@@ -3919,8 +3918,8 @@ mod tests {
     fn test_insert_long_keys_many_internal_splits_no_loss() {
         let dir = tempfile::tempdir().expect("should be valid");
         let path = dir.path().join("long_keys.idx");
-        let mut idx = BTreeIndex::create(&path, "sembio.associated_with", "source")
-            .expect("should be valid");
+        let mut idx =
+            BTreeIndex::create(&path, "sembio.associated_with", "source").expect("should be valid");
 
         let n = 8000u32;
         for i in 0..n {
@@ -4028,7 +4027,10 @@ mod tests {
                 missing += 1;
             }
         }
-        assert_eq!(missing, 0, "{missing} keys missing after split/defrag traffic");
+        assert_eq!(
+            missing, 0,
+            "{missing} keys missing after split/defrag traffic"
+        );
     }
 
     /// Internal-page split must not drop entries (the production skip path).
@@ -4050,7 +4052,11 @@ mod tests {
         // Range scan must see every live pair — a dropped internal pointer
         // hides an entire subtree.
         let all = idx.range_scan(None, None).expect("scan");
-        assert_eq!(all.len(), 3000, "range_scan lost entries after internal splits");
+        assert_eq!(
+            all.len(),
+            3000,
+            "range_scan lost entries after internal splits"
+        );
 
         let mut missing = 0u32;
         for i in 0..3000u32 {

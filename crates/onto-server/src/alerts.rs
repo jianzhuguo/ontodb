@@ -111,11 +111,8 @@ impl AlertChannel for WebhookChannel {
         let url = self.url.clone();
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
         let handle = std::thread::spawn(move || -> Result<(), String> {
-            let client = std::net::TcpStream::connect_timeout(
-                &resolve_host(&url)?,
-                timeout,
-            )
-            .map_err(|e| format!("webhook connect: {e}"))?;
+            let client = std::net::TcpStream::connect_timeout(&resolve_host(&url)?, timeout)
+                .map_err(|e| format!("webhook connect: {e}"))?;
             client
                 .set_read_timeout(Some(timeout))
                 .map_err(|e| e.to_string())?;
@@ -133,7 +130,9 @@ impl AlertChannel for WebhookChannel {
                 .map_err(|e| format!("webhook write: {e}"))?;
             Ok(())
         });
-        handle.join().unwrap_or_else(|_| Err("webhook thread panicked".into()))
+        handle
+            .join()
+            .unwrap_or_else(|_| Err("webhook thread panicked".into()))
     }
 }
 
@@ -212,10 +211,7 @@ impl ChannelDispatcher {
     }
 
     /// Build a dispatcher from configuration. Always includes `LogChannel`.
-    pub fn from_config(
-        webhook_url: Option<&str>,
-        file_path: Option<&str>,
-    ) -> Self {
+    pub fn from_config(webhook_url: Option<&str>, file_path: Option<&str>) -> Self {
         let mut channels: Vec<Box<dyn AlertChannel>> = vec![Box::new(LogChannel)];
         if let Some(url) = webhook_url {
             if !url.is_empty() {
@@ -565,21 +561,20 @@ impl AlertManager {
         let current_values = self.snapshot_metric_values();
 
         for rule in &self.rules {
-            let value = current_values
-                .get(&rule.metric)
-                .copied()
-                .unwrap_or(0.0);
+            let value = current_values.get(&rule.metric).copied().unwrap_or(0.0);
 
             let exceeded = value >= rule.threshold;
 
             let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
             let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-            let tracker = trackers.entry(rule.name.to_string()).or_insert(RuleTracker {
-                status: AlertStatus::Ok,
-                last_fired: None,
-                last_resolved: None,
-                exceeded_since: None,
-            });
+            let tracker = trackers
+                .entry(rule.name.to_string())
+                .or_insert(RuleTracker {
+                    status: AlertStatus::Ok,
+                    last_fired: None,
+                    last_resolved: None,
+                    exceeded_since: None,
+                });
 
             let now = Instant::now();
 
@@ -589,8 +584,8 @@ impl AlertManager {
                 let sustained_secs = now.duration_since(since).as_secs();
 
                 // Only fire after the sustained duration has elapsed.
-                let duration_met = rule.for_duration_secs == 0
-                    || sustained_secs >= rule.for_duration_secs;
+                let duration_met =
+                    rule.for_duration_secs == 0 || sustained_secs >= rule.for_duration_secs;
 
                 let cooldown_elapsed = tracker
                     .last_fired
@@ -729,7 +724,10 @@ impl AlertManager {
         // Slow query rate: delta of cumulative counter, normalised to per-minute.
         let current_slow = self.metrics.slow_queries_total.get();
         let delta = {
-            let mut prev = self.prev_slow_queries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prev = self
+                .prev_slow_queries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let d = current_slow.saturating_sub(*prev);
             *prev = current_slow;
             d
@@ -748,8 +746,8 @@ impl AlertManager {
         map.insert(AlertMetric::ErrorRate, err_rate);
 
         // Active connections.
-        let conns = self.metrics.http_connections_active.get()
-            + self.metrics.tcp_connections_active.get();
+        let conns =
+            self.metrics.http_connections_active.get() + self.metrics.tcp_connections_active.get();
         map.insert(AlertMetric::ActiveConnections, conns as f64);
 
         map
@@ -764,12 +762,19 @@ impl AlertManager {
     /// Count of currently firing alerts.
     pub fn firing_count(&self) -> usize {
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        states.values().filter(|s| s.status == AlertStatus::Firing).count()
+        states
+            .values()
+            .filter(|s| s.status == AlertStatus::Firing)
+            .count()
     }
 
     /// Names of the delivery channels this manager dispatches to.
     pub fn channel_names(&self) -> Vec<String> {
-        self.dispatcher.channel_names().iter().map(|s| s.to_string()).collect()
+        self.dispatcher
+            .channel_names()
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
     }
 }
 
@@ -787,10 +792,7 @@ fn metric_label(m: AlertMetric) -> &'static str {
 pub type SharedAlertManager = Arc<AlertManager>;
 
 /// Spawn the background evaluation loop. Returns the shared manager.
-pub fn spawn_alert_loop(
-    metrics: SharedMetrics,
-    config: AlertConfig,
-) -> SharedAlertManager {
+pub fn spawn_alert_loop(metrics: SharedMetrics, config: AlertConfig) -> SharedAlertManager {
     let manager = Arc::new(AlertManager::new(metrics, &config));
     let mgr = manager.clone();
     let interval = Duration::from_secs(config.check_interval_secs.max(5));
@@ -918,7 +920,10 @@ mod tests {
         let (mgr, metrics) = manager_with(config);
         metrics.http_connections_active.set(150);
         mgr.evaluate();
-        assert_eq!(state_of(&mgr, "active_connections_warning").status, AlertStatus::Firing);
+        assert_eq!(
+            state_of(&mgr, "active_connections_warning").status,
+            AlertStatus::Firing
+        );
 
         metrics.http_connections_active.set(0);
         mgr.evaluate();
@@ -952,11 +957,21 @@ mod tests {
         mgr.evaluate(); // re-exceed inside cooldown → no re-fire
 
         let st = state_of(&mgr, "active_connections_warning");
-        assert_ne!(st.status, AlertStatus::Firing, "cooldown must block re-fire");
-        assert_eq!(st.current_value, 150.0, "value still tracked during cooldown");
+        assert_ne!(
+            st.status,
+            AlertStatus::Firing,
+            "cooldown must block re-fire"
+        );
+        assert_eq!(
+            st.current_value, 150.0,
+            "value still tracked during cooldown"
+        );
 
         let content = std::fs::read_to_string(&file).unwrap();
-        let fired = content.lines().filter(|l| l.contains("\"action\":\"fired\"")).count();
+        let fired = content
+            .lines()
+            .filter(|l| l.contains("\"action\":\"fired\""))
+            .count();
         assert_eq!(fired, 1, "exactly one fired event despite two exceedances");
     }
 
@@ -1014,7 +1029,9 @@ mod tests {
         dispatcher.dispatch(&sample_event("fired"));
 
         assert_eq!(*seen.lock().unwrap(), vec!["test_rule".to_string()]);
-        assert!(std::fs::read_to_string(&path).unwrap().contains("test_rule"));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("test_rule"));
     }
 
     #[test]
@@ -1022,7 +1039,8 @@ mod tests {
         let d = ChannelDispatcher::from_config(None, None);
         assert_eq!(d.channel_names(), vec!["log"]);
 
-        let d = ChannelDispatcher::from_config(Some("http://example.com/hook"), Some("/tmp/a.jsonl"));
+        let d =
+            ChannelDispatcher::from_config(Some("http://example.com/hook"), Some("/tmp/a.jsonl"));
         assert_eq!(d.channel_names(), vec!["log", "webhook", "file"]);
 
         // Empty strings are ignored, log channel always present.

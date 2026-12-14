@@ -144,25 +144,26 @@ impl CompactionWorker {
             .name("compaction-worker".into())
             .stack_size(32 * 1024 * 1024) // 32MB stack for large sort operations
             .spawn(move || {
-            let mut worker = Self {
-                levels: levels_clone,
-                options,
-                sst_counter,
-                receiver,
-                notif_sender: Some(notif_sender),
-                sst_cache: HashMap::new(),
-                pending_deletions: Vec::new(),
-                cooldown_until: None,
-                last_l6_merge: None,
-                last_flush_at: None,
-                no_win_streak: vec![0; initial_levels_len],
-                no_win_until: vec![None; initial_levels_len],
-                last_compact: vec![None; initial_levels_len],
-                debt: debt_clone,
-                index_rebuild_done,
-            };
-            worker.run();
-        }).expect("failed to spawn compaction worker thread");
+                let mut worker = Self {
+                    levels: levels_clone,
+                    options,
+                    sst_counter,
+                    receiver,
+                    notif_sender: Some(notif_sender),
+                    sst_cache: HashMap::new(),
+                    pending_deletions: Vec::new(),
+                    cooldown_until: None,
+                    last_l6_merge: None,
+                    last_flush_at: None,
+                    no_win_streak: vec![0; initial_levels_len],
+                    no_win_until: vec![None; initial_levels_len],
+                    last_compact: vec![None; initial_levels_len],
+                    debt: debt_clone,
+                    index_rebuild_done,
+                };
+                worker.run();
+            })
+            .expect("failed to spawn compaction worker thread");
 
         (levels, sender, notif_receiver, handle, debt)
     }
@@ -285,7 +286,9 @@ impl CompactionWorker {
             return;
         }
         if let Some(ref sender) = self.notif_sender {
-            let _ = sender.send(CompactionNotification::Compacted { evicted_paths: paths });
+            let _ = sender.send(CompactionNotification::Compacted {
+                evicted_paths: paths,
+            });
         }
     }
 
@@ -351,7 +354,10 @@ impl CompactionWorker {
         const MAX_FILES_PER_LEVEL: usize = 1000;
         let excessive_files = {
             let levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
-            levels.iter().enumerate().any(|(i, l)| i > 0 && l.len() > MAX_FILES_PER_LEVEL)
+            levels
+                .iter()
+                .enumerate()
+                .any(|(i, l)| i > 0 && l.len() > MAX_FILES_PER_LEVEL)
         };
 
         if excessive_files {
@@ -461,8 +467,7 @@ impl CompactionWorker {
                         let passes = if best_files > CRITICAL_FILES { 8 } else { 1 };
                         for pass in 0..passes {
                             let files_now = {
-                                let levels =
-                                    self.levels.lock().unwrap_or_else(|e| e.into_inner());
+                                let levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
                                 levels.get(deepest).map(|l| l.len()).unwrap_or(0)
                             };
                             if files_now <= 64 {
@@ -482,8 +487,7 @@ impl CompactionWorker {
                                 *slot = Some(std::time::Instant::now());
                             }
                             let files_after = {
-                                let levels =
-                                    self.levels.lock().unwrap_or_else(|e| e.into_inner());
+                                let levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
                                 levels.get(deepest).map(|l| l.len()).unwrap_or(0)
                             };
                             if files_after < files_now {
@@ -651,7 +655,8 @@ impl CompactionWorker {
                 .map(|i| self.compaction_score(&levels, i))
                 .fold(0.0f64, f64::max)
         };
-        self.debt.store((max_score * 100.0) as u64, Ordering::Relaxed);
+        self.debt
+            .store((max_score * 100.0) as u64, Ordering::Relaxed);
     }
 
     /// Returns the target size for a level.
@@ -809,7 +814,9 @@ impl CompactionWorker {
         // Step 2: Find overlapping SSTables in level N+1 (snapshot, don't remove)
         // Cap total SSTables opened simultaneously to bound memory usage.
         // Each open SSTable holds bloom filter + index + block cache in memory.
-        let max_overlap = MAX_SSTABLES_PER_MERGE.saturating_sub(ssts_to_compact.len()).max(2);
+        let max_overlap = MAX_SSTABLES_PER_MERGE
+            .saturating_sub(ssts_to_compact.len())
+            .max(2);
         let source_bytes: u64 = ssts_to_compact.iter().map(|s| s.size).sum();
         let next_level = level + 1;
         let (next_level_ssts, empty_next): (Vec<SsTableInfo>, Vec<SsTableInfo>) = {
@@ -905,9 +912,7 @@ impl CompactionWorker {
                     let shadowed = match Self::tombstone_span(&s.path) {
                         Some((lo, hi)) => shallow
                             .iter()
-                            .filter(|o| {
-                                Self::ranges_overlap(&lo, &hi, &o.min_key, &o.max_key)
-                            })
+                            .filter(|o| Self::ranges_overlap(&lo, &hi, &o.min_key, &o.max_key))
                             .cloned()
                             .collect::<Vec<_>>(),
                         None => Vec::new(),
@@ -925,8 +930,7 @@ impl CompactionWorker {
                     // count-only, so dozens of shallow L0 files blew heap
                     // (observed 897MB alloc / process death mid-merge).
                     let shadowed_bytes: u64 = shadowed.iter().map(|o| o.size).sum();
-                    let projected_bytes =
-                        kept_bytes + s.size + shadowed_bytes + next_level_bytes;
+                    let projected_bytes = kept_bytes + s.size + shadowed_bytes + next_level_bytes;
                     if projected > expand_cap || projected_bytes > MAX_MERGE_INPUT_BYTES {
                         excluded_inputs.push(s.path.clone());
                         continue;
@@ -998,8 +1002,10 @@ impl CompactionWorker {
         }
 
         // Create streaming merge iterator
-        let mut merge_iter = crate::lsm::streaming_merge::StreamingMergeIterator::new(&all_sst_paths)
-            .map_err(|e| onto_core::CoreError::Custom(format!("Failed to create merge iterator: {}", e)))?;
+        let mut merge_iter =
+            crate::lsm::streaming_merge::StreamingMergeIterator::new(&all_sst_paths).map_err(
+                |e| onto_core::CoreError::Custom(format!("Failed to create merge iterator: {}", e)),
+            )?;
 
         // Step 4: Stream entries with dedup + tombstone cleanup, write directly to new SSTables
         // 256MB raw ≈ 64MB compressed at the ~4x ratio this data sees. The old
@@ -1013,8 +1019,7 @@ impl CompactionWorker {
         // entries (post-cleanup rebalance); 120s aborted those merges and the
         // LSM could never converge.
         const MERGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-        let mut builder =
-            SsTableBuilder::with_expected_entries(target_sst_size as usize / 32);
+        let mut builder = SsTableBuilder::with_expected_entries(target_sst_size as usize / 32);
         builder.set_compression_level(self.options.compression_level);
         let mut new_ssts: Vec<SsTableInfo> = Vec::new();
         let mut current_size = 0usize;
@@ -1252,8 +1257,8 @@ impl CompactionWorker {
         let batch_disk: u64 = batch.iter().map(|s| s.size).sum();
         let est_raw = batch_disk.saturating_mul(3);
         let max_outputs = (batch.len() as u64).saturating_sub(1).max(1);
-        let target_sst_size: usize = (est_raw / max_outputs)
-            .clamp(256 * 1024 * 1024, 320 * 1024 * 1024) as usize;
+        let target_sst_size: usize =
+            (est_raw / max_outputs).clamp(256 * 1024 * 1024, 320 * 1024 * 1024) as usize;
         // Futility pre-check: est_outputs = floor(est_raw / cut) + tail.
         // When that reaches n the batch is already at output granularity and
         // the merge cannot drop file count (or shrink size) — previously such
@@ -1290,18 +1295,15 @@ impl CompactionWorker {
         };
 
         let paths: Vec<PathBuf> = batch.iter().map(|s| s.path.clone()).collect();
-        let mut merge_iter =
-            crate::lsm::streaming_merge::StreamingMergeIterator::new(&paths)
-                .map_err(|e| {
-                    onto_core::CoreError::Custom(format!(
-                        "L{} self-merge iterator failed: {}",
-                        level,
-                        e
-                    ))
-                })?;
+        let mut merge_iter = crate::lsm::streaming_merge::StreamingMergeIterator::new(&paths)
+            .map_err(|e| {
+                onto_core::CoreError::Custom(format!(
+                    "L{} self-merge iterator failed: {}",
+                    level, e
+                ))
+            })?;
 
-        let mut builder =
-            SsTableBuilder::with_expected_entries(target_sst_size as usize / 32);
+        let mut builder = SsTableBuilder::with_expected_entries(target_sst_size as usize / 32);
         builder.set_compression_level(self.options.compression_level);
         let mut new_ssts: Vec<SsTableInfo> = Vec::new();
         let mut current_size = 0usize;
@@ -1324,9 +1326,7 @@ impl CompactionWorker {
                 continue;
             }
 
-            if kind == EntryKind::Delete
-                && Self::tombstone_safe_to_drop(&key, &survivor_ranges)
-            {
+            if kind == EntryKind::Delete && Self::tombstone_safe_to_drop(&key, &survivor_ranges) {
                 last_key = Some(key);
                 continue;
             }
@@ -1434,7 +1434,9 @@ impl CompactionWorker {
         };
 
         if let Some(ref sender) = self.notif_sender {
-            let _ = sender.send(CompactionNotification::Compacted { evicted_paths: evicted });
+            let _ = sender.send(CompactionNotification::Compacted {
+                evicted_paths: evicted,
+            });
         }
 
         tracing::info!(
@@ -1491,9 +1493,9 @@ impl CompactionWorker {
         // ≈ 96-192MB builder data.
         const MAX_BATCH_FILES: usize = 8;
         const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024; // 256MB cap
-        // Uncompressed cut target. Must beat the ~4x zstd gap or N inputs
-        // regenerate N outputs (observed: before=2 after=2, before=3 after=3
-        // discards that stalled L6 at 790 files / score ~44).
+                                                        // Uncompressed cut target. Must beat the ~4x zstd gap or N inputs
+                                                        // regenerate N outputs (observed: before=2 after=2, before=3 after=3
+                                                        // discards that stalled L6 at 790 files / score ~44).
         const TARGET_OUTPUT_MIN: u64 = 384 * 1024 * 1024;
         const TARGET_OUTPUT_MAX: u64 = 768 * 1024 * 1024;
         const MIN_FILES: usize = 2;
@@ -1515,7 +1517,8 @@ impl CompactionWorker {
             {
                 let mut levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
                 let deepest = levels.len().saturating_sub(1);
-                let empty_set: std::collections::HashSet<PathBuf> = empties.iter().cloned().collect();
+                let empty_set: std::collections::HashSet<PathBuf> =
+                    empties.iter().cloned().collect();
                 levels[deepest].retain(|s| !empty_set.contains(&s.path));
             }
             for p in &empties {
@@ -1581,14 +1584,14 @@ impl CompactionWorker {
             "Last-level batched self-merge starting"
         );
 
-        let mut merge_iter =
-            match crate::lsm::streaming_merge::StreamingMergeIterator::new(&paths) {
-                Ok(iter) => iter,
-                Err(e) => {
-                    tracing::warn!("Failed to create last-level merge iterator: {}", e);
-                    return Ok(());
-                }
-            };
+        let mut merge_iter = match crate::lsm::streaming_merge::StreamingMergeIterator::new(&paths)
+        {
+            Ok(iter) => iter,
+            Err(e) => {
+                tracing::warn!("Failed to create last-level merge iterator: {}", e);
+                return Ok(());
+            }
+        };
         if !merge_iter.has_next() {
             return Ok(());
         }
@@ -1702,7 +1705,9 @@ impl CompactionWorker {
         }
         if let Some(ref sender) = self.notif_sender {
             let evicted: Vec<PathBuf> = batch.iter().map(|s| s.path.clone()).collect();
-            let _ = sender.send(CompactionNotification::Compacted { evicted_paths: evicted });
+            let _ = sender.send(CompactionNotification::Compacted {
+                evicted_paths: evicted,
+            });
         }
 
         tracing::info!(
@@ -1805,13 +1810,14 @@ impl CompactionWorker {
 
         // Use streaming merge iterator - entries come out sorted by key, with
         // newest seq_no first for each key (dedup happens on-the-fly)
-        let mut merge_iter = match crate::lsm::streaming_merge::StreamingMergeIterator::new(&sst_paths) {
-            Ok(iter) => iter,
-            Err(e) => {
-                tracing::warn!("Failed to create streaming merge iterator: {}", e);
-                return Ok(());
-            }
-        };
+        let mut merge_iter =
+            match crate::lsm::streaming_merge::StreamingMergeIterator::new(&sst_paths) {
+                Ok(iter) => iter,
+                Err(e) => {
+                    tracing::warn!("Failed to create streaming merge iterator: {}", e);
+                    return Ok(());
+                }
+            };
 
         if !merge_iter.has_next() {
             return Ok(());
@@ -1821,8 +1827,7 @@ impl CompactionWorker {
         // StreamingMergeIterator returns entries sorted by key, with largest seq_no
         // first for duplicate keys. We keep only the first occurrence of each key.
         let mut new_ssts: Vec<SsTableInfo> = Vec::new();
-        let mut builder =
-            SsTableBuilder::with_expected_entries(target_output_size as usize / 32);
+        let mut builder = SsTableBuilder::with_expected_entries(target_output_size as usize / 32);
         builder.set_compression_level(self.options.compression_level);
         let mut current_size: u64 = 0;
         let mut batch_min_key: Vec<u8> = Vec::new();
@@ -1861,7 +1866,10 @@ impl CompactionWorker {
                 // Throttle: yield between SST flushes to avoid starving queries
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 let id = self.sst_counter.fetch_add(1, Ordering::Relaxed);
-                let path = self.options.data_dir.join(format!("L{}_{}.sst", target_level, id));
+                let path = self
+                    .options
+                    .data_dir
+                    .join(format!("L{}_{}.sst", target_level, id));
                 tracing::info!(
                     "Merge flushing SST: current_size={} ({}MB)",
                     current_size,
@@ -1885,7 +1893,10 @@ impl CompactionWorker {
         // Flush remaining entries
         if !batch_min_key.is_empty() {
             let id = self.sst_counter.fetch_add(1, Ordering::Relaxed);
-            let path = self.options.data_dir.join(format!("L{}_{}.sst", target_level, id));
+            let path = self
+                .options
+                .data_dir
+                .join(format!("L{}_{}.sst", target_level, id));
             let sst = builder.build(&path)?;
             let metadata = fs::metadata(&path)?;
             new_ssts.push(SsTableInfo {
@@ -2051,7 +2062,10 @@ mod tests {
         }
     }
 
-    fn read_winner(levels: &Arc<Mutex<Vec<Vec<SsTableInfo>>>>, key: &[u8]) -> Option<Option<Vec<u8>>> {
+    fn read_winner(
+        levels: &Arc<Mutex<Vec<Vec<SsTableInfo>>>>,
+        key: &[u8],
+    ) -> Option<Option<Vec<u8>>> {
         let lv = levels.lock().unwrap();
         for l in lv.iter() {
             for s in l.iter().rev() {
@@ -2155,11 +2169,8 @@ mod tests {
         );
         assert!(t.size < a.size, "test needs T smaller than A (size-first)");
 
-        let levels: Arc<Mutex<Vec<Vec<SsTableInfo>>>> = Arc::new(Mutex::new(vec![
-            Vec::new(),
-            vec![t, a],
-            Vec::new(),
-        ]));
+        let levels: Arc<Mutex<Vec<Vec<SsTableInfo>>>> =
+            Arc::new(Mutex::new(vec![Vec::new(), vec![t, a], Vec::new()]));
 
         let (_tx, rx) = mpsc::channel();
         let (ntx, _nrx) = mpsc::channel();

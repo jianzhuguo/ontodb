@@ -3,10 +3,10 @@
 //! Provides a streaming interface for applying graph changes incrementally
 //! without full graph rebuilds.
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use parking_lot::Mutex;
 
 /// A graph change event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,13 +162,16 @@ impl GraphStream {
 
         for event in events {
             match event {
-                GraphEvent::VertexAdded { id, labels, properties } => {
+                GraphEvent::VertexAdded {
+                    id,
+                    labels,
+                    properties,
+                } => {
                     let mut vertex = crate::model::Vertex::new(id, labels.clone());
                     for (k, v) in properties {
-                        vertex.properties.insert(
-                            k.clone(),
-                            crate::model::PropValue::String(v.clone()),
-                        );
+                        vertex
+                            .properties
+                            .insert(k.clone(), crate::model::PropValue::String(v.clone()));
                     }
                     store.add_vertex(vertex)?;
                     applied += 1;
@@ -177,13 +180,17 @@ impl GraphStream {
                     store.delete_vertex(id)?;
                     applied += 1;
                 }
-                GraphEvent::EdgeAdded { id, source, target, label, properties } => {
+                GraphEvent::EdgeAdded {
+                    id,
+                    source,
+                    target,
+                    label,
+                    properties,
+                } => {
                     let mut edge = crate::model::Edge::new(id, source, target, label);
                     for (k, v) in properties {
-                        edge.properties.insert(
-                            k.clone(),
-                            crate::model::PropValue::String(v.clone()),
-                        );
+                        edge.properties
+                            .insert(k.clone(), crate::model::PropValue::String(v.clone()));
                     }
                     store.add_edge(edge)?;
                     applied += 1;

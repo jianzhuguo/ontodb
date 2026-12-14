@@ -90,7 +90,8 @@ impl Ord for HeapEntry {
     /// For same key, we want LARGER seq_no to come out FIRST from max-heap.
     fn cmp(&self, other: &Self) -> Ordering {
         // Key: smaller key = higher priority -> reverse for max-heap
-        other.key_bytes()
+        other
+            .key_bytes()
             .cmp(self.key_bytes())
             // Seq_no: larger seq_no = higher priority -> keep ascending for max-heap
             // (max-heap pops the largest, so larger seq_no comes first)
@@ -117,14 +118,16 @@ impl StreamingMergeIterator {
     /// Creates a new streaming merge iterator from multiple SSTable paths.
     pub fn new(sst_paths: &[impl AsRef<Path>]) -> Result<Self, Box<dyn std::error::Error>> {
         let mut heap = BinaryHeap::new();
-        let mut sources: Vec<Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>, SeqNo, EntryKind)>>> = Vec::new();
+        let mut sources: Vec<Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>, SeqNo, EntryKind)>>> =
+            Vec::new();
 
         for (idx, path) in sst_paths.iter().enumerate() {
             let sst = SsTable::open(path)?;
             let iter = SstEntryIterator::new(sst)?;
-            
+
             // Collect first entry from each iterator
-            let mut iter_box: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>, SeqNo, EntryKind)>> = Box::new(iter);
+            let mut iter_box: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>, SeqNo, EntryKind)>> =
+                Box::new(iter);
             if let Some(entry) = iter_box.next() {
                 heap.push(HeapEntry {
                     key: entry.0,
@@ -138,7 +141,7 @@ impl StreamingMergeIterator {
         }
 
         let current = heap.pop();
-        
+
         Ok(Self {
             heap,
             sources,
@@ -166,7 +169,7 @@ impl StreamingMergeIterator {
     /// Windows, escalate to a process-fatal heap-corruption crash (0xc0000374).
     pub fn next(&mut self) -> Option<HeapEntry> {
         let result = self.current.take();
-        
+
         // Refill from the source that provided the current entry
         if let Some(ref entry) = result {
             let source_idx = entry.source_idx;
@@ -195,10 +198,10 @@ impl StreamingMergeIterator {
                 }
             }
         }
-        
+
         // Get next from heap
         self.current = self.heap.pop();
-        
+
         result
     }
 }
@@ -335,7 +338,7 @@ mod tests {
         // For max-heap: larger value has higher priority
         // entry_b (seq_no=20) should have higher priority than entry_a (seq_no=10) for same key
         assert_eq!(entry_b.cmp(&entry_a), Ordering::Greater);
-        
+
         // entry_c (key2) should have higher priority than entry_a (key1) because key2 > key1
         // but we want smaller key first, so entry_a should have higher priority
         // In max-heap, Greater means higher priority
@@ -348,7 +351,7 @@ mod tests {
     fn test_binary_heap_ordering() {
         // Test BinaryHeap behavior with our Ord implementation
         let mut heap = BinaryHeap::new();
-        
+
         // Push entries with same key, different seq_no
         heap.push(HeapEntry {
             key: b"key1".to_vec(),
@@ -371,16 +374,16 @@ mod tests {
             kind: EntryKind::Put,
             source_idx: 0,
         });
-        
+
         // Pop should return: key1/seq20 (newest first for same key), then key1/seq10, then key2/seq5
         let first = heap.pop().unwrap();
         assert_eq!(first.key, b"key1");
         assert_eq!(first.seq_no, 20); // Newest first
-        
+
         let second = heap.pop().unwrap();
         assert_eq!(second.key, b"key1");
         assert_eq!(second.seq_no, 10);
-        
+
         let third = heap.pop().unwrap();
         assert_eq!(third.key, b"key2");
         assert_eq!(third.seq_no, 5);

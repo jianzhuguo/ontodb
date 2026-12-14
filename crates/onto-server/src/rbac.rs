@@ -207,7 +207,10 @@ pub struct BootstrapOutcome {
 ///   epoch bumps, re-asserted at every start).
 /// - Any later start without the flag is a no-op; the token is never
 ///   re-printed.
-pub fn bootstrap_admin(svc: &PolicyService, injected_token: Option<&str>) -> Result<BootstrapOutcome> {
+pub fn bootstrap_admin(
+    svc: &PolicyService,
+    injected_token: Option<&str>,
+) -> Result<BootstrapOutcome> {
     let first_run = svc.engine.principals().is_empty();
     let token = match injected_token {
         Some(t) if !t.trim().is_empty() => Some((t.to_string(), false)),
@@ -326,7 +329,11 @@ mod tests {
 
         // Built-in roles exist with the tier grants on NAMESPACE *.
         let eng: &PolicyEngine = &svc.engine;
-        for role in [BUILTIN_ROLE_READONLY, BUILTIN_ROLE_READWRITE, BUILTIN_ROLE_ADMIN] {
+        for role in [
+            BUILTIN_ROLE_READONLY,
+            BUILTIN_ROLE_READWRITE,
+            BUILTIN_ROLE_ADMIN,
+        ] {
             assert!(eng.role_exists(role), "role {role} must exist");
         }
         assert_eq!(eng.grants_for_role(BUILTIN_ROLE_READONLY).len(), 2);
@@ -386,10 +393,7 @@ mod tests {
             grants_before,
             "grants must not duplicate"
         );
-        assert_eq!(
-            svc.engine.authenticate_token("sec-1").unwrap().id,
-            "alice"
-        );
+        assert_eq!(svc.engine.authenticate_token("sec-1").unwrap().id, "alice");
     }
 
     #[test]
@@ -418,20 +422,14 @@ mod tests {
             key("sec-b", Permission::ReadOnly, None),
         ]);
         migrate_api_keys(&cfg, &svc).unwrap();
-        assert_eq!(
-            svc.engine.authenticate_token("sec-a").unwrap().id,
-            "alice"
-        );
+        assert_eq!(svc.engine.authenticate_token("sec-a").unwrap().id, "alice");
         let derived = svc.engine.authenticate_token("sec-b").unwrap().id;
         assert!(derived.starts_with("key_"), "derived id: {derived}");
         assert_eq!(derived.len(), 4 + 8, "derived id: {derived}");
 
         // Stable across re-runs (same key → same id, no second principal).
         migrate_api_keys(&cfg, &svc).unwrap();
-        assert_eq!(
-            svc.engine.authenticate_token("sec-b").unwrap().id,
-            derived
-        );
+        assert_eq!(svc.engine.authenticate_token("sec-b").unwrap().id, derived);
         assert_eq!(svc.engine.principals().len(), 2);
     }
 

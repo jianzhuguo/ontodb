@@ -148,7 +148,10 @@ impl<'a> ValuePkCursor<'a> {
         if self.pk_idx >= vals.len() {
             return None;
         }
-        Some((leaf.keys[self.pos.idx].as_slice(), vals[self.pk_idx].as_slice()))
+        Some((
+            leaf.keys[self.pos.idx].as_slice(),
+            vals[self.pk_idx].as_slice(),
+        ))
     }
 
     /// Move to the next (value, pk).
@@ -268,7 +271,10 @@ impl<'a> ValuePkRevCursor<'a> {
         if self.pk_idx >= vals.len() {
             return None;
         }
-        Some((leaf.keys[self.pos.idx].as_slice(), vals[self.pk_idx].as_slice()))
+        Some((
+            leaf.keys[self.pos.idx].as_slice(),
+            vals[self.pk_idx].as_slice(),
+        ))
     }
 
     /// Move to the previous (value, pk).
@@ -1262,11 +1268,7 @@ impl BPlusTree {
 
     /// Like [`Self::gt_scan`], keeping values. Output sorted by value.
     /// `limit` stops early once that many pks are collected.
-    pub fn gt_scan_pairs(
-        &self,
-        threshold: &[u8],
-        limit: Option<usize>,
-    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub fn gt_scan_pairs(&self, threshold: &[u8], limit: Option<usize>) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut cur = self.gt_cursor(threshold);
         let mut result = Vec::new();
         while let Some((val, pk)) = cur.current() {
@@ -1281,11 +1283,7 @@ impl BPlusTree {
 
     /// Like [`Self::lt_scan`], keeping values. Output sorted by value.
     /// `limit` stops early once that many pks are collected.
-    pub fn lt_scan_pairs(
-        &self,
-        threshold: &[u8],
-        limit: Option<usize>,
-    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub fn lt_scan_pairs(&self, threshold: &[u8], limit: Option<usize>) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut cur = self.lt_cursor(threshold);
         let mut result = Vec::new();
         while let Some((val, pk)) = cur.current() {
@@ -1300,7 +1298,11 @@ impl BPlusTree {
 
     /// Borrowed (value, pk) walk in value order. Values are never cloned;
     /// `current` returns slices into the tree. Used by the mem+disk merge.
-    pub fn range_cursor<'a>(&'a self, low: Option<&[u8]>, high: Option<&[u8]>) -> ValuePkCursor<'a> {
+    pub fn range_cursor<'a>(
+        &'a self,
+        low: Option<&[u8]>,
+        high: Option<&[u8]>,
+    ) -> ValuePkCursor<'a> {
         let mut c = ValuePkCursor {
             tree: self,
             pos: match low {
@@ -1356,12 +1358,10 @@ impl BPlusTree {
                         idx: 0,
                     }
                 }
-                Some(Node::Internal(n)) => {
-                    match n.children.first() {
-                        Some(&child) if self.nodes.contains_key(&child) => current = child,
-                        _ => break,
-                    }
-                }
+                Some(Node::Internal(n)) => match n.children.first() {
+                    Some(&child) if self.nodes.contains_key(&child) => current = child,
+                    _ => break,
+                },
                 None => break,
             }
         }
@@ -1441,7 +1441,12 @@ impl BPlusTree {
                     // All keys in this leaf are > target — step to previous leaf.
                     leaf_id = self.prev_leaf(leaf_id)?;
                 }
-                Err(i) => return Some(Cursor { leaf_id, idx: i - 1 }),
+                Err(i) => {
+                    return Some(Cursor {
+                        leaf_id,
+                        idx: i - 1,
+                    })
+                }
             }
         }
     }
@@ -1684,7 +1689,6 @@ impl BPlusTree {
     }
 }
 
-
 // ======================================================================
 //  Tests
 // ======================================================================
@@ -1789,7 +1793,11 @@ mod tests {
             .iter()
             .filter(|k| k.as_bytes() >= low.as_slice())
             .count();
-        assert_eq!(got.len(), expected_count, "range_scan(lower) count mismatch");
+        assert_eq!(
+            got.len(),
+            expected_count,
+            "range_scan(lower) count mismatch"
+        );
 
         let gte = tree.gte_scan(&low);
         let gte_str: Vec<String> = gte
@@ -2329,7 +2337,12 @@ mod tests {
         let root = tree.root;
         fn verify_parents_bulk(tree: &BPlusTree, node_id: u64, expected_parent: Option<u64>) {
             let node = tree.get_node(node_id).expect("node should exist");
-            assert_eq!(node.parent_id(), expected_parent, "node {} bad parent", node_id);
+            assert_eq!(
+                node.parent_id(),
+                expected_parent,
+                "node {} bad parent",
+                node_id
+            );
             if let Node::Internal(n) = node {
                 for &child_id in &n.children {
                     verify_parents_bulk(tree, child_id, Some(node_id));
@@ -2582,5 +2595,4 @@ mod tests {
         let range = tree.range_scan(Some(b"000050"), Some(b"000099"));
         assert_eq!(range.len(), 50);
     }
-
 }

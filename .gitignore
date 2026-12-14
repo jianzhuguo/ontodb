@@ -229,3 +229,5 @@ BP_*.pdf
 # SemMesh bridge cases (local only, never committed)
 examples/execont/semmesh_contract.sql
 examples/execont/test_execont_m4.py
+
+*.o

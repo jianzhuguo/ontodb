@@ -3,13 +3,13 @@
 //! Covers: BFS (sequential + parallel), Dijkstra, PageRank, cache operations,
 //! and incremental updates.
 
+#[cfg(feature = "enterprise")]
+use onto_graph::analytics::{betweenness_centrality, dijkstra};
 use onto_graph::{
     analytics::{connected_components, pagerank},
     store::EdgeChange,
     Direction, Edge, GraphStore, PropValue, Vertex,
 };
-#[cfg(feature = "enterprise")]
-use onto_graph::analytics::{betweenness_centrality, dijkstra};
 use rand::Rng;
 use std::time::Instant;
 
@@ -51,7 +51,11 @@ fn build_social_graph(num_vertices: usize, avg_edges_per_vertex: usize) -> Graph
 }
 
 /// Build a biomedical graph (Drug-Disease-Protein).
-fn build_biomedical_graph(num_drugs: usize, num_diseases: usize, num_proteins: usize) -> GraphStore {
+fn build_biomedical_graph(
+    num_drugs: usize,
+    num_diseases: usize,
+    num_proteins: usize,
+) -> GraphStore {
     let store = GraphStore::new();
     let mut rng = rand::thread_rng();
 
@@ -245,9 +249,7 @@ fn bench_betweenness_centrality(store: &GraphStore, sample_size: usize) {
     // Use a smaller subgraph for betweenness (O(VE) is expensive)
     let subgraph = if store.vertex_count() > sample_size {
         let sub = GraphStore::new();
-        let vertices: Vec<String> = (0..sample_size)
-            .map(|i| format!("v{}", i))
-            .collect();
+        let vertices: Vec<String> = (0..sample_size).map(|i| format!("v{}", i)).collect();
         for v in &vertices {
             if let Some(vertex) = store.get_vertex(v) {
                 let _ = sub.add_vertex(vertex);

@@ -15,7 +15,11 @@ fn flush() {
 }
 
 fn main() {
-    let path = PathBuf::from(std::env::args().nth(1).expect("usage: dbg_sst_scan_one <path>"));
+    let path = PathBuf::from(
+        std::env::args()
+            .nth(1)
+            .expect("usage: dbg_sst_scan_one <path>"),
+    );
     let name = path.file_name().unwrap().to_string_lossy().to_string();
     println!("START {name}");
     flush();
@@ -49,7 +53,10 @@ fn main() {
         if vlen > max_val {
             max_val = vlen;
             if vlen > 1_000_000 {
-                let preview: String = String::from_utf8_lossy(&entry.key).chars().take(60).collect();
+                let preview: String = String::from_utf8_lossy(&entry.key)
+                    .chars()
+                    .take(60)
+                    .collect();
                 println!("BIGVAL entry#{n} vlen={vlen} klen={klen} key={preview}");
                 flush();
                 big_vals.push((vlen, preview));

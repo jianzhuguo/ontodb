@@ -6,7 +6,10 @@
 //! Generates multiple candidate plans and selects the lowest-cost one.
 
 use super::cost::{CostEstimate, CostModel, FilterSelectivity, IndexStats, TableStats};
-use crate::parser::{FilterExpr, JoinClause, JoinOn, JoinType, LiteralValue, OrderBy, QueryAst, SelectColumns, SelectItem};
+use crate::parser::{
+    FilterExpr, JoinClause, JoinOn, JoinType, LiteralValue, OrderBy, QueryAst, SelectColumns,
+    SelectItem,
+};
 use onto_core::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -586,7 +589,8 @@ impl QueryPlanner {
             };
 
             if let Some((col_a, col_b)) = col_pair {
-                let cross_refs: Vec<JoinClause> = cross_joins.iter().map(|j| (*j).clone()).collect();
+                let cross_refs: Vec<JoinClause> =
+                    cross_joins.iter().map(|j| (*j).clone()).collect();
                 let table_a = Self::table_for_column(&col_a, main_table, main_alias, &cross_refs);
                 let table_b = Self::table_for_column(&col_b, main_table, main_alias, &cross_refs);
 
@@ -868,7 +872,7 @@ impl QueryPlanner {
                     &stats,
                     index,
                     &main_filter,
-                            &resolved_joins,
+                    &resolved_joins,
                     group_by,
                     having,
                     order_by,
@@ -1040,8 +1044,12 @@ impl QueryPlanner {
         use crate::parser::LiteralValue;
         let lit_has = |l: &LiteralValue| matches!(l, LiteralValue::Column(_));
         match expr {
-            FilterExpr::Eq(_, v) | FilterExpr::Ne(_, v) | FilterExpr::Gt(_, v)
-            | FilterExpr::Lt(_, v) | FilterExpr::Gte(_, v) | FilterExpr::Lte(_, v) => lit_has(v),
+            FilterExpr::Eq(_, v)
+            | FilterExpr::Ne(_, v)
+            | FilterExpr::Gt(_, v)
+            | FilterExpr::Lt(_, v)
+            | FilterExpr::Gte(_, v)
+            | FilterExpr::Lte(_, v) => lit_has(v),
             FilterExpr::Between(_, lo, hi) => lit_has(lo) || lit_has(hi),
             FilterExpr::In(_, vals) => vals.iter().any(lit_has),
             FilterExpr::And(l, r) | FilterExpr::Or(l, r) => {
@@ -1055,9 +1063,7 @@ impl QueryPlanner {
     /// Strip table prefix from column names in a filter expression.
     /// `t.column_name` → `column_name`, `column_name` → `column_name`
     fn strip_filter_prefix(filter: FilterExpr) -> FilterExpr {
-        let strip = |col: &str| -> String {
-            col.split('.').next_back().unwrap_or(col).to_string()
-        };
+        let strip = |col: &str| -> String { col.split('.').next_back().unwrap_or(col).to_string() };
         match filter {
             FilterExpr::Eq(c, v) => FilterExpr::Eq(strip(&c), v),
             FilterExpr::Ne(c, v) => FilterExpr::Ne(strip(&c), v),
@@ -1260,11 +1266,15 @@ impl QueryPlanner {
                     .unwrap();
                 let selectivity = join_filter
                     .as_ref()
-                    .map(|f| self.cost_model.estimate_selectivity(&right_stats, f).selectivity)
+                    .map(|f| {
+                        self.cost_model
+                            .estimate_selectivity(&right_stats, f)
+                            .selectivity
+                    })
                     .unwrap_or(1.0);
-                let index_cost = self
-                    .cost_model
-                    .index_range_scan_cost(&right_stats, index, selectivity);
+                let index_cost =
+                    self.cost_model
+                        .index_range_scan_cost(&right_stats, index, selectivity);
                 (
                     PlanNode::IndexScan {
                         table: join.table.clone(),
@@ -1315,8 +1325,11 @@ impl QueryPlanner {
             };
 
             // Use right plan's actual row estimate for join cost (not full table size).
-            let right_cost =
-                CostEstimate::new(right_plan_rows, 0.0, right_plan_rows as f64 * self.cost_model.index_scan_cpu_per_row);
+            let right_cost = CostEstimate::new(
+                right_plan_rows,
+                0.0,
+                right_plan_rows as f64 * self.cost_model.index_scan_cpu_per_row,
+            );
             let hash_cost = self.cost_model.hash_join_cost(&current_cost, &right_cost);
             let sort_merge_cost = self
                 .cost_model
@@ -1339,9 +1352,12 @@ impl QueryPlanner {
                     .find(|i| i.column == right_col)
                     .unwrap();
                 let lookup_per_row = self.cost_model.index_lookup_cost(&right_stats, index);
-                let total_io = current_cost.io_cost + current_cost.rows as f64 * lookup_per_row.io_cost;
-                let total_cpu = current_cost.cpu_cost + current_cost.rows as f64 * lookup_per_row.cpu_cost;
-                let estimated_output = (current_cost.rows as f64 * self.cost_model.join_selectivity) as u64;
+                let total_io =
+                    current_cost.io_cost + current_cost.rows as f64 * lookup_per_row.io_cost;
+                let total_cpu =
+                    current_cost.cpu_cost + current_cost.rows as f64 * lookup_per_row.cpu_cost;
+                let estimated_output =
+                    (current_cost.rows as f64 * self.cost_model.join_selectivity) as u64;
                 CostEstimate::new(estimated_output, total_io, total_cpu)
             } else {
                 CostEstimate::new(u64::MAX, f64::MAX, f64::MAX)
@@ -1461,7 +1477,11 @@ impl QueryPlanner {
                 }
             }
         }
-        join.on.right.split('.').next_back().unwrap_or(&join.on.right)
+        join.on
+            .right
+            .split('.')
+            .next_back()
+            .unwrap_or(&join.on.right)
     }
 
     /// Create an index scan plan.
@@ -1566,11 +1586,15 @@ impl QueryPlanner {
                     .unwrap();
                 let selectivity = join_filter
                     .as_ref()
-                    .map(|f| self.cost_model.estimate_selectivity(&right_stats, f).selectivity)
+                    .map(|f| {
+                        self.cost_model
+                            .estimate_selectivity(&right_stats, f)
+                            .selectivity
+                    })
                     .unwrap_or(1.0);
-                let index_cost = self
-                    .cost_model
-                    .index_range_scan_cost(&right_stats, index, selectivity);
+                let index_cost =
+                    self.cost_model
+                        .index_range_scan_cost(&right_stats, index, selectivity);
                 (
                     PlanNode::IndexScan {
                         table: join.table.clone(),
@@ -1614,8 +1638,11 @@ impl QueryPlanner {
             };
 
             // Use right plan's actual row estimate for join cost
-            let right_cost =
-                CostEstimate::new(right_plan_rows, 0.0, right_plan_rows as f64 * self.cost_model.index_scan_cpu_per_row);
+            let right_cost = CostEstimate::new(
+                right_plan_rows,
+                0.0,
+                right_plan_rows as f64 * self.cost_model.index_scan_cpu_per_row,
+            );
             let join_cost = self.cost_model.hash_join_cost(&current_cost, &right_cost);
 
             current_node = PlanNode::HashJoin {
@@ -1773,7 +1800,13 @@ impl QueryPlanner {
         // produce zero rows (e.g. dx before dp broke `ON dx.omim_id = dp.disease_id`).
         let mut joined: std::collections::HashSet<String> = std::collections::HashSet::new();
         joined.insert(main_table.to_string());
-        joined.insert(main_table.rsplit('.').next().unwrap_or(main_table).to_string());
+        joined.insert(
+            main_table
+                .rsplit('.')
+                .next()
+                .unwrap_or(main_table)
+                .to_string(),
+        );
         if let Some(a) = main_alias {
             joined.insert(a.to_string());
         }

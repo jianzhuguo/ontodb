@@ -259,7 +259,9 @@ fn esc(s: &str) -> String {
 /// `/api/query`'s dual-parser order).
 fn parse_q(sql: &str) -> Res<QueryAst> {
     match OntoQLParser::parse(sql) {
-        Ok(a) => a.to_query_ast().map_err(|e| ApiErr::bad(format!("Parse error: {e}"))),
+        Ok(a) => a
+            .to_query_ast()
+            .map_err(|e| ApiErr::bad(format!("Parse error: {e}"))),
         Err(_) => QueryParser::parse(sql).map_err(|e| ApiErr::bad(format!("Parse error: {e}"))),
     }
 }
@@ -303,7 +305,11 @@ fn value_to_vec(v: &Value) -> Res<Vec<f32>> {
             let mut out = Vec::with_capacity(raw.len() * 8);
             for byte in &raw {
                 for bit in 0..8 {
-                    out.push(if (byte >> (7 - bit)) & 1 == 1 { 1.0 } else { 0.0 });
+                    out.push(if (byte >> (7 - bit)) & 1 == 1 {
+                        1.0
+                    } else {
+                        0.0
+                    });
                 }
             }
             Ok(out)
@@ -330,9 +336,12 @@ fn load_entity_vector(
         esc(id_val)
     );
     let rows = query_rows(executor, actor, &sql)?;
-    let row = rows
-        .first()
-        .ok_or_else(|| ApiErr::bad(format!("entity not found: {} {} = {}", class, id_col, id_val)))?;
+    let row = rows.first().ok_or_else(|| {
+        ApiErr::bad(format!(
+            "entity not found: {} {} = {}",
+            class, id_col, id_val
+        ))
+    })?;
     let v = row
         .get(column)
         .ok_or_else(|| ApiErr::bad(format!("column '{}' missing on {}", column, class)))?;
@@ -439,10 +448,7 @@ fn run_infer_paged(
         .prepare_as(&ast, actor)
         .map_err(|e| ApiErr::internal(format!("{e}")))?
         .into_owned();
-    let QueryAst::Infer {
-        query, rules, ..
-    } = prepared
-    else {
+    let QueryAst::Infer { query, rules, .. } = prepared else {
         return Err(ApiErr::internal("expected Infer AST after prepare"));
     };
 
@@ -528,13 +534,17 @@ pub async fn semantic_similar(
     if let Err(e) = validate_identifier(&req.class) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(ApiResponse::<Value>::error(format!("Invalid class name: {e}"))),
+            Json(ApiResponse::<Value>::error(format!(
+                "Invalid class name: {e}"
+            ))),
         );
     }
     if let Err(e) = validate_identifier(&req.column) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(ApiResponse::<Value>::error(format!("Invalid column name: {e}"))),
+            Json(ApiResponse::<Value>::error(format!(
+                "Invalid column name: {e}"
+            ))),
         );
     }
     if req.query_vector.is_some() == req.entity_id.is_some() {
@@ -590,8 +600,15 @@ pub async fn semantic_similar(
         if vec.len() > 4096 {
             return Err(ApiErr::bad("query_vector too large (max 4096 dimensions)"));
         }
-        let rows =
-            vector_search_rows(&executor, &actor, &class, &column, &vec, top_k, filter.as_deref())?;
+        let rows = vector_search_rows(
+            &executor,
+            &actor,
+            &class,
+            &column,
+            &vec,
+            top_k,
+            filter.as_deref(),
+        )?;
         Ok(SimilarResponse {
             count: rows.len(),
             rows,
@@ -603,12 +620,16 @@ pub async fn semantic_similar(
     let elapsed = start.elapsed().as_secs_f64();
     match result {
         Ok(data) => {
-            state.metrics.record_query("SEMANTIC_SIMILAR", elapsed, true);
+            state
+                .metrics
+                .record_query("SEMANTIC_SIMILAR", elapsed, true);
             let v = serde_json::to_value(data).unwrap_or(Value::Null);
             (StatusCode::OK, Json(ApiResponse::success(v, elapsed)))
         }
         Err(e) => {
-            state.metrics.record_query("SEMANTIC_SIMILAR", elapsed, false);
+            state
+                .metrics
+                .record_query("SEMANTIC_SIMILAR", elapsed, false);
             (e.status, Json(ApiResponse::<Value>::error(e.msg)))
         }
     }
@@ -687,8 +708,14 @@ pub async fn semantic_trace(
                     direction
                 )));
             }
-            let edges = hop_edges(&executor, &actor, &relation, &direction, &frontier, hop_limit)?;
-            let next_field = if direction == "in" { "source" } else { "target" };
+            let edges = hop_edges(
+                &executor, &actor, &relation, &direction, &frontier, hop_limit,
+            )?;
+            let next_field = if direction == "in" {
+                "source"
+            } else {
+                "target"
+            };
             let mut next: Vec<String> = Vec::new();
             for e in &edges {
                 if let Some(v) = e.get(next_field).and_then(|v| v.as_str()) {
@@ -711,7 +738,11 @@ pub async fn semantic_trace(
             if inferred.len() >= inferred_limit {
                 break;
             }
-            let sql = format!("SELECT * FROM {} WHERE source = '{}'", rel, esc(&anchor_key));
+            let sql = format!(
+                "SELECT * FROM {} WHERE source = '{}'",
+                rel,
+                esc(&anchor_key)
+            );
             let (rows, _) = run_infer_paged(
                 &executor,
                 &actor,
@@ -779,11 +810,7 @@ pub async fn semantic_infer(
         Ok(InferResponse {
             count,
             has_more,
-            next_offset: if has_more {
-                Some(offset + count)
-            } else {
-                None
-            },
+            next_offset: if has_more { Some(offset + count) } else { None },
             rows,
         })
     })
@@ -931,7 +958,10 @@ pub async fn semantic_expand(
             for (field, next_field) in [("source", "target"), ("target", "source")] {
                 let sql = format!(
                     "SELECT {} FROM {} WHERE {} = '{}'",
-                    next_field, rel, field, esc(&term_key)
+                    next_field,
+                    rel,
+                    field,
+                    esc(&term_key)
                 );
                 let rows = query_rows(&executor, &actor, &sql)?;
                 for r in rows {
@@ -993,7 +1023,9 @@ pub async fn semantic_expand(
             (StatusCode::OK, Json(ApiResponse::success(v, elapsed)))
         }
         Err(e) => {
-            state.metrics.record_query("SEMANTIC_EXPAND", elapsed, false);
+            state
+                .metrics
+                .record_query("SEMANTIC_EXPAND", elapsed, false);
             (e.status, Json(ApiResponse::<Value>::error(e.msg)))
         }
     }
@@ -1147,7 +1179,9 @@ pub async fn semantic_path(
         if let Err(e) = validate_identifier(r) {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(ApiResponse::<Value>::error(format!("Invalid relation: {e}"))),
+                Json(ApiResponse::<Value>::error(format!(
+                    "Invalid relation: {e}"
+                ))),
             );
         }
     }
@@ -1162,14 +1196,25 @@ pub async fn semantic_path(
         let to_key = resolve_anchor(&executor, &actor, &to)?;
 
         if from_key == to_key {
-            return Ok(PathResponse { found: true, length: 0, hops: vec![] });
+            return Ok(PathResponse {
+                found: true,
+                length: 0,
+                hops: vec![],
+            });
         }
 
         // Build relation clause
         let rel_filter = if relations.is_empty() {
             String::new()
         } else {
-            format!(" AND ({})", relations.iter().map(|r| format!("relation = '{}'", esc(r))).collect::<Vec<_>>().join(" OR "))
+            format!(
+                " AND ({})",
+                relations
+                    .iter()
+                    .map(|r| format!("relation = '{}'", esc(r)))
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
+            )
         };
 
         // Bidirectional BFS
@@ -1188,16 +1233,38 @@ pub async fn semantic_path(
 
         for _ in 0..max_depth {
             // Expand forward
-            if let Some(meet_key) = expand_frontier(&executor, &actor, &mut fwd_queue, &mut fwd_visited, &bwd_visited, rel_filter.as_str(), limit_per_node, true)? {
+            if let Some(meet_key) = expand_frontier(
+                &executor,
+                &actor,
+                &mut fwd_queue,
+                &mut fwd_visited,
+                &bwd_visited,
+                rel_filter.as_str(),
+                limit_per_node,
+                true,
+            )? {
                 return Ok(build_path(&meet_key, &fwd_visited, &bwd_visited));
             }
             // Expand backward
-            if let Some(meet_key) = expand_frontier(&executor, &actor, &mut bwd_queue, &mut bwd_visited, &fwd_visited, rel_filter.as_str(), limit_per_node, false)? {
+            if let Some(meet_key) = expand_frontier(
+                &executor,
+                &actor,
+                &mut bwd_queue,
+                &mut bwd_visited,
+                &fwd_visited,
+                rel_filter.as_str(),
+                limit_per_node,
+                false,
+            )? {
                 return Ok(build_path(&meet_key, &fwd_visited, &bwd_visited));
             }
         }
 
-        Ok(PathResponse { found: false, length: 0, hops: vec![] })
+        Ok(PathResponse {
+            found: false,
+            length: 0,
+            hops: vec![],
+        })
     })
     .await
     .unwrap_or_else(|e| Err(ApiErr::internal(format!("task join: {e}"))));
@@ -1261,7 +1328,11 @@ fn list_relation_classes(
     )?;
     let mut candidates: Vec<String> = rows
         .iter()
-        .filter_map(|r| r.get("class").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .filter_map(|r| {
+            r.get("class")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
         .collect();
 
     // Filter: keep only classes where both source and target exist
@@ -1287,7 +1358,10 @@ fn list_relation_classes(
             let cls_rows = query_rows(
                 executor,
                 actor,
-                &format!("SELECT DISTINCT class FROM __ontology__ WHERE class LIKE '{}.%'", ns_name),
+                &format!(
+                    "SELECT DISTINCT class FROM __ontology__ WHERE class LIKE '{}.%'",
+                    ns_name
+                ),
             )?;
             for cls in &cls_rows {
                 let cname = cls.get("class").and_then(|v| v.as_str()).unwrap_or("");
@@ -1295,7 +1369,13 @@ fn list_relation_classes(
                     continue;
                 }
                 // Probe: does this class have source and target columns?
-                if query_rows(executor, actor, &format!("SELECT source, target FROM {} LIMIT 1", cname)).is_ok() {
+                if query_rows(
+                    executor,
+                    actor,
+                    &format!("SELECT source, target FROM {} LIMIT 1", cname),
+                )
+                .is_ok()
+                {
                     names.push(cname.to_string());
                 }
             }
@@ -1326,7 +1406,11 @@ fn query_relation_edges(
         }
         let sql = format!(
             "SELECT {} as opp FROM {} WHERE {} = '{}' LIMIT {}",
-            opp_col, rel, col, esc(key), limit - results.len()
+            opp_col,
+            rel,
+            col,
+            esc(key),
+            limit - results.len()
         );
         if let Ok(rows) = query_rows(executor, actor, &sql) {
             for row in rows {
@@ -1352,7 +1436,11 @@ fn build_path(
         if parent.is_empty() {
             break;
         }
-        hops.push(PathHop { from: parent.clone(), relation: rel.clone(), to: current.clone() });
+        hops.push(PathHop {
+            from: parent.clone(),
+            relation: rel.clone(),
+            to: current.clone(),
+        });
         current = parent.clone();
     }
     hops.reverse();
@@ -1362,11 +1450,19 @@ fn build_path(
         if parent.is_empty() {
             break;
         }
-        hops.push(PathHop { from: current.clone(), relation: rel.clone(), to: parent.clone() });
+        hops.push(PathHop {
+            from: current.clone(),
+            relation: rel.clone(),
+            to: parent.clone(),
+        });
         current = parent.clone();
     }
 
-    PathResponse { found: true, length: hops.len(), hops }
+    PathResponse {
+        found: true,
+        length: hops.len(),
+        hops,
+    }
 }
 
 /// POST /api/semantic/gap
@@ -1383,7 +1479,9 @@ pub async fn semantic_gap(
         if let Err(e) = validate_identifier(name) {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(ApiResponse::<Value>::error(format!("Invalid identifier: {e}"))),
+                Json(ApiResponse::<Value>::error(format!(
+                    "Invalid identifier: {e}"
+                ))),
             );
         }
     }
@@ -1395,14 +1493,44 @@ pub async fn semantic_gap(
 
     let result = tokio::task::spawn_blocking(move || -> Res<GapResponse> {
         // Total edges
-        let total_rows = query_rows(&executor, &actor, &format!("SELECT COUNT(*) AS c FROM {}", relation))?;
-        let total_edges = total_rows.first().and_then(|r| r.get("c")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let total_rows = query_rows(
+            &executor,
+            &actor,
+            &format!("SELECT COUNT(*) AS c FROM {}", relation),
+        )?;
+        let total_edges = total_rows
+            .first()
+            .and_then(|r| r.get("c"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
 
         // Unique sources and targets
-        let src_rows = query_rows(&executor, &actor, &format!("SELECT DISTINCT source FROM {}", relation))?;
-        let tgt_rows = query_rows(&executor, &actor, &format!("SELECT DISTINCT target FROM {}", relation))?;
-        let sources: Vec<String> = src_rows.iter().filter_map(|r| r.get("source").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
-        let targets: Vec<String> = tgt_rows.iter().filter_map(|r| r.get("target").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+        let src_rows = query_rows(
+            &executor,
+            &actor,
+            &format!("SELECT DISTINCT source FROM {}", relation),
+        )?;
+        let tgt_rows = query_rows(
+            &executor,
+            &actor,
+            &format!("SELECT DISTINCT target FROM {}", relation),
+        )?;
+        let sources: Vec<String> = src_rows
+            .iter()
+            .filter_map(|r| {
+                r.get("source")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        let targets: Vec<String> = tgt_rows
+            .iter()
+            .filter_map(|r| {
+                r.get("target")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .collect();
 
         // Load entity id sets (capped for safety)
         let src_ids = load_id_set(&executor, &actor, &source_class)?;
@@ -1411,8 +1539,18 @@ pub async fn semantic_gap(
         let sources_resolved = sources.iter().filter(|s| src_ids.contains(*s)).count();
         let targets_resolved = targets.iter().filter(|t| tgt_ids.contains(*t)).count();
 
-        let sample_dangling_sources: Vec<String> = sources.iter().filter(|s| !src_ids.contains(*s)).take(10).cloned().collect();
-        let sample_dangling_targets: Vec<String> = targets.iter().filter(|t| !tgt_ids.contains(*t)).take(10).cloned().collect();
+        let sample_dangling_sources: Vec<String> = sources
+            .iter()
+            .filter(|s| !src_ids.contains(*s))
+            .take(10)
+            .cloned()
+            .collect();
+        let sample_dangling_targets: Vec<String> = targets
+            .iter()
+            .filter(|t| !tgt_ids.contains(*t))
+            .take(10)
+            .cloned()
+            .collect();
 
         Ok(GapResponse {
             relation,
@@ -1421,8 +1559,16 @@ pub async fn semantic_gap(
             unique_targets: targets.len(),
             sources_resolved,
             targets_resolved,
-            source_resolution_pct: if sources.is_empty() { 100.0 } else { 100.0 * sources_resolved as f64 / sources.len() as f64 },
-            target_resolution_pct: if targets.is_empty() { 100.0 } else { 100.0 * targets_resolved as f64 / targets.len() as f64 },
+            source_resolution_pct: if sources.is_empty() {
+                100.0
+            } else {
+                100.0 * sources_resolved as f64 / sources.len() as f64
+            },
+            target_resolution_pct: if targets.is_empty() {
+                100.0
+            } else {
+                100.0 * targets_resolved as f64 / targets.len() as f64
+            },
             sample_dangling_sources,
             sample_dangling_targets,
         })
@@ -1450,8 +1596,15 @@ fn load_id_set(
     actor: &onto_query::QueryActor,
     class: &str,
 ) -> Res<std::collections::HashSet<String>> {
-    let rows = query_rows(executor, actor, &format!("SELECT id FROM {} LIMIT 500000", class))?;
-    Ok(rows.iter().filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())).collect())
+    let rows = query_rows(
+        executor,
+        actor,
+        &format!("SELECT id FROM {} LIMIT 500000", class),
+    )?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .collect())
 }
 
 /// POST /api/semantic/bridge
@@ -1477,11 +1630,15 @@ pub async fn semantic_bridge(
         );
     }
 
-    let strategy = req.strategy.unwrap_or_else(|| "case_insensitive".to_string());
+    let strategy = req
+        .strategy
+        .unwrap_or_else(|| "case_insensitive".to_string());
     if !["exact", "case_insensitive", "prefix", "contains"].contains(&strategy.as_str()) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(ApiResponse::<Value>::error("strategy must be exact/case_insensitive/prefix/contains".to_string())),
+            Json(ApiResponse::<Value>::error(
+                "strategy must be exact/case_insensitive/prefix/contains".to_string(),
+            )),
         );
     }
 
@@ -1502,34 +1659,64 @@ pub async fn semantic_bridge(
         let sql = match strategy.as_str() {
             "exact" => format!(
                 "SELECT id, {} as mv FROM {} WHERE {} = '{}' LIMIT {}",
-                target_field, target_class, target_field, esc(&anchor_name), limit
+                target_field,
+                target_class,
+                target_field,
+                esc(&anchor_name),
+                limit
             ),
             "case_insensitive" => format!(
                 "SELECT id, {} as mv FROM {} WHERE LOWER({}) = LOWER('{}') LIMIT {}",
-                target_field, target_class, target_field, esc(&anchor_name), limit
+                target_field,
+                target_class,
+                target_field,
+                esc(&anchor_name),
+                limit
             ),
             "prefix" => format!(
                 "SELECT id, {} as mv FROM {} WHERE {} LIKE '{}%' LIMIT {}",
-                target_field, target_class, target_field, esc(&anchor_name), limit
+                target_field,
+                target_class,
+                target_field,
+                esc(&anchor_name),
+                limit
             ),
             "contains" => format!(
                 "SELECT id, {} as mv FROM {} WHERE {} LIKE '%{}%' LIMIT {}",
-                target_field, target_class, target_field, esc(&anchor_name), limit
+                target_field,
+                target_class,
+                target_field,
+                esc(&anchor_name),
+                limit
             ),
             _ => unreachable!(),
         };
 
         let rows = query_rows(&executor, &actor, &sql)?;
-        let candidates: Vec<BridgeCandidate> = rows.iter().filter_map(|r| {
-            let key = r.get("id").and_then(|v| v.as_str())?.to_string();
-            let mv = r.get("mv").and_then(|v| v.as_str())?.to_string();
-            let score = if mv.eq_ignore_ascii_case(&anchor_name) { 1.0 } else {
-                // Simple similarity: common prefix ratio
-                let common = mv.to_lowercase().chars().zip(anchor_name.to_lowercase().chars()).take_while(|(a, b)| a == b).count();
-                common as f64 / mv.len().max(anchor_name.len()).max(1) as f64
-            };
-            Some(BridgeCandidate { key, match_field_value: mv, score })
-        }).collect();
+        let candidates: Vec<BridgeCandidate> = rows
+            .iter()
+            .filter_map(|r| {
+                let key = r.get("id").and_then(|v| v.as_str())?.to_string();
+                let mv = r.get("mv").and_then(|v| v.as_str())?.to_string();
+                let score = if mv.eq_ignore_ascii_case(&anchor_name) {
+                    1.0
+                } else {
+                    // Simple similarity: common prefix ratio
+                    let common = mv
+                        .to_lowercase()
+                        .chars()
+                        .zip(anchor_name.to_lowercase().chars())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    common as f64 / mv.len().max(anchor_name.len()).max(1) as f64
+                };
+                Some(BridgeCandidate {
+                    key,
+                    match_field_value: mv,
+                    score,
+                })
+            })
+            .collect();
 
         Ok(BridgeResponse {
             source: anchor_key,
@@ -1549,7 +1736,9 @@ pub async fn semantic_bridge(
             (StatusCode::OK, Json(ApiResponse::success(v, elapsed)))
         }
         Err(e) => {
-            state.metrics.record_query("SEMANTIC_BRIDGE", elapsed, false);
+            state
+                .metrics
+                .record_query("SEMANTIC_BRIDGE", elapsed, false);
             (e.status, Json(ApiResponse::<Value>::error(e.msg)))
         }
     }
@@ -1630,7 +1819,9 @@ pub async fn semantic_subgraph(
         if let Err(e) = validate_identifier(r) {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(ApiResponse::<Value>::error(format!("Invalid relation: {e}"))),
+                Json(ApiResponse::<Value>::error(format!(
+                    "Invalid relation: {e}"
+                ))),
             );
         }
     }
@@ -1644,7 +1835,10 @@ pub async fn semantic_subgraph(
 
         use std::collections::{HashMap, HashSet, VecDeque};
 
-        let mut nodes: Vec<SubgraphNode> = vec![SubgraphNode { key: anchor_key.clone(), depth: 0 }];
+        let mut nodes: Vec<SubgraphNode> = vec![SubgraphNode {
+            key: anchor_key.clone(),
+            depth: 0,
+        }];
         let mut edges: Vec<SubgraphEdge> = Vec::new();
         let mut visited: HashSet<String> = HashSet::from([anchor_key.clone()]);
         let mut frontier: VecDeque<String> = VecDeque::from([anchor_key.clone()]);
@@ -1658,26 +1852,54 @@ pub async fn semantic_subgraph(
                 if nodes.len() >= limit {
                     break;
                 }
-                let edge_list = query_relation_edges(&executor, &actor, &key, true, "", limit.saturating_sub(nodes.len()).min(100))?;
+                let edge_list = query_relation_edges(
+                    &executor,
+                    &actor,
+                    &key,
+                    true,
+                    "",
+                    limit.saturating_sub(nodes.len()).min(100),
+                )?;
                 for (rel, target) in edge_list {
                     if edges.len() >= limit * 3 {
                         break;
                     }
-                    edges.push(SubgraphEdge { source: key.clone(), relation: rel, target: target.clone() });
+                    edges.push(SubgraphEdge {
+                        source: key.clone(),
+                        relation: rel,
+                        target: target.clone(),
+                    });
                     if visited.insert(target.clone()) {
-                        nodes.push(SubgraphNode { key: target.clone(), depth: d });
+                        nodes.push(SubgraphNode {
+                            key: target.clone(),
+                            depth: d,
+                        });
                         next_frontier.push_back(target);
                     }
                 }
                 // Also backward edges
-                let rev_list = query_relation_edges(&executor, &actor, &key, false, "", limit.saturating_sub(nodes.len()).min(100))?;
+                let rev_list = query_relation_edges(
+                    &executor,
+                    &actor,
+                    &key,
+                    false,
+                    "",
+                    limit.saturating_sub(nodes.len()).min(100),
+                )?;
                 for (rel, source) in rev_list {
                     if edges.len() >= limit * 3 {
                         break;
                     }
-                    edges.push(SubgraphEdge { source: source.clone(), relation: rel, target: key.clone() });
+                    edges.push(SubgraphEdge {
+                        source: source.clone(),
+                        relation: rel,
+                        target: key.clone(),
+                    });
                     if visited.insert(source.clone()) {
-                        nodes.push(SubgraphNode { key: source.clone(), depth: d });
+                        nodes.push(SubgraphNode {
+                            key: source.clone(),
+                            depth: d,
+                        });
                         next_frontier.push_back(source);
                     }
                 }
@@ -1685,7 +1907,11 @@ pub async fn semantic_subgraph(
             frontier = next_frontier;
         }
 
-        Ok(SubgraphResponse { anchor: anchor_key, nodes, edges })
+        Ok(SubgraphResponse {
+            anchor: anchor_key,
+            nodes,
+            edges,
+        })
     })
     .await
     .unwrap_or_else(|e| Err(ApiErr::internal(format!("task join: {e}"))));
@@ -1693,12 +1919,16 @@ pub async fn semantic_subgraph(
     let elapsed = start.elapsed().as_secs_f64();
     match result {
         Ok(data) => {
-            state.metrics.record_query("SEMANTIC_SUBGRAPH", elapsed, true);
+            state
+                .metrics
+                .record_query("SEMANTIC_SUBGRAPH", elapsed, true);
             let v = serde_json::to_value(data).unwrap_or(Value::Null);
             (StatusCode::OK, Json(ApiResponse::success(v, elapsed)))
         }
         Err(e) => {
-            state.metrics.record_query("SEMANTIC_SUBGRAPH", elapsed, false);
+            state
+                .metrics
+                .record_query("SEMANTIC_SUBGRAPH", elapsed, false);
             (e.status, Json(ApiResponse::<Value>::error(e.msg)))
         }
     }
@@ -1764,7 +1994,9 @@ pub async fn semantic_explain(
         if s.is_empty() || s.len() > 512 {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(ApiResponse::<Value>::error("subject/predicate/object must be 1-512 chars".to_string())),
+                Json(ApiResponse::<Value>::error(
+                    "subject/predicate/object must be 1-512 chars".to_string(),
+                )),
             );
         }
     }
@@ -1793,12 +2025,16 @@ pub async fn semantic_explain(
     let elapsed = start.elapsed().as_secs_f64();
     match result {
         Ok(data) => {
-            state.metrics.record_query("SEMANTIC_EXPLAIN", elapsed, true);
+            state
+                .metrics
+                .record_query("SEMANTIC_EXPLAIN", elapsed, true);
             let v = serde_json::to_value(data).unwrap_or(Value::Null);
             (StatusCode::OK, Json(ApiResponse::success(v, elapsed)))
         }
         Err(e) => {
-            state.metrics.record_query("SEMANTIC_EXPLAIN", elapsed, false);
+            state
+                .metrics
+                .record_query("SEMANTIC_EXPLAIN", elapsed, false);
             (e.status, Json(ApiResponse::<Value>::error(e.msg)))
         }
     }
@@ -1835,9 +2071,9 @@ fn explain_target(
     let steps = reasoner.explain(&facts, &target);
 
     // Check if target is a directly stated fact
-    let is_stated = facts
-        .iter()
-        .any(|f| f.subject == target.subject && f.predicate == target.predicate && f.object == target.object);
+    let is_stated = facts.iter().any(|f| {
+        f.subject == target.subject && f.predicate == target.predicate && f.object == target.object
+    });
 
     // Derived-read gate (design §10 ②③). `None` = pre-RBAC, nothing gated.
     let gate = executor.derived_gate(
@@ -1894,7 +2130,8 @@ fn explain_target(
     };
 
     let mut derivations: Vec<DerivationStepInfo> = Vec::new();
-    let mut rule_summary: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut rule_summary: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
 
     for step in &steps {
         let rule_name = format!("{:?}", step.rule);
@@ -1957,9 +2194,21 @@ fn collect_facts_for_explain(
         // Scope query should return source, target columns (or subject, predicate, object)
         let rows = query_rows(executor, actor, q)?;
         for row in rows {
-            let subj = row.get("subject").or_else(|| row.get("source")).and_then(|v| v.as_str()).unwrap_or("");
-            let pred = row.get("predicate").or_else(|| row.get("__class__")).and_then(|v| v.as_str()).unwrap_or("");
-            let obj = row.get("object").or_else(|| row.get("target")).and_then(|v| v.as_str()).unwrap_or("");
+            let subj = row
+                .get("subject")
+                .or_else(|| row.get("source"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let pred = row
+                .get("predicate")
+                .or_else(|| row.get("__class__"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let obj = row
+                .get("object")
+                .or_else(|| row.get("target"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if !subj.is_empty() && !obj.is_empty() {
                 // Normalize predicate: "sembio.treats" -> "treats"; use inferred default if empty
                 let pred_short = if pred.is_empty() {
@@ -1979,9 +2228,16 @@ fn collect_facts_for_explain(
         let relations = list_relation_classes(executor, actor)?;
         for rel in &relations {
             let pred_short = rel.rsplit('.').next().unwrap_or("related_to");
-            if let Ok(rows) = query_rows(executor, actor, &format!("SELECT source, target FROM {} LIMIT 50000", rel)) {
+            if let Ok(rows) = query_rows(
+                executor,
+                actor,
+                &format!("SELECT source, target FROM {} LIMIT 50000", rel),
+            ) {
                 for row in rows {
-                    if let (Some(s), Some(t)) = (row.get("source").and_then(|v| v.as_str()), row.get("target").and_then(|v| v.as_str())) {
+                    if let (Some(s), Some(t)) = (
+                        row.get("source").and_then(|v| v.as_str()),
+                        row.get("target").and_then(|v| v.as_str()),
+                    ) {
                         facts.push(onto_ontology::Triple {
                             subject: s.to_string(),
                             predicate: pred_short.to_string(),
@@ -2066,7 +2322,10 @@ mod tests {
 
     #[test]
     fn subgraph_node_depth() {
-        let n = SubgraphNode { key: "k".to_string(), depth: 3 };
+        let n = SubgraphNode {
+            key: "k".to_string(),
+            depth: 3,
+        };
         assert_eq!(n.depth, 3);
     }
 
@@ -2096,10 +2355,9 @@ mod tests {
     fn anchor_spec_parses_both_forms() {
         let k: AnchorSpec = serde_json::from_value(serde_json::json!("sembio::Drug::X")).unwrap();
         assert!(matches!(k, AnchorSpec::Key(_)));
-        let r: AnchorSpec = serde_json::from_value(
-            serde_json::json!({"class": "sembio.Drug", "id": "CHEMBL964"}),
-        )
-        .unwrap();
+        let r: AnchorSpec =
+            serde_json::from_value(serde_json::json!({"class": "sembio.Drug", "id": "CHEMBL964"}))
+                .unwrap();
         assert!(matches!(r, AnchorSpec::Ref { .. }));
     }
 
@@ -2130,9 +2388,7 @@ mod tests {
         };
         match ast {
             QueryAst::Infer {
-                rules,
-                materialize,
-                ..
+                rules, materialize, ..
             } => {
                 assert_eq!(rules, vec!["Prp-inv".to_string()]);
                 assert!(materialize);
@@ -2190,9 +2446,12 @@ mod tests {
         // rows of `Fact` (fed to the reasoner through the explain scope).
         run("CREATE ONTOLOGY zoo (CLASS Animal, CLASS Dog SUBCLASS OF Animal, CLASS Puppy SUBCLASS OF Dog, CLASS Cat SUBCLASS OF Animal, PROPERTY name DOMAIN Animal RANGE STRING)").unwrap();
         run("CREATE ONTOLOGY facts (CLASS Fact, PROPERTY subject DOMAIN Fact RANGE STRING, PROPERTY predicate DOMAIN Fact RANGE STRING, PROPERTY object DOMAIN Fact RANGE STRING)").unwrap();
-        run("INSERT INTO Fact (subject, predicate, object) VALUES ('d1', 'rdf:type', 'Dog')").unwrap();
-        run("INSERT INTO Fact (subject, predicate, object) VALUES ('p1', 'rdf:type', 'Puppy')").unwrap();
-        run("INSERT INTO Fact (subject, predicate, object) VALUES ('c1', 'rdf:type', 'Cat')").unwrap();
+        run("INSERT INTO Fact (subject, predicate, object) VALUES ('d1', 'rdf:type', 'Dog')")
+            .unwrap();
+        run("INSERT INTO Fact (subject, predicate, object) VALUES ('p1', 'rdf:type', 'Puppy')")
+            .unwrap();
+        run("INSERT INTO Fact (subject, predicate, object) VALUES ('c1', 'rdf:type', 'Cat')")
+            .unwrap();
 
         run("CREATE ROLE analyst").unwrap();
         run("CREATE USER alice WITH PASSWORD 'pw'").unwrap();
@@ -2221,7 +2480,10 @@ mod tests {
         assert!(err.msg.contains("permission denied"), "{err:?}");
         // The denial is audited; the 403 body carries no chain at all.
         let audit = std::fs::read_to_string(&audit_path).unwrap();
-        assert!(audit.contains("RBAC deny: INFER on CLASS"), "audit: {audit}");
+        assert!(
+            audit.contains("RBAC deny: INFER on CLASS"),
+            "audit: {audit}"
+        );
 
         // The readable-premise derivation still explains (Cat line, named).
         let ok = explain(&alice, "c1", "Animal").unwrap();
@@ -2232,12 +2494,16 @@ mod tests {
         assert!(!text.contains("[redacted]"), "{text}");
 
         // --- B: conclusion class only — target reads, chain redacts. ---
-        svc.engine.set_infer_strategy(InferStrategy::ConclusionClass);
+        svc.engine
+            .set_infer_strategy(InferStrategy::ConclusionClass);
         let ok = explain(&alice, "p1", "Animal").unwrap();
         assert!(!ok.derivations.is_empty(), "{ok:?}");
         let text = serde_json::to_string(&ok).unwrap();
         assert!(text.contains("CaxSco"), "rule name stays: {text}");
-        assert!(text.contains("[redacted]"), "dark premises redacted: {text}");
+        assert!(
+            text.contains("[redacted]"),
+            "dark premises redacted: {text}"
+        );
         assert!(!text.contains("Dog"), "no dark class leak: {text}");
         assert!(!text.contains("Puppy"), "no dark class leak: {text}");
 

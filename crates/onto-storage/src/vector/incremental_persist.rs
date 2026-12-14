@@ -168,10 +168,8 @@ mod tests {
 
     #[test]
     fn test_incremental_snapshot_serialize() {
-        let snapshot = IncrementalSnapshot::new(
-            42,
-            vec![(1, vec![0x01, 0x02, 0x03]), (2, vec![0xAA; 64])],
-        );
+        let snapshot =
+            IncrementalSnapshot::new(42, vec![(1, vec![0x01, 0x02, 0x03]), (2, vec![0xAA; 64])]);
 
         let bytes = snapshot.to_bytes();
         let restored = IncrementalSnapshot::from_bytes(&bytes).unwrap();

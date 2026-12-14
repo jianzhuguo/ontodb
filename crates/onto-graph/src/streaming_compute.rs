@@ -6,14 +6,14 @@
 //! - Window-based aggregations (tumbling, sliding)
 //! - Streaming PageRank, connected components, degree tracking
 
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use parking_lot::RwLock;
 
+use crate::model::{Edge, PropValue, Vertex};
 use crate::store::GraphStore;
-use crate::model::{Edge, Vertex, PropValue};
 
 /// A graph change event for streaming computation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,9 +23,17 @@ pub enum GraphChangeEvent {
     /// A vertex was removed.
     VertexRemoved { id: String },
     /// An edge was added.
-    EdgeAdded { source: String, target: String, label: String },
+    EdgeAdded {
+        source: String,
+        target: String,
+        label: String,
+    },
     /// An edge was removed.
-    EdgeRemoved { source: String, target: String, label: String },
+    EdgeRemoved {
+        source: String,
+        target: String,
+        label: String,
+    },
 }
 
 /// Window type for streaming aggregations.
@@ -246,7 +254,9 @@ impl StreamingPageRank {
         let base_rank = (1.0 - self.damping) / n;
 
         // Calculate dangling node sum
-        let dangling_sum: f64 = self.ranks.iter()
+        let dangling_sum: f64 = self
+            .ranks
+            .iter()
             .filter(|(id, _)| self.out_degrees.get(*id).copied().unwrap_or(0) == 0)
             .map(|(_, rank)| *rank)
             .sum();
@@ -266,7 +276,9 @@ impl StreamingPageRank {
 
     /// Get all ranks sorted by rank (descending).
     pub fn top_ranks(&self, limit: usize) -> Vec<(String, f64)> {
-        let mut ranks: Vec<(String, f64)> = self.ranks.iter()
+        let mut ranks: Vec<(String, f64)> = self
+            .ranks
+            .iter()
             .map(|(id, rank)| (id.clone(), *rank))
             .collect();
         ranks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -339,7 +351,9 @@ impl StreamingComputeEngine {
         // Update incremental state
         match &event {
             GraphChangeEvent::VertexAdded { id, .. } => {
-                self.degrees.write().insert(id.clone(), StreamingDegree::default());
+                self.degrees
+                    .write()
+                    .insert(id.clone(), StreamingDegree::default());
                 self.components.write().find(id); // Initialize in union-find
                 self.pagerank.write().add_vertex(id);
             }
@@ -352,12 +366,8 @@ impl StreamingComputeEngine {
                 // Update degrees
                 {
                     let mut degrees = self.degrees.write();
-                    degrees.entry(source.clone())
-                        .or_default()
-                        .out_degree += 1;
-                    degrees.entry(target.clone())
-                        .or_default()
-                        .in_degree += 1;
+                    degrees.entry(source.clone()).or_default().out_degree += 1;
+                    degrees.entry(target.clone()).or_default().in_degree += 1;
                 }
 
                 // Update connected components
@@ -430,12 +440,20 @@ impl StreamingComputeEngine {
 
     /// Get the in-degree of a vertex.
     pub fn in_degree(&self, vertex_id: &str) -> u32 {
-        self.degrees.read().get(vertex_id).map(|d| d.in_degree).unwrap_or(0)
+        self.degrees
+            .read()
+            .get(vertex_id)
+            .map(|d| d.in_degree)
+            .unwrap_or(0)
     }
 
     /// Get the out-degree of a vertex.
     pub fn out_degree(&self, vertex_id: &str) -> u32 {
-        self.degrees.read().get(vertex_id).map(|d| d.out_degree).unwrap_or(0)
+        self.degrees
+            .read()
+            .get(vertex_id)
+            .map(|d| d.out_degree)
+            .unwrap_or(0)
     }
 
     /// Check if two vertices are connected (in the same component).
@@ -501,9 +519,12 @@ mod tests {
 
     fn create_engine() -> StreamingComputeEngine {
         let graph = Arc::new(GraphStore::new());
-        StreamingComputeEngine::new(graph, WindowType::Tumbling {
-            duration: Duration::from_secs(60),
-        })
+        StreamingComputeEngine::new(
+            graph,
+            WindowType::Tumbling {
+                duration: Duration::from_secs(60),
+            },
+        )
     }
 
     #[test]
@@ -534,9 +555,18 @@ mod tests {
     fn test_streaming_components() {
         let engine = create_engine();
 
-        engine.process_event(GraphChangeEvent::VertexAdded { id: "A".to_string(), labels: vec![] });
-        engine.process_event(GraphChangeEvent::VertexAdded { id: "B".to_string(), labels: vec![] });
-        engine.process_event(GraphChangeEvent::VertexAdded { id: "C".to_string(), labels: vec![] });
+        engine.process_event(GraphChangeEvent::VertexAdded {
+            id: "A".to_string(),
+            labels: vec![],
+        });
+        engine.process_event(GraphChangeEvent::VertexAdded {
+            id: "B".to_string(),
+            labels: vec![],
+        });
+        engine.process_event(GraphChangeEvent::VertexAdded {
+            id: "C".to_string(),
+            labels: vec![],
+        });
 
         assert_eq!(engine.component_count(), 3); // All separate
 
@@ -564,8 +594,14 @@ mod tests {
     fn test_streaming_pagerank() {
         let engine = create_engine();
 
-        engine.process_event(GraphChangeEvent::VertexAdded { id: "A".to_string(), labels: vec![] });
-        engine.process_event(GraphChangeEvent::VertexAdded { id: "B".to_string(), labels: vec![] });
+        engine.process_event(GraphChangeEvent::VertexAdded {
+            id: "A".to_string(),
+            labels: vec![],
+        });
+        engine.process_event(GraphChangeEvent::VertexAdded {
+            id: "B".to_string(),
+            labels: vec![],
+        });
         engine.process_event(GraphChangeEvent::EdgeAdded {
             source: "A".to_string(),
             target: "B".to_string(),
@@ -582,8 +618,14 @@ mod tests {
     fn test_window_events() {
         let engine = create_engine();
 
-        engine.process_event(GraphChangeEvent::VertexAdded { id: "A".to_string(), labels: vec![] });
-        engine.process_event(GraphChangeEvent::VertexAdded { id: "B".to_string(), labels: vec![] });
+        engine.process_event(GraphChangeEvent::VertexAdded {
+            id: "A".to_string(),
+            labels: vec![],
+        });
+        engine.process_event(GraphChangeEvent::VertexAdded {
+            id: "B".to_string(),
+            labels: vec![],
+        });
 
         let events = engine.window_events();
         assert_eq!(events.len(), 2);
@@ -594,8 +636,14 @@ mod tests {
         let engine = create_engine();
 
         let events = vec![
-            GraphChangeEvent::VertexAdded { id: "A".to_string(), labels: vec![] },
-            GraphChangeEvent::VertexAdded { id: "B".to_string(), labels: vec![] },
+            GraphChangeEvent::VertexAdded {
+                id: "A".to_string(),
+                labels: vec![],
+            },
+            GraphChangeEvent::VertexAdded {
+                id: "B".to_string(),
+                labels: vec![],
+            },
             GraphChangeEvent::EdgeAdded {
                 source: "A".to_string(),
                 target: "B".to_string(),
@@ -613,8 +661,14 @@ mod tests {
     fn test_incremental_components_removal() {
         let engine = create_engine();
 
-        engine.process_event(GraphChangeEvent::VertexAdded { id: "A".to_string(), labels: vec![] });
-        engine.process_event(GraphChangeEvent::VertexAdded { id: "B".to_string(), labels: vec![] });
+        engine.process_event(GraphChangeEvent::VertexAdded {
+            id: "A".to_string(),
+            labels: vec![],
+        });
+        engine.process_event(GraphChangeEvent::VertexAdded {
+            id: "B".to_string(),
+            labels: vec![],
+        });
         engine.process_event(GraphChangeEvent::EdgeAdded {
             source: "A".to_string(),
             target: "B".to_string(),
@@ -623,7 +677,9 @@ mod tests {
 
         assert_eq!(engine.component_count(), 1);
 
-        engine.process_event(GraphChangeEvent::VertexRemoved { id: "B".to_string() });
+        engine.process_event(GraphChangeEvent::VertexRemoved {
+            id: "B".to_string(),
+        });
 
         // After removing B, A should still be in its own component
         assert_eq!(engine.component_count(), 1);

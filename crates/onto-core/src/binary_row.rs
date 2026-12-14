@@ -202,11 +202,21 @@ impl<'a> BinaryRow<'a> {
             if let Some(value) = binary_to_serde_value(tag, raw) {
                 map.insert(name, value);
             } else {
-                eprintln!("[to_map] SKIP field='{}' tag={} raw_len={}", name, tag, raw.len());
+                eprintln!(
+                    "[to_map] SKIP field='{}' tag={} raw_len={}",
+                    name,
+                    tag,
+                    raw.len()
+                );
             }
         }
         if map.len() < self.num_fields as usize {
-            eprintln!("[to_map] {}/{} fields converted, keys={:?}", map.len(), self.num_fields, map.keys().collect::<Vec<_>>());
+            eprintln!(
+                "[to_map] {}/{} fields converted, keys={:?}",
+                map.len(),
+                self.num_fields,
+                map.keys().collect::<Vec<_>>()
+            );
         }
         Some(map)
     }

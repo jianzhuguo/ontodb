@@ -83,7 +83,12 @@ impl PolicyService {
     /// Register a bearer token (only its hash is stored). `mint_epoch`:
     /// `Some(epoch)` = session token that dies with the principal's next
     /// epoch bump; `None` = config-managed key (not epoch-gated).
-    pub fn put_token(&self, token: &str, principal_id: &str, mint_epoch: Option<u64>) -> Result<()> {
+    pub fn put_token(
+        &self,
+        token: &str,
+        principal_id: &str,
+        mint_epoch: Option<u64>,
+    ) -> Result<()> {
         self.engine.put_token(token, principal_id, mint_epoch);
         self.persist()
     }
@@ -140,7 +145,13 @@ impl PolicyService {
 
     // -- reads (no persistence) --
 
-    pub fn check_class(&self, principal_id: &str, action: onto_core::policy::Action, ns: &str, class: &str) -> bool {
+    pub fn check_class(
+        &self,
+        principal_id: &str,
+        action: onto_core::policy::Action,
+        ns: &str,
+        class: &str,
+    ) -> bool {
         self.engine.check_class(principal_id, action, ns, class)
     }
 }
@@ -187,10 +198,7 @@ mod tests {
         // Fresh service over the same engine dir: grants and tokens survive.
         let svc = PolicyService::open(open_store(dir.path())).unwrap();
         assert!(svc.check_class("alice", Action::Read, "erp", "orders"));
-        assert!(svc
-            .engine
-            .authenticate_token("tok-a")
-            .is_some());
+        assert!(svc.engine.authenticate_token("tok-a").is_some());
         assert_eq!(svc.engine.grants().len(), 1);
     }
 
@@ -250,7 +258,13 @@ mod tests {
         }
         // Engine dropped (memtable flushed) before reopening on the same dir.
         let svc = PolicyService::open(open_store(dir.path())).unwrap();
-        assert!(svc.engine.authenticate_password("bob", "pw", None).is_some());
-        assert!(svc.engine.authenticate_password("bob", "bad", None).is_none());
+        assert!(svc
+            .engine
+            .authenticate_password("bob", "pw", None)
+            .is_some());
+        assert!(svc
+            .engine
+            .authenticate_password("bob", "bad", None)
+            .is_none());
     }
 }

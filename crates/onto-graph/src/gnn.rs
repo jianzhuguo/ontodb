@@ -6,9 +6,9 @@
 //! - GCN (Graph Convolutional Network) inference
 //! - Export to ML frameworks (NumPy/PyTorch format)
 
+use crate::store::GraphStore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use crate::store::GraphStore;
 
 /// A dense vector representation (embedding).
 pub type Embedding = Vec<f64>;
@@ -86,7 +86,8 @@ impl NodeEmbeddings {
             None => return Vec::new(),
         };
 
-        let mut similarities: Vec<(String, f64)> = self.embeddings
+        let mut similarities: Vec<(String, f64)> = self
+            .embeddings
             .iter()
             .filter(|(id, _)| *id != query)
             .map(|(id, emb)| (id.clone(), cosine_similarity(query_emb, emb)))
@@ -108,8 +109,11 @@ impl NodeEmbeddings {
         bytes.push(0); // minor
 
         // Shape: (num_vertices, dimension)
-        let shape_str = format!("{{'descr': '<f8', 'fortran_order': False, 'shape': ({}, {}), }}\n",
-            self.embeddings.len(), self.dimension);
+        let shape_str = format!(
+            "{{'descr': '<f8', 'fortran_order': False, 'shape': ({}, {}), }}\n",
+            self.embeddings.len(),
+            self.dimension
+        );
         let header_len = shape_str.len() as u16;
         bytes.extend_from_slice(&header_len.to_le_bytes());
         bytes.extend_from_slice(shape_str.as_bytes());
@@ -145,7 +149,11 @@ impl GcnLayer {
         let scale = (2.0 / input_dim as f64).sqrt();
 
         let weights = (0..input_dim)
-            .map(|_| (0..output_dim).map(|_| (rng.next_f64() - 0.5) * scale).collect())
+            .map(|_| {
+                (0..output_dim)
+                    .map(|_| (rng.next_f64() - 0.5) * scale)
+                    .collect()
+            })
             .collect();
 
         let bias = vec![0.0; output_dim];
@@ -211,7 +219,11 @@ impl GcnModel {
     pub fn new(layer_dims: &[usize], seed: u64) -> Self {
         let mut layers = Vec::new();
         for i in 0..layer_dims.len() - 1 {
-            layers.push(GcnLayer::new(layer_dims[i], layer_dims[i + 1], seed + i as u64));
+            layers.push(GcnLayer::new(
+                layer_dims[i],
+                layer_dims[i + 1],
+                seed + i as u64,
+            ));
         }
 
         Self {
@@ -221,20 +233,14 @@ impl GcnModel {
     }
 
     /// Run inference on a graph to generate node embeddings.
-    pub fn inference(
-        &self,
-        store: &GraphStore,
-        feature_key: Option<&str>,
-    ) -> NodeEmbeddings {
+    pub fn inference(&self, store: &GraphStore, feature_key: Option<&str>) -> NodeEmbeddings {
         let n = store.vertex_count();
         if n == 0 {
             return NodeEmbeddings::new(self.embedding_dim);
         }
 
         // Get vertex IDs
-        let vertex_ids: Vec<String> = (0..n)
-            .filter_map(|i| store.get_id(i as u32))
-            .collect();
+        let vertex_ids: Vec<String> = (0..n).filter_map(|i| store.get_id(i as u32)).collect();
 
         // Build adjacency matrix
         let mut adjacency = vec![vec![false; n]; n];
@@ -295,7 +301,10 @@ impl GcnModel {
 
     /// Export model weights for ML frameworks.
     pub fn export_weights(&self) -> Vec<Vec<Vec<f64>>> {
-        self.layers.iter().map(|layer| layer.weights.clone()).collect()
+        self.layers
+            .iter()
+            .map(|layer| layer.weights.clone())
+            .collect()
     }
 }
 
@@ -310,7 +319,10 @@ impl SimpleRng {
     }
 
     fn next_f64(&mut self) -> f64 {
-        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.state = self
+            .state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.state >> 33) as f64 / (1u64 << 31) as f64
     }
 }
@@ -370,7 +382,11 @@ fn compute_normalized_adjacency(adjacency: &[Vec<bool>]) -> Vec<Vec<f64>> {
     // Compute D^(-1/2)
     let mut d_inv_sqrt = vec![0.0f64; n];
     for i in 0..n {
-        d_inv_sqrt[i] = if degree[i] > 0.0 { 1.0 / degree[i].sqrt() } else { 0.0 };
+        d_inv_sqrt[i] = if degree[i] > 0.0 {
+            1.0 / degree[i].sqrt()
+        } else {
+            0.0
+        };
     }
 
     // Compute A_hat = D^(-1/2) @ (A + I) @ D^(-1/2)
@@ -435,14 +451,30 @@ mod tests {
     fn build_test_graph() -> GraphStore {
         let store = GraphStore::new();
 
-        store.add_vertex(Vertex::new("A", vec!["Node".to_string()])
-            .with_property("feature", crate::model::PropValue::Float(1.0))).unwrap();
-        store.add_vertex(Vertex::new("B", vec!["Node".to_string()])
-            .with_property("feature", crate::model::PropValue::Float(2.0))).unwrap();
-        store.add_vertex(Vertex::new("C", vec!["Node".to_string()])
-            .with_property("feature", crate::model::PropValue::Float(3.0))).unwrap();
-        store.add_vertex(Vertex::new("D", vec!["Node".to_string()])
-            .with_property("feature", crate::model::PropValue::Float(4.0))).unwrap();
+        store
+            .add_vertex(
+                Vertex::new("A", vec!["Node".to_string()])
+                    .with_property("feature", crate::model::PropValue::Float(1.0)),
+            )
+            .unwrap();
+        store
+            .add_vertex(
+                Vertex::new("B", vec!["Node".to_string()])
+                    .with_property("feature", crate::model::PropValue::Float(2.0)),
+            )
+            .unwrap();
+        store
+            .add_vertex(
+                Vertex::new("C", vec!["Node".to_string()])
+                    .with_property("feature", crate::model::PropValue::Float(3.0)),
+            )
+            .unwrap();
+        store
+            .add_vertex(
+                Vertex::new("D", vec!["Node".to_string()])
+                    .with_property("feature", crate::model::PropValue::Float(4.0)),
+            )
+            .unwrap();
 
         store.add_edge(Edge::new("e1", "A", "B", "LINK")).unwrap();
         store.add_edge(Edge::new("e2", "B", "C", "LINK")).unwrap();
@@ -529,8 +561,12 @@ mod tests {
     #[test]
     fn test_numpy_export() {
         let mut embeddings = NodeEmbeddings::new(3);
-        embeddings.embeddings.insert("A".to_string(), vec![1.0, 2.0, 3.0]);
-        embeddings.embeddings.insert("B".to_string(), vec![4.0, 5.0, 6.0]);
+        embeddings
+            .embeddings
+            .insert("A".to_string(), vec![1.0, 2.0, 3.0]);
+        embeddings
+            .embeddings
+            .insert("B".to_string(), vec![4.0, 5.0, 6.0]);
 
         let bytes = embeddings.to_numpy_bytes();
         assert!(!bytes.is_empty());

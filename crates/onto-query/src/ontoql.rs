@@ -337,7 +337,10 @@ pub enum JoinType {
 /// OntoQL FROM clause.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum OntoFromClause {
-    Class { name: String, alias: Option<String> },
+    Class {
+        name: String,
+        alias: Option<String>,
+    },
     Subquery {
         query: Box<OntoQLAst>,
         alias: Option<String>,
@@ -810,10 +813,8 @@ impl OntoQLParser {
             }
         };
         let range = range.filter(|r| !r.is_empty());
-        let has_change = range.is_some()
-            || inverse_of.is_some()
-            || required
-            || !characteristics.is_empty();
+        let has_change =
+            range.is_some() || inverse_of.is_some() || required || !characteristics.is_empty();
         if !has_change {
             return Err(CoreError::InvalidArgument(
                 "ALTER PROPERTY requires RANGE and/or a characteristic change".into(),
@@ -1228,8 +1229,9 @@ impl OntoQLParser {
 
         // INFER <subquery> / INFER ( <subquery> ) — scoped inference over an inner query
         let sub_src = if rest.starts_with('(') {
-            let end = find_matching_paren(rest)
-                .ok_or_else(|| CoreError::InvalidArgument("unmatched '(' in INFER subquery".into()))?;
+            let end = find_matching_paren(rest).ok_or_else(|| {
+                CoreError::InvalidArgument("unmatched '(' in INFER subquery".into())
+            })?;
             let trailing = rest[end + 1..].trim();
             if !trailing.is_empty() {
                 return Err(CoreError::InvalidArgument(format!(
@@ -1309,10 +1311,9 @@ impl OntoQLParser {
         let input = input.trim_start();
         if input.starts_with('(') {
             // Subquery: `( SELECT ... ) [alias]`
-            let end = find_matching_paren(input)
-                .ok_or_else(|| {
-                    CoreError::InvalidArgument("unmatched '(' in FROM subquery".to_string())
-                })?;
+            let end = find_matching_paren(input).ok_or_else(|| {
+                CoreError::InvalidArgument("unmatched '(' in FROM subquery".to_string())
+            })?;
             let inner = input[1..end].trim();
             let mut rest = input[end + 1..].trim_start();
             let sub = Self::parse(inner)?;
@@ -1324,13 +1325,11 @@ impl OntoQLParser {
                 rest = after.trim_start();
             } else if !rest.is_empty() {
                 let stops = [
-                    "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "ON", "GROUP",
-                    "ORDER", "LIMIT", "HAVING", "INFER",
+                    "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "ON", "GROUP", "ORDER",
+                    "LIMIT", "HAVING", "INFER",
                 ];
                 let first = rest.as_bytes().first().copied().unwrap_or(0);
-                if !stops
-                    .iter()
-                    .any(|k| starts_with_ignore_ascii_case(rest, k))
+                if !stops.iter().any(|k| starts_with_ignore_ascii_case(rest, k))
                     && (first.is_ascii_alphabetic() || first == b'_')
                 {
                     let (a, after) = Self::extract_identifier(rest);
@@ -2179,12 +2178,10 @@ impl OntoQLAst {
             OntoQLAst::UseNamespace { name } => Ok(QueryAst::UseNamespace { name: name.clone() }),
             // Ontology drop operations — convert directly
             OntoQLAst::DropOntology { name } => Ok(QueryAst::DropOntology { name: name.clone() }),
-            OntoQLAst::DropProperty { name, domain } => {
-                Ok(QueryAst::DropOntologyProperty {
-                    name: name.clone(),
-                    domain: domain.clone(),
-                })
-            }
+            OntoQLAst::DropProperty { name, domain } => Ok(QueryAst::DropOntologyProperty {
+                name: name.clone(),
+                domain: domain.clone(),
+            }),
             // SELECT ... INFER @onto(scope=...) — wrap the plain SELECT in an
             // Infer node so the clause is executed instead of silently dropped.
             OntoQLAst::Select {
@@ -3012,8 +3009,7 @@ mod tests {
 
     #[test]
     fn test_parse_infer_chained_reasoning() {
-        let ast =
-            OntoQLParser::parse("INFER CHAINED REASONING LOCAL USING \"Cax-sco\"").unwrap();
+        let ast = OntoQLParser::parse("INFER CHAINED REASONING LOCAL USING \"Cax-sco\"").unwrap();
         match ast {
             OntoQLAst::Infer { rules, .. } => {
                 assert_eq!(rules, vec!["Cax-sco".to_string()]);
@@ -3044,8 +3040,7 @@ mod tests {
 
     #[test]
     fn test_to_query_ast_infer_materializes() {
-        let ast =
-            OntoQLParser::parse("INFER CHAINED REASONING LOCAL USING \"Cax-sco\"").unwrap();
+        let ast = OntoQLParser::parse("INFER CHAINED REASONING LOCAL USING \"Cax-sco\"").unwrap();
         match ast.to_query_ast().unwrap() {
             QueryAst::Infer {
                 rules,

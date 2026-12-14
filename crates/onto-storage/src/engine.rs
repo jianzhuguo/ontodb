@@ -41,11 +41,7 @@ fn parse_doc_bytes(bytes: &[u8]) -> Option<serde_json::Map<String, serde_json::V
 /// Fast path for CREATE INDEX backfill: pull one column (+ class check) without
 /// materializing the full document map. `to_map()` on 600k wide rows dominates
 /// backfill time; `get_value` touches only the target field.
-fn extract_index_field(
-    bytes: &[u8],
-    class: &str,
-    column: &str,
-) -> Option<serde_json::Value> {
+fn extract_index_field(bytes: &[u8], class: &str, column: &str) -> Option<serde_json::Value> {
     if let Some(row) = BinaryRow::parse(bytes) {
         if row.class_value() != Some(class) {
             return None;
@@ -331,9 +327,9 @@ impl LsmEngine {
             let entry = entry?;
             let path = entry.path();
             if path.extension().map_or(false, |ext| ext == "tmp")
-                && path.file_name().map_or(false, |name| {
-                    name.to_string_lossy().ends_with(".sst.tmp")
-                })
+                && path
+                    .file_name()
+                    .map_or(false, |name| name.to_string_lossy().ends_with(".sst.tmp"))
             {
                 if let Err(e) = fs::remove_file(&path) {
                     tracing::warn!("Failed to remove orphaned tmp file {:?}: {}", path, e);
@@ -392,7 +388,11 @@ impl LsmEngine {
                             Ok(seq) if seq > 0 => {
                                 upgraded += 1;
                                 if upgraded % 50 == 0 {
-                                    tracing::info!("Footer upgrade progress: {}/{}", upgraded, count);
+                                    tracing::info!(
+                                        "Footer upgrade progress: {}/{}",
+                                        upgraded,
+                                        count
+                                    );
                                 }
                             }
                             Ok(_) => {}
@@ -401,7 +401,11 @@ impl LsmEngine {
                             }
                         }
                     }
-                    tracing::info!("Footer upgrade complete: {}/{} SSTs upgraded", upgraded, count);
+                    tracing::info!(
+                        "Footer upgrade complete: {}/{} SSTs upgraded",
+                        upgraded,
+                        count
+                    );
                 })
                 .ok();
         }
@@ -619,7 +623,10 @@ impl LsmEngine {
         let key = format!("__vec_delta__{}_{}", class, column).into_bytes();
         let seq = self.next_seq();
         let entry = Entry::delete(key.clone(), seq);
-        if let Some(mut ws) = self.write_state.try_write_for(std::time::Duration::from_secs(1)) {
+        if let Some(mut ws) = self
+            .write_state
+            .try_write_for(std::time::Duration::from_secs(1))
+        {
             let _ = ws.wal.append(&entry);
             let _ = ws.wal.flush_buf();
             ws.memtable.delete_with_seq(key, seq);
@@ -689,7 +696,11 @@ impl LsmEngine {
     /// Returns the file handle and its size so the caller can stream the
     /// deserialize (`HnswIndex::load_from_reader`) instead of materializing
     /// the whole snapshot as one byte buffer.
-    pub fn open_vector_graph_file(&self, class: &str, column: &str) -> Option<(std::fs::File, u64)> {
+    pub fn open_vector_graph_file(
+        &self,
+        class: &str,
+        column: &str,
+    ) -> Option<(std::fs::File, u64)> {
         let path = self
             .options
             .data_dir
@@ -730,10 +741,8 @@ impl LsmEngine {
         existing: std::collections::HashSet<Vec<u8>>,
     ) -> Vec<(Vec<u8>, String, String, crate::vector::hnsw::VecData)> {
         let prefix = format!("{}::", class);
-        let mut missing: Vec<(Vec<u8>, String, String, crate::vector::hnsw::VecData)> =
-            Vec::new();
-        let mut notes: Vec<(Vec<u8>, String, String, crate::vector::hnsw::VecData)> =
-            Vec::new();
+        let mut missing: Vec<(Vec<u8>, String, String, crate::vector::hnsw::VecData)> = Vec::new();
+        let mut notes: Vec<(Vec<u8>, String, String, crate::vector::hnsw::VecData)> = Vec::new();
         let mut ghosts: Vec<Vec<u8>> = Vec::new();
         // Remaining graph keys not yet seen in the live scan. Reusing the
         // existing set (instead of a second `seen` HashSet) halves peak
@@ -799,7 +808,8 @@ impl LsmEngine {
                 }
                 Ok(true)
             };
-            if let Err(e) = self.for_each_live_prefix_until(prefix.as_bytes(), None, None, &mut sink)
+            if let Err(e) =
+                self.for_each_live_prefix_until(prefix.as_bytes(), None, None, &mut sink)
             {
                 tracing::warn!(
                     table = %class,
@@ -993,8 +1003,7 @@ impl LsmEngine {
             }
             // MemTable: move key/value (no clone)
             ws.memtable.put_with_seq(key, value, seq);
-            ws.memtable.size() >= self.options.memtable_size_limit
-                || ws.wal.needs_rotation()
+            ws.memtable.size() >= self.options.memtable_size_limit || ws.wal.needs_rotation()
         };
 
         if needs_flush {
@@ -1035,8 +1044,7 @@ impl LsmEngine {
             ws.wal.flush_buf()?;
             ws.wal_pending_count = 0;
             (
-                ws.memtable.size() >= self.options.memtable_size_limit
-                    || ws.wal.needs_rotation(),
+                ws.memtable.size() >= self.options.memtable_size_limit || ws.wal.needs_rotation(),
                 self.options.sync_wal_on_commit,
             )
         };
@@ -1343,7 +1351,10 @@ impl LsmEngine {
             }
         }
         Ok(Some(
-            handles.into_iter().map(|h| h.expect("should be valid")).collect(),
+            handles
+                .into_iter()
+                .map(|h| h.expect("should be valid"))
+                .collect(),
         ))
     }
 
@@ -1367,7 +1378,11 @@ impl LsmEngine {
     /// Recovery mode: returns ALL Put entries regardless of tombstones.
     /// Used to recover data that was deleted.
     pub fn scan_prefix_recovery(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        eprintln!("[STORAGE recovery] prefix='{}', len={}", String::from_utf8_lossy(prefix), prefix.len());
+        eprintln!(
+            "[STORAGE recovery] prefix='{}', len={}",
+            String::from_utf8_lossy(prefix),
+            prefix.len()
+        );
         self.drain_compaction_notifications();
 
         let mut results: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -1455,7 +1470,11 @@ impl LsmEngine {
     /// `SELECT * LIMIT n` then disagreed with the key-ordered streaming path
     /// on which rows (and which shape of row) came back. Key order is the one
     /// order every scan path can share.
-    pub fn scan_prefix_limit(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    pub fn scan_prefix_limit(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         tracing::debug!(prefix = %String::from_utf8_lossy(prefix), "scan_prefix_limit start");
         if limit == 0 {
             return Ok(Vec::new());
@@ -1643,11 +1662,7 @@ impl LsmEngine {
                 if k.as_slice() != group_key.as_slice() {
                     break;
                 }
-                let idx = sst_heap
-                    .pop()
-                    .expect("just peeked")
-                    .0
-                     .1;
+                let idx = sst_heap.pop().expect("just peeked").0 .1;
                 {
                     let it = &mut sst_iters[idx];
                     if winner.is_none() {
@@ -1836,11 +1851,7 @@ impl LsmEngine {
                 if k.as_slice() != group_key.as_slice() {
                     break;
                 }
-                let idx = sst_heap
-                    .pop()
-                    .expect("just peeked")
-                    .0
-                     .1;
+                let idx = sst_heap.pop().expect("just peeked").0 .1;
                 {
                     let it = &mut sst_iters[idx];
                     if winner.is_none() {
@@ -1902,12 +1913,16 @@ impl LsmEngine {
         // level order is always trustworthy: new writes enter at the memtable
         // and L0, so scanning memtable —L0 ———L6 and keeping the first
         // occurrence matches `get()` and `scan_prefix_limit_newest`.
-        let mut note = |key: Vec<u8>, value: Vec<u8>, seq: SeqNo, kind: EntryKind,
-                        seen: &mut HashMap<Vec<u8>, (Vec<u8>, SeqNo, EntryKind)>| {
-            if is_visible(seq) && !seen.contains_key(&key) {
-                seen.insert(key, (value, seq, kind));
-            }
-        };
+        let mut note =
+            |key: Vec<u8>,
+             value: Vec<u8>,
+             seq: SeqNo,
+             kind: EntryKind,
+             seen: &mut HashMap<Vec<u8>, (Vec<u8>, SeqNo, EntryKind)>| {
+                if is_visible(seq) && !seen.contains_key(&key) {
+                    seen.insert(key, (value, seq, kind));
+                }
+            };
 
         // Step 1: Snapshot SST handles (cache hits under one brief lock;
         // cold opens happen outside it via get_or_open_sst). Retry on stale
@@ -2022,11 +2037,16 @@ impl LsmEngine {
 
         // Filter out tombstones, with early termination when limit is set
         let total_seen = seen.len();
-        let tombstone_count = seen.values().filter(|(_, _, kind)| *kind != EntryKind::Put).count();
+        let tombstone_count = seen
+            .values()
+            .filter(|(_, _, kind)| *kind != EntryKind::Put)
+            .count();
         let put_count = total_seen - tombstone_count;
         // Show sample tombstone keys (first 5) for debugging
         if tombstone_count > 0 && tombstone_count == total_seen {
-            let sample: Vec<String> = seen.keys().take(5)
+            let sample: Vec<String> = seen
+                .keys()
+                .take(5)
                 .map(|k| String::from_utf8_lossy(k).to_string())
                 .collect();
             tracing::debug!(
@@ -2444,9 +2464,7 @@ impl LsmEngine {
             }
         };
 
-        let shadowed = |key: &[u8]| -> bool {
-            overlay.is_some_and(|ov| ov.contains_key(key))
-        };
+        let shadowed = |key: &[u8]| -> bool { overlay.is_some_and(|ov| ov.contains_key(key)) };
 
         // ---- Streaming merge: one key-ordered pass, no winners HashMap ----
         //
@@ -2681,8 +2699,8 @@ impl LsmEngine {
         let cmp_len = prefix.len().min(max_key.len());
         let cmp = &max_key[..cmp_len].cmp(&prefix[..cmp_len]);
         match cmp {
-            std::cmp::Ordering::Less => false,     // max_key < prefix —no overlap
-            std::cmp::Ordering::Greater => true,   // max_key > prefix —overlap
+            std::cmp::Ordering::Less => false, // max_key < prefix —no overlap
+            std::cmp::Ordering::Greater => true, // max_key > prefix —overlap
             std::cmp::Ordering::Equal => {
                 // Equal up to shorter length: overlap if max_key is at least as long as prefix
                 max_key.len() >= prefix.len()
@@ -2705,8 +2723,7 @@ impl LsmEngine {
                 ws.wal_pending_count = 0;
             }
             ws.memtable.delete_with_seq(key, seq);
-            ws.memtable.size() >= self.options.memtable_size_limit
-                || ws.wal.needs_rotation()
+            ws.memtable.size() >= self.options.memtable_size_limit || ws.wal.needs_rotation()
         };
 
         if needs_flush {
@@ -3464,8 +3481,7 @@ impl LsmEngine {
         let mut old_keys: Vec<Vec<u8>> = Vec::with_capacity(v1_entries.len());
         for (key, _) in &v1_entries {
             old_keys.push(key.clone());
-            if let Some((class, column, _, _)) =
-                crate::index::IndexManager::parse_index_key_v1(key)
+            if let Some((class, column, _, _)) = crate::index::IndexManager::parse_index_key_v1(key)
             {
                 index_specs.insert((class, column));
             }
@@ -3479,14 +3495,12 @@ impl LsmEngine {
 
         // Step 2: delete .idx disk index files (old encoding is invalid)
         {
-            let mgr = self
-                .index_manager
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let mgr = self.index_manager.read().unwrap_or_else(|e| e.into_inner());
             for (class, column) in &index_specs {
-                if let Some(path) = mgr.data_dir_ref().map(|d| {
-                    d.join(format!("{}_{}.idx", class, column))
-                }) {
+                if let Some(path) = mgr
+                    .data_dir_ref()
+                    .map(|d| d.join(format!("{}_{}.idx", class, column)))
+                {
                     if path.exists() {
                         let _ = std::fs::remove_file(&path);
                         tracing::info!("Deleted stale index file: {:?}", path);
@@ -3508,7 +3522,10 @@ impl LsmEngine {
             ws.wal.flush_buf()?;
             // lock released at end of iteration
         }
-        tracing::info!("Migration: tombstoned {} legacy index entries", old_keys.len());
+        tracing::info!(
+            "Migration: tombstoned {} legacy index entries",
+            old_keys.len()
+        );
 
         // Step 4: rebuild each index from documents
         // Drop stale in-memory state first so create_index starts clean.
@@ -3541,9 +3558,7 @@ impl LsmEngine {
         let mut ws = self.write_state.write();
         let mut cleaned = 0usize;
         for (key, _value) in entries {
-            if let Some((class, column, _, _)) =
-                crate::index::IndexManager::parse_index_key(key)
-            {
+            if let Some((class, column, _, _)) = crate::index::IndexManager::parse_index_key(key) {
                 if !active_keys.contains(&(class, column)) {
                     let seq = self.next_seq();
                     let entry = Entry::delete(key.clone(), seq);
@@ -3555,7 +3570,10 @@ impl LsmEngine {
         }
         if cleaned > 0 {
             ws.wal.flush_buf()?;
-            tracing::info!(cleaned = cleaned, "Wrote tombstones for orphaned index entries");
+            tracing::info!(
+                cleaned = cleaned,
+                "Wrote tombstones for orphaned index entries"
+            );
         }
         Ok(())
     }
@@ -3601,7 +3619,10 @@ impl LsmEngine {
             after = Some(last_key);
         }
         if cleaned > 0 {
-            tracing::info!(cleaned = cleaned, "Wrote tombstones for orphaned index entries");
+            tracing::info!(
+                cleaned = cleaned,
+                "Wrote tombstones for orphaned index entries"
+            );
         }
         Ok(())
     }
@@ -3840,12 +3861,8 @@ impl LsmEngine {
                                     "Vector snapshot reconcile scan starting"
                                 );
                                 let existing_len = existing.len();
-                                let missing = self.reconcile_vector_index(
-                                    class,
-                                    column,
-                                    *dimension,
-                                    existing,
-                                );
+                                let missing = self
+                                    .reconcile_vector_index(class, column, *dimension, existing);
                                 if !missing.is_empty() {
                                     tracing::info!(
                                         table = %class,
@@ -3854,8 +3871,7 @@ impl LsmEngine {
                                         total = existing_len + missing.len(),
                                         "Vector snapshot reconcile queued missing vectors for backfill"
                                     );
-                                    pending_backfill
-                                        .push((class.clone(), column.clone(), missing));
+                                    pending_backfill.push((class.clone(), column.clone(), missing));
                                 }
                                 continue;
                             }
@@ -3884,15 +3900,17 @@ impl LsmEngine {
                     let graph_key = format!("__vec_graph__{}_{}", class, column).into_bytes();
                     let seq = self.next_seq();
                     let del = Entry::delete(graph_key.clone(), seq);
-                    if let Some(mut ws) = self.write_state.try_write_for(std::time::Duration::from_secs(1)) {
+                    if let Some(mut ws) = self
+                        .write_state
+                        .try_write_for(std::time::Duration::from_secs(1))
+                    {
                         let _ = ws.wal.append(&del);
                         let _ = ws.wal.flush_buf();
                         ws.memtable.delete_with_seq(graph_key, seq);
                     }
                     let idx_dir = self.options.data_dir.join("indexes");
-                    let _ = std::fs::remove_file(
-                        idx_dir.join(format!("{}_{}.hnsw", class, column)),
-                    );
+                    let _ =
+                        std::fs::remove_file(idx_dir.join(format!("{}_{}.hnsw", class, column)));
                 }
             }
 
@@ -4241,8 +4259,7 @@ impl LsmEngine {
 
                 // Read old value for de-indexing (from locked memtable + live SSTs)
                 if has_indexes || has_vector_indexes {
-                    if let Some(old_val) =
-                        Self::get_from_locked(&ws, &sst_handles, key.as_slice())?
+                    if let Some(old_val) = Self::get_from_locked(&ws, &sst_handles, key.as_slice())?
                     {
                         old_values.insert(key.clone(), old_val);
                     }
@@ -4343,8 +4360,7 @@ impl LsmEngine {
 
             ws.wal.flush_buf()?;
 
-            ws.memtable.size() >= self.options.memtable_size_limit
-                || ws.wal.needs_rotation()
+            ws.memtable.size() >= self.options.memtable_size_limit || ws.wal.needs_rotation()
         };
         // write_state lock released here
 
@@ -4646,7 +4662,10 @@ impl LsmEngine {
     /// Returns the current index creation progress.
     /// Returns (class.column, total_entries, processed_entries) if in progress, None otherwise.
     pub fn index_creation_progress(&self) -> Option<(String, usize, usize)> {
-        self.index_progress.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.index_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Creates a secondary index on a class.column.
@@ -4759,7 +4778,10 @@ impl LsmEngine {
 
         {
             let label = format!("{}.{}", class, column);
-            let mut prog = self.index_progress.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prog = self
+                .index_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *prog = Some((label, 0, 0));
         }
 
@@ -4792,7 +4814,10 @@ impl LsmEngine {
         );
 
         {
-            let mut prog = self.index_progress.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prog = self
+                .index_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut p) = *prog {
                 p.1 = total_estimate;
                 p.2 = total_estimate;
@@ -4834,7 +4859,10 @@ impl LsmEngine {
 
         // Clear progress
         {
-            let mut prog = self.index_progress.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prog = self
+                .index_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *prog = None;
         }
 
@@ -5692,16 +5720,16 @@ mod tests {
         engine
             .put(b"T::000".to_vec(), b"NEWEST".to_vec())
             .expect("should be valid");
-        engine
-            .delete(b"T::001".to_vec())
-            .expect("should be valid");
+        engine.delete(b"T::001".to_vec()).expect("should be valid");
 
         // Unlimited scan_prefix sees 49 live (50 - 1 delete)
         let all = engine.scan_prefix(b"T::").expect("should be valid");
         assert_eq!(all.len(), 49);
 
         // Limited: 5 entries, must include latest T::000 value if present
-        let lim = engine.scan_prefix_limit(b"T::", 5).expect("should be valid");
+        let lim = engine
+            .scan_prefix_limit(b"T::", 5)
+            .expect("should be valid");
         assert!(lim.len() <= 5, "must respect limit, got {}", lim.len());
         assert!(!lim.is_empty());
         // If 000 is in the batch (newest-first should surface it early), value must be NEWEST
@@ -5712,7 +5740,9 @@ mod tests {
         assert!(!lim.iter().any(|(k, _)| k.as_slice() == b"T::001"));
 
         // limit=1 returns exactly 1 live entry
-        let one = engine.scan_prefix_limit(b"T::", 1).expect("should be valid");
+        let one = engine
+            .scan_prefix_limit(b"T::", 1)
+            .expect("should be valid");
         assert_eq!(one.len(), 1);
     }
 
@@ -5820,7 +5850,11 @@ mod tests {
         // 20 puts: even indices have value "keep*", odd have "drop*"
         for i in 0..20u32 {
             let key = format!("Product::{i:03}");
-            let val = if i % 2 == 0 { format!("keep{i}") } else { format!("drop{i}") };
+            let val = if i % 2 == 0 {
+                format!("keep{i}")
+            } else {
+                format!("drop{i}")
+            };
             engine
                 .put(key.into_bytes(), val.into_bytes())
                 .expect("should be valid");
@@ -5847,9 +5881,7 @@ mod tests {
 
         // Filtered: only values starting with "keep"
         let (matched, _) = engine
-            .count_prefix_with(b"Product::", None, |v| {
-                Ok(v.starts_with(b"keep"))
-            })
+            .count_prefix_with(b"Product::", None, |v| Ok(v.starts_with(b"keep")))
             .expect("should be valid");
         // Deletes remove 000,001,002 (loop 0..3). Surviving "keep" evens:
         // 004,006,008,010,012,014,016,018 = 8, plus 005 overwritten to keep = 9.
@@ -5876,7 +5908,11 @@ mod tests {
 
         for i in 0..50u32 {
             let key = format!("Item::{i:04}");
-            let val = if i % 3 == 0 { b"a".to_vec() } else { b"b".to_vec() };
+            let val = if i % 3 == 0 {
+                b"a".to_vec()
+            } else {
+                b"b".to_vec()
+            };
             engine.put(key.into_bytes(), val).expect("should be valid");
         }
 
@@ -5918,7 +5954,8 @@ mod tests {
             engine.flush().expect("should be valid");
         }
 
-        let mut seen: std::collections::HashMap<Vec<u8>, Vec<u8>> = std::collections::HashMap::new();
+        let mut seen: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+            std::collections::HashMap::new();
         engine
             .for_each_live_prefix(b"K::", None, None, |k, v| {
                 assert!(
@@ -5989,11 +6026,7 @@ mod tests {
             for i in 0..300u32 {
                 let key = format!("R::{t}::{i:04}");
                 let got = engine.get(key.as_bytes()).expect("get");
-                assert_eq!(
-                    got,
-                    Some(format!("v{i}").into_bytes()),
-                    "lost write {key}"
-                );
+                assert_eq!(got, Some(format!("v{i}").into_bytes()), "lost write {key}");
             }
         }
         engine.shutdown();
@@ -6206,7 +6239,10 @@ mod tests {
                 other => missing.push((i, other.map(|v| v.len()))),
             }
         }
-        assert!(missing.is_empty(), "after explicit flush missing {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "after explicit flush missing {missing:?}"
+        );
         engine.shutdown();
     }
 
@@ -6247,7 +6283,9 @@ mod tests {
         let path = dir.path().join("t.sst");
         let mut b = crate::lsm::sstable::SsTableBuilder::new();
         // Sorted order: CHEMBL0, CHEMBL1, CHEMBL10..19, CHEMBL2, CHEMBL20..29, CHEMBL3..
-        let mut keys: Vec<(String, u32)> = (0..30u32).map(|i| (format!("sembio.Compound::CHEMBL{i}"), i)).collect();
+        let mut keys: Vec<(String, u32)> = (0..30u32)
+            .map(|i| (format!("sembio.Compound::CHEMBL{i}"), i))
+            .collect();
         keys.sort_by(|a, b| a.0.cmp(&b.0));
         for (key, i) in &keys {
             b.add_owned(onto_core::Entry::put(
@@ -6456,9 +6494,7 @@ mod tests {
             let got = engine2.get(key.as_bytes()).expect("get");
             let ok = got
                 .as_deref()
-                .map(|v| {
-                    v.windows(8).any(|w| w == b"REFILLED")
-                })
+                .map(|v| v.windows(8).any(|w| w == b"REFILLED"))
                 .unwrap_or(false);
             if !ok {
                 missing.push((i, got.as_ref().map(|v| v.len())));
@@ -6466,7 +6502,12 @@ mod tests {
         }
         if !missing.is_empty() {
             let idxs: Vec<u32> = missing.iter().map(|(i, _)| *i).collect();
-            eprintln!("lost {} rows, idxs[:20]={:?} idxs[-10:]={:?}", missing.len(), &idxs[..idxs.len().min(20)], &idxs[idxs.len().saturating_sub(10)..]);
+            eprintln!(
+                "lost {} rows, idxs[:20]={:?} idxs[-10:]={:?}",
+                missing.len(),
+                &idxs[..idxs.len().min(20)],
+                &idxs[idxs.len().saturating_sub(10)..]
+            );
             for (i, glen) in missing.iter().take(5) {
                 eprintln!("  CHEMBL{i} get_len={glen:?}");
             }
@@ -6482,7 +6523,12 @@ mod tests {
             });
             eprintln!("scan: total={scan_n} refilled={scan_refilled}");
         }
-        assert_eq!(missing.len(), 0, "{}/400 updates lost after hard kill", missing.len());
+        assert_eq!(
+            missing.len(),
+            0,
+            "{}/400 updates lost after hard kill",
+            missing.len()
+        );
         engine2.shutdown();
     }
 
@@ -6570,7 +6616,8 @@ mod tests {
         engine.delete(b"T::002".to_vec()).expect("should be valid");
         engine.flush().expect("should be valid");
 
-        let mut seen: std::collections::HashMap<Vec<u8>, Vec<u8>> = std::collections::HashMap::new();
+        let mut seen: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+            std::collections::HashMap::new();
         engine
             .for_each_live_prefix(b"T::", None, None, |k, v| {
                 assert!(
@@ -6582,7 +6629,10 @@ mod tests {
             })
             .expect("should be valid");
         assert_eq!(seen.len(), 28, "30 puts - 2 deletes");
-        assert_eq!(seen.get(b"T::005".as_slice()).map(|v| v.as_slice()), Some(&b"v5-new"[..]));
+        assert_eq!(
+            seen.get(b"T::005".as_slice()).map(|v| v.as_slice()),
+            Some(&b"v5-new"[..])
+        );
         assert!(!seen.contains_key(b"T::001".as_slice()));
         assert!(!seen.contains_key(b"T::002".as_slice()));
 
@@ -6592,7 +6642,8 @@ mod tests {
         ov.insert(b"T::030".to_vec(), Some(b"overlay-030".to_vec())); // brand new
         ov.insert(b"T::003".to_vec(), None); // delete
 
-        let mut seen2: std::collections::HashMap<Vec<u8>, Vec<u8>> = std::collections::HashMap::new();
+        let mut seen2: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+            std::collections::HashMap::new();
         engine
             .for_each_live_prefix(b"T::", None, Some(&ov), |k, v| {
                 seen2.insert(k.to_vec(), v.to_vec());
@@ -6628,21 +6679,38 @@ mod tests {
         let engine = LsmEngine::open(options).expect("should be valid");
 
         // Layer 1 (ends up in SST after flush).
-        engine.put(b"X::a".to_vec(), b"a-old".to_vec()).expect("should be valid");
-        engine.put(b"X::b".to_vec(), b"b-old".to_vec()).expect("should be valid");
-        engine.put(b"X::c".to_vec(), b"c-old".to_vec()).expect("should be valid");
-        engine.put(b"X::d".to_vec(), b"d-old".to_vec()).expect("should be valid");
+        engine
+            .put(b"X::a".to_vec(), b"a-old".to_vec())
+            .expect("should be valid");
+        engine
+            .put(b"X::b".to_vec(), b"b-old".to_vec())
+            .expect("should be valid");
+        engine
+            .put(b"X::c".to_vec(), b"c-old".to_vec())
+            .expect("should be valid");
+        engine
+            .put(b"X::d".to_vec(), b"d-old".to_vec())
+            .expect("should be valid");
         engine.flush().expect("should be valid");
 
         // Layer 2 (stays in memtable): overwrite, tombstone, resurrect.
-        engine.put(b"X::a".to_vec(), b"a-new".to_vec()).expect("should be valid");
+        engine
+            .put(b"X::a".to_vec(), b"a-new".to_vec())
+            .expect("should be valid");
         engine.delete(b"X::b".to_vec()).expect("should be valid");
-        engine.put(b"X::d".to_vec(), b"d-new".to_vec()).expect("should be valid");
+        engine
+            .put(b"X::d".to_vec(), b"d-new".to_vec())
+            .expect("should be valid");
         engine.delete(b"X::d".to_vec()).expect("should be valid");
-        engine.put(b"X::d".to_vec(), b"d-resurrected".to_vec()).expect("should be valid");
-        engine.put(b"X::e".to_vec(), b"e-only-mem".to_vec()).expect("should be valid");
+        engine
+            .put(b"X::d".to_vec(), b"d-resurrected".to_vec())
+            .expect("should be valid");
+        engine
+            .put(b"X::e".to_vec(), b"e-only-mem".to_vec())
+            .expect("should be valid");
 
-        let mut seen: std::collections::HashMap<Vec<u8>, Vec<u8>> = std::collections::HashMap::new();
+        let mut seen: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+            std::collections::HashMap::new();
         engine
             .for_each_live_prefix(b"X::", None, None, |k, v| {
                 assert!(
@@ -6655,18 +6723,27 @@ mod tests {
             .expect("should be valid");
 
         // a: overwritten in memtable — must see the NEW value, not the SST one.
-        assert_eq!(seen.get(b"X::a".as_slice()).map(|v| v.as_slice()), Some(&b"a-new"[..]));
+        assert_eq!(
+            seen.get(b"X::a".as_slice()).map(|v| v.as_slice()),
+            Some(&b"a-new"[..])
+        );
         // b: tombstone in memtable hides the SST Put.
         assert!(!seen.contains_key(b"X::b".as_slice()));
         // c: only in SST, untouched.
-        assert_eq!(seen.get(b"X::c".as_slice()).map(|v| v.as_slice()), Some(&b"c-old"[..]));
+        assert_eq!(
+            seen.get(b"X::c".as_slice()).map(|v| v.as_slice()),
+            Some(&b"c-old"[..])
+        );
         // d: delete then re-Put in memtable — final Put wins.
         assert_eq!(
             seen.get(b"X::d".as_slice()).map(|v| v.as_slice()),
             Some(&b"d-resurrected"[..])
         );
         // e: memtable-only key.
-        assert_eq!(seen.get(b"X::e".as_slice()).map(|v| v.as_slice()), Some(&b"e-only-mem"[..]));
+        assert_eq!(
+            seen.get(b"X::e".as_slice()).map(|v| v.as_slice()),
+            Some(&b"e-only-mem"[..])
+        );
         assert_eq!(seen.len(), 4);
 
         // Early stop: callback returns Ok(false) after the first key.
@@ -6934,7 +7011,10 @@ mod tests {
         // Data must stay intact through batched merges.
         for i in 0..n {
             let key = format!("k{:05}", i);
-            let val = engine.get(key.as_bytes()).expect("get").expect("key present");
+            let val = engine
+                .get(key.as_bytes())
+                .expect("get")
+                .expect("key present");
             assert!(
                 val.ends_with(i.to_string().as_bytes()),
                 "value for {key} corrupted"
@@ -7495,13 +7575,12 @@ mod tests {
                 ..Default::default()
             };
             let engine = LsmEngine::open(options).expect("should be valid");
-            engine
-                .create_index("Edge", "src")
-                .expect("should be valid");
+            engine.create_index("Edge", "src").expect("should be valid");
 
             let txn = engine.begin_txn();
             for i in 0..20u32 {
-                let doc = serde_json::json!({"__class__": "Edge", "src": format!("s{i}"), "dst": i});
+                let doc =
+                    serde_json::json!({"__class__": "Edge", "src": format!("s{i}"), "dst": i});
                 engine
                     .txn_put(
                         txn,
@@ -7619,7 +7698,8 @@ mod tests {
             let engine = LsmEngine::open(options).expect("should be valid");
             engine.create_index("Edge", "src").expect("should be valid");
             for i in 0..20u32 {
-                let doc = serde_json::json!({"__class__": "Edge", "src": format!("s{i}"), "dst": i});
+                let doc =
+                    serde_json::json!({"__class__": "Edge", "src": format!("s{i}"), "dst": i});
                 engine
                     .put(
                         format!("Edge::{i:04}").into_bytes(),

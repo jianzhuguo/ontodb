@@ -32,7 +32,10 @@ fn main() {
         let key = format!("Item::{i:04}");
         match engine.get(key.as_bytes()).unwrap() {
             Some(v) => {
-                println!("  RESURRECTED get({key}) = {:?}", String::from_utf8_lossy(&v));
+                println!(
+                    "  RESURRECTED get({key}) = {:?}",
+                    String::from_utf8_lossy(&v)
+                );
                 resurrected.push(key);
             }
             None => println!("  ok deleted {key}"),

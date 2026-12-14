@@ -50,7 +50,11 @@ fn main() {
         let comp = compress(&data, level);
         let ok = decompress(&comp, data.len() + 64).expect("clean frame must decompress");
         assert_eq!(ok, data, "roundtrip level={level}");
-        println!("level={level}: compressed {} -> {} bytes", data.len(), comp.len());
+        println!(
+            "level={level}: compressed {} -> {} bytes",
+            data.len(),
+            comp.len()
+        );
 
         // 1) Single-byte flips across the whole frame.
         let mut crashes_avoided = 0u32;

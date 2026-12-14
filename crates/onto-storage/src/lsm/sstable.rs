@@ -273,7 +273,10 @@ fn decompress_limited(src: &[u8], max_out: usize) -> Result<Vec<u8>> {
     // Unknown content size (streaming-compressed frames): grow geometrically
     // from a modest start. Never reserve the hard cap up front — a 64 MiB
     // allocation per block OOMs the process on this dataset.
-    let mut cap = src.len().saturating_mul(4).clamp(64 * 1024, 4 * 1024 * 1024);
+    let mut cap = src
+        .len()
+        .saturating_mul(4)
+        .clamp(64 * 1024, 4 * 1024 * 1024);
     if cap > max_out {
         cap = max_out;
     }
@@ -394,7 +397,8 @@ impl SsTableBuilder {
         // A smashed Vec header (dangling ptr like 0x1 with live cap/len) must
         // panic with a snapshot — silently writing an empty key would corrupt
         // the SSTable. Legit empty Vecs still read as empty.
-        let key: &[u8] = crate::ptr_guard::checked_vec(&entry.key, "SsTableBuilder::add key", "write path");
+        let key: &[u8] =
+            crate::ptr_guard::checked_vec(&entry.key, "SsTableBuilder::add key", "write path");
         self.bloom.insert(key);
         if self.first_key.is_empty() && !key.is_empty() {
             self.first_key.extend_from_slice(key);
@@ -425,7 +429,11 @@ impl SsTableBuilder {
     pub fn add_owned(&mut self, entry: Entry) {
         self.max_seq_no = self.max_seq_no.max(entry.seq_no);
         self.entry_count += 1;
-        let key: &[u8] = crate::ptr_guard::checked_vec(&entry.key, "SsTableBuilder::add_owned key", "write path");
+        let key: &[u8] = crate::ptr_guard::checked_vec(
+            &entry.key,
+            "SsTableBuilder::add_owned key",
+            "write path",
+        );
         self.bloom.insert(key);
         if self.first_key.is_empty() && !key.is_empty() {
             self.first_key.extend_from_slice(key);
@@ -573,7 +581,8 @@ impl SsTableBuilder {
         let last_key = if self.last_key_len > 0
             && self.last_key_start + self.last_key_len <= self.current_block.len()
         {
-            self.current_block[self.last_key_start..self.last_key_start + self.last_key_len].to_vec()
+            self.current_block[self.last_key_start..self.last_key_start + self.last_key_len]
+                .to_vec()
         } else {
             Vec::new()
         };
@@ -818,10 +827,7 @@ impl SsTable {
         let index = Self::decode_index(&index_data, index_offset, block_crc)?;
         drop(index_data);
 
-        let cached_max_key = index
-            .last()
-            .map(|e| e.last_key.clone())
-            .unwrap_or_default();
+        let cached_max_key = index.last().map(|e| e.last_key.clone()).unwrap_or_default();
 
         // Cache the first key to avoid repeated disk I/O
         let cached_first_key = if index.is_empty() {
@@ -843,9 +849,9 @@ impl SsTable {
                 if block.len() < 4 {
                     Vec::new()
                 } else {
-                    let key_len = u32::from_le_bytes(
-                        block[0..4].try_into().expect("should be valid"),
-                    ) as usize;
+                    let key_len =
+                        u32::from_le_bytes(block[0..4].try_into().expect("should be valid"))
+                            as usize;
                     if block.len() < 4 + key_len {
                         Vec::new()
                     } else {
@@ -897,7 +903,10 @@ impl SsTable {
             match load() {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("[sstable] lazy index load failed for {:?}: {}", self.path, e);
+                    eprintln!(
+                        "[sstable] lazy index load failed for {:?}: {}",
+                        self.path, e
+                    );
                     Vec::new()
                 }
             }
@@ -924,7 +933,10 @@ impl SsTable {
                 match load() {
                     Ok(b) => b,
                     Err(e) => {
-                        eprintln!("[sstable] lazy bloom load failed for {:?}: {}", self.path, e);
+                        eprintln!(
+                            "[sstable] lazy bloom load failed for {:?}: {}",
+                            self.path, e
+                        );
                         None
                     }
                 }
@@ -994,10 +1006,7 @@ impl SsTable {
 
         if max_seq == 0 {
             if entry_count == 0 {
-                eprintln!(
-                    "[upgrade_footer] max_seq=0 for {:?} (entries=0)",
-                    path_ref
-                );
+                eprintln!("[upgrade_footer] max_seq=0 for {:?} (entries=0)", path_ref);
                 return Ok(0);
             }
             // Entries exist but every seq_no is 0 (legacy zeroed-seq files).
@@ -1007,7 +1016,10 @@ impl SsTable {
             max_seq = 1;
         }
 
-        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path_ref)?;
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path_ref)?;
         if already_33 {
             // 33-byte footer already in place — overwrite the trailing max_seq_no.
             f.seek(SeekFrom::End(-8))?;
@@ -1294,9 +1306,7 @@ impl SsTable {
         let restart_data_size = num_restarts
             .checked_mul(4)
             .filter(|&sz| sz + 4 <= block.len())
-            .ok_or_else(|| {
-                CoreError::corruption("invalid restart count in search block")
-            })?;
+            .ok_or_else(|| CoreError::corruption("invalid restart count in search block"))?;
         let restart_start = block.len() - 4 - restart_data_size;
         let mut restarts = Vec::with_capacity(num_restarts);
         for i in 0..num_restarts {
@@ -1474,7 +1484,9 @@ impl SsTable {
             pos += key_len;
 
             if pos + 16 > index_data.len() {
-                return Err(CoreError::corruption("block index truncated at offset/size"));
+                return Err(CoreError::corruption(
+                    "block index truncated at offset/size",
+                ));
             }
             let offset = u64::from_le_bytes(
                 index_data[pos..pos + 8]
@@ -1884,10 +1896,19 @@ mod tests {
 
         // Key-range extraction (what load_sstables needs for every SST at
         // startup) must not materialize them either.
-        assert_eq!(sst.first_key().expect("should be valid"), b"key_0000".to_vec());
+        assert_eq!(
+            sst.first_key().expect("should be valid"),
+            b"key_0000".to_vec()
+        );
         assert_eq!(sst.max_key(), b"key_0199");
-        assert!(sst.index.get().is_none(), "first_key/max_key pulled in the index");
-        assert!(sst.bloom.get().is_none(), "first_key/max_key pulled in the bloom");
+        assert!(
+            sst.index.get().is_none(),
+            "first_key/max_key pulled in the index"
+        );
+        assert!(
+            sst.bloom.get().is_none(),
+            "first_key/max_key pulled in the bloom"
+        );
 
         // First point lookup materializes both sections and answers correctly.
         let (val, _) = sst
@@ -1931,7 +1952,10 @@ mod tests {
             .expect("should be valid")
             .expect("should be valid");
         assert_eq!(val, vec![150u8]);
-        assert_eq!(sst.num_blocks(), sst.index.get().expect("should be valid").len());
+        assert_eq!(
+            sst.num_blocks(),
+            sst.index.get().expect("should be valid").len()
+        );
     }
 
     #[test]
@@ -2000,7 +2024,10 @@ mod tests {
         assert_eq!(iter.key(), long_key.as_slice());
 
         iter.seek(b"z");
-        assert!(iter.is_valid(), "seek to last-block key must land on an entry");
+        assert!(
+            iter.is_valid(),
+            "seek to last-block key must land on an entry"
+        );
         assert_eq!(iter.key(), b"z");
         assert_eq!(iter.value(), b"vz");
         assert_eq!(iter.seq_no(), 100);
@@ -2061,7 +2088,11 @@ mod tests {
         for i in 0..200u32 {
             let key = format!("m{:05}", i);
             let value = format!("v{:05}_{}", i, "q".repeat(50));
-            builder.add(&Entry::put(key.into_bytes(), value.into_bytes(), 10 + i as u64));
+            builder.add(&Entry::put(
+                key.into_bytes(),
+                value.into_bytes(),
+                10 + i as u64,
+            ));
         }
         builder.build(&path).expect("should be valid");
 
@@ -2304,7 +2335,11 @@ mod tests {
         let mut builder = SsTableBuilder::new();
         for i in 0..10u32 {
             let key = format!("k{:04}", i);
-            builder.add(&Entry::put(key.into_bytes(), format!("v{i}").into_bytes(), i as u64));
+            builder.add(&Entry::put(
+                key.into_bytes(),
+                format!("v{i}").into_bytes(),
+                i as u64,
+            ));
         }
         builder.build(path).expect("should be valid");
     }
@@ -2338,7 +2373,10 @@ mod tests {
             Err(e) => e,
         };
         let msg = format!("{err}");
-        assert!(msg.contains("offsets out of range"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("offsets out of range"),
+            "unexpected error: {msg}"
+        );
     }
 
     #[test]
@@ -2467,14 +2505,18 @@ mod tests {
                 .open(&path)
                 .expect("should be valid");
             f.seek(SeekFrom::Start(8)).expect("should be valid");
-            f.write_all(&[0x00, 0xFF, 0x00, 0xFF]).expect("should be valid");
+            f.write_all(&[0x00, 0xFF, 0x00, 0xFF])
+                .expect("should be valid");
         }
 
         let sst = match SsTable::open(&path) {
             Ok(s) => s,
             Err(e) => {
                 let msg = format!("{e}");
-                assert!(msg.contains("CRC") || msg.contains("zstd"), "unexpected: {msg}");
+                assert!(
+                    msg.contains("CRC") || msg.contains("zstd"),
+                    "unexpected: {msg}"
+                );
                 return;
             }
         };
@@ -2633,7 +2675,9 @@ mod tests {
         let raw = vec![0xABu8; 300_000];
         let frame = zstd::encode_all(&raw[..], 1).expect("should be valid");
         assert_eq!(
-            zstd::zstd_safe::get_frame_content_size(&frame).ok().flatten(),
+            zstd::zstd_safe::get_frame_content_size(&frame)
+                .ok()
+                .flatten(),
             None,
             "test precondition: streaming frame has no declared size"
         );
@@ -2653,7 +2697,9 @@ mod tests {
         let raw = vec![0x5Au8; 4096];
         let frame = zstd::bulk::compress(&raw, 1).expect("should be valid");
         assert_eq!(
-            zstd::zstd_safe::get_frame_content_size(&frame).ok().flatten(),
+            zstd::zstd_safe::get_frame_content_size(&frame)
+                .ok()
+                .flatten(),
             Some(raw.len() as u64),
             "test precondition: declared size is exact"
         );
@@ -2731,7 +2777,11 @@ mod tests {
         // Corrupt a larger frame to trigger HUF failure + stale litBuffer.
         let big_raw: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
         let big_frame = zstd::bulk::compress(&big_raw, 3).expect("should be valid");
-        assert!(big_frame.len() > 64, "big_frame too short: {}", big_frame.len());
+        assert!(
+            big_frame.len() > 64,
+            "big_frame too short: {}",
+            big_frame.len()
+        );
         let mut bad_big = big_frame.clone();
         // Corrupt deep in the payload (past the frame header) so the header
         // parses but HUF/sequence decoding fails.
@@ -2786,7 +2836,10 @@ mod tests {
         assert!(!sst.compressed);
 
         let reopened = SsTable::open(&path).expect("should be valid");
-        let (val, seq) = reopened.get(b"k010").expect("should be valid").expect("exists");
+        let (val, seq) = reopened
+            .get(b"k010")
+            .expect("should be valid")
+            .expect("exists");
         assert_eq!(val, b"v010");
         assert_eq!(seq, 10);
     }

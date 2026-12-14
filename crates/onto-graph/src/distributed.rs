@@ -6,10 +6,10 @@
 //! - Cross-partition edges store remote references (ghost vertices)
 //! - Queries are routed to the appropriate partition(s)
 
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use parking_lot::RwLock;
 
 use crate::error::GraphError;
 use crate::model::{Edge, PropValue, PropertyMap, Vertex};
@@ -92,7 +92,8 @@ impl GraphPartition {
                 self.stats.write().ghost_vertices = self.ghost_vertices.read().len();
 
                 // Create a placeholder vertex for the ghost
-                self.store.add_vertex(Vertex::new(&edge.to, vec!["__ghost__".to_string()]))?;
+                self.store
+                    .add_vertex(Vertex::new(&edge.to, vec!["__ghost__".to_string()]))?;
             }
             self.stats.write().cross_partition_edges += 1;
         }
@@ -109,7 +110,10 @@ impl GraphPartition {
 
     /// Get the owning partition of a ghost vertex.
     pub fn ghost_partition(&self, vertex_id: &str) -> Option<PartitionId> {
-        self.ghost_vertices.read().get(vertex_id).map(|g| g.partition)
+        self.ghost_vertices
+            .read()
+            .get(vertex_id)
+            .map(|g| g.partition)
     }
 
     /// Get partition statistics.
@@ -236,7 +240,9 @@ impl DistributedGraph {
     /// Add a vertex to the appropriate partition.
     pub fn add_vertex(&self, vertex: Vertex) -> Result<PartitionId, GraphError> {
         let partition_id = self.partition_for(&vertex.id);
-        let partition = self.partitions.get(&partition_id)
+        let partition = self
+            .partitions
+            .get(&partition_id)
             .ok_or_else(|| GraphError::StorageError("Partition not found".to_string()))?;
         partition.add_vertex(vertex)?;
         Ok(partition_id)
@@ -247,7 +253,9 @@ impl DistributedGraph {
         let source_partition = self.partition_for(&edge.from);
         let target_partition = self.partition_for(&edge.to);
 
-        let partition = self.partitions.get(&source_partition)
+        let partition = self
+            .partitions
+            .get(&source_partition)
             .ok_or_else(|| GraphError::StorageError("Partition not found".to_string()))?;
 
         partition.add_edge(edge, target_partition)?;
@@ -257,14 +265,16 @@ impl DistributedGraph {
     /// Get a vertex from the appropriate partition.
     pub fn get_vertex(&self, vertex_id: &str) -> Option<Vertex> {
         let partition_id = self.partition_for(vertex_id);
-        self.partitions.get(&partition_id)
+        self.partitions
+            .get(&partition_id)
             .and_then(|p| p.store.get_vertex(vertex_id))
     }
 
     /// Get outgoing edges for a vertex (handles cross-partition edges).
     pub fn get_out_edges(&self, vertex_id: &str) -> Vec<Edge> {
         let partition_id = self.partition_for(vertex_id);
-        self.partitions.get(&partition_id)
+        self.partitions
+            .get(&partition_id)
             .map(|p| p.store.get_out_edges(vertex_id))
             .unwrap_or_default()
     }
@@ -338,7 +348,9 @@ impl DistributedGraph {
     /// Returns the number of vertices moved.
     pub fn rebalance(&self) -> usize {
         // Simple rebalancing: move vertices from overloaded to underloaded partitions
-        let stats: Vec<(PartitionId, usize)> = self.partitions.iter()
+        let stats: Vec<(PartitionId, usize)> = self
+            .partitions
+            .iter()
             .map(|(&id, p)| (id, p.store.vertex_count()))
             .collect();
 
@@ -348,12 +360,14 @@ impl DistributedGraph {
         let mut moved = 0;
 
         // Find overloaded and underloaded partitions
-        let overloaded: Vec<PartitionId> = stats.iter()
+        let overloaded: Vec<PartitionId> = stats
+            .iter()
             .filter(|(_, c)| *c > target * 2)
             .map(|(id, _)| *id)
             .collect();
 
-        let underloaded: Vec<PartitionId> = stats.iter()
+        let underloaded: Vec<PartitionId> = stats
+            .iter()
             .filter(|(_, c)| *c < target / 2)
             .map(|(id, _)| *id)
             .collect();
@@ -365,7 +379,9 @@ impl DistributedGraph {
             }
 
             if let Some(from_partition) = self.partitions.get(&from_id) {
-                let vertices: Vec<Vertex> = from_partition.store.get_all_vertices()
+                let vertices: Vec<Vertex> = from_partition
+                    .store
+                    .get_all_vertices()
                     .into_iter()
                     .take(from_partition.store.vertex_count() - target)
                     .collect();
@@ -491,7 +507,9 @@ mod tests {
         graph.add_vertex(v2).unwrap();
 
         // Add cross-partition edge
-        graph.add_edge(Edge::new("e1", "aaa", "bbb", "LINK")).unwrap();
+        graph
+            .add_edge(Edge::new("e1", "aaa", "bbb", "LINK"))
+            .unwrap();
 
         // Should be able to traverse
         let neighbors = graph.get_neighbors("aaa");
@@ -504,7 +522,9 @@ mod tests {
         let graph = DistributedGraph::new(4);
 
         for i in 0..100 {
-            graph.add_vertex(Vertex::new(format!("v{}", i), vec![])).unwrap();
+            graph
+                .add_vertex(Vertex::new(format!("v{}", i), vec![]))
+                .unwrap();
         }
 
         let stats = graph.global_stats();

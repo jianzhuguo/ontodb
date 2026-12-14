@@ -35,7 +35,11 @@ pub const CRED_SCHEME_BLAKE3: &str = "blake3-hmac";
 /// The pepper (when used) never touches the database; it is supplied at
 /// process start (design §9.1). A database-only leak therefore resists an
 /// offline dictionary to the extent the pepper stays secret.
-pub fn password_hash(password: &str, salt: &[u8; CRED_SALT_LEN], pepper: Option<&[u8]>) -> [u8; 32] {
+pub fn password_hash(
+    password: &str,
+    salt: &[u8; CRED_SALT_LEN],
+    pepper: Option<&[u8]>,
+) -> [u8; 32] {
     let mut key = [0u8; 32];
     key[..CRED_SALT_LEN].copy_from_slice(salt);
     if let Some(pepper) = pepper {
@@ -116,7 +120,10 @@ pub enum InferStrategy {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ObjectRef {
     Namespace(String),
-    Class { ns: String, class: String },
+    Class {
+        ns: String,
+        class: String,
+    },
     /// `GRANT ... ON CLASS X(a,b)` — one property of one class (M2).
     Property {
         ns: String,
@@ -345,10 +352,16 @@ impl PolicyEngine {
             st.token_index.clear();
             st.roles = snap.roles.iter().cloned().collect();
             for g in snap.grants {
-                st.grants.entry(g.role).or_default().push((g.action, g.object, g.options));
+                st.grants
+                    .entry(g.role)
+                    .or_default()
+                    .push((g.action, g.object, g.options));
             }
             for g in snap.denies {
-                st.denies.entry(g.role).or_default().push((g.action, g.object, g.options));
+                st.denies
+                    .entry(g.role)
+                    .or_default()
+                    .push((g.action, g.object, g.options));
             }
             for p in snap.principals {
                 st.principals.insert(p.id.clone(), p);
@@ -406,7 +419,13 @@ impl PolicyEngine {
     }
 
     pub fn principals(&self) -> Vec<Principal> {
-        self.state.read().unwrap().principals.values().cloned().collect()
+        self.state
+            .read()
+            .unwrap()
+            .principals
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Register/replace a bearer token for a principal (stores only the hash).
@@ -450,8 +469,10 @@ impl PolicyEngine {
             };
             p.token_epoch += 1;
             let epoch = p.token_epoch;
-            st.token_index
-                .insert(token_hash(new_token), (principal_id.to_string(), Some(epoch)));
+            st.token_index.insert(
+                token_hash(new_token),
+                (principal_id.to_string(), Some(epoch)),
+            );
         }
         self.bump();
         true
@@ -747,13 +768,7 @@ impl PolicyEngine {
 
     /// Convenience for the PEP: check a class touch, honouring namespace
     /// grants (a grant on the namespace covers every class inside it).
-    pub fn check_class(
-        &self,
-        principal_id: &str,
-        action: Action,
-        ns: &str,
-        class: &str,
-    ) -> bool {
+    pub fn check_class(&self, principal_id: &str, action: Action, ns: &str, class: &str) -> bool {
         self.check(
             principal_id,
             action,
@@ -839,7 +854,11 @@ impl PolicyEngine {
         premise_classes: &[ObjectRef],
     ) -> bool {
         // Strategy C: the rule grant is the derived-read exemption ("派生读豁免").
-        if self.check(principal_id, Action::Infer, &ObjectRef::Rule(rule.to_string())) {
+        if self.check(
+            principal_id,
+            Action::Infer,
+            &ObjectRef::Rule(rule.to_string()),
+        ) {
             return self.check(principal_id, Action::Read, conclusion_class);
         }
         // A/B share the base inference capability: INFER covering the
@@ -848,7 +867,9 @@ impl PolicyEngine {
             return false;
         }
         match self.infer_strategy() {
-            InferStrategy::ConclusionClass => self.check(principal_id, Action::Read, conclusion_class),
+            InferStrategy::ConclusionClass => {
+                self.check(principal_id, Action::Read, conclusion_class)
+            }
             InferStrategy::PremiseUnion => {
                 !premise_classes.is_empty()
                     && premise_classes
@@ -901,7 +922,9 @@ fn covers(
         }
         (
             ObjectRef::Class { ns: gn, class: gc },
-            ObjectRef::Property { ns: wn, class: wc, .. },
+            ObjectRef::Property {
+                ns: wn, class: wc, ..
+            },
         ) => gn == wn && class_line_covers(gc, wc, opts.only, h),
         (
             ObjectRef::Property {
@@ -949,14 +972,8 @@ fn delegation_reaches(held: GrantOptions, wanted: GrantOptions, wanted_obj: &Obj
 
 /// True when the granted class covers the wanted class: same class, or —
 /// unless `ONLY` — the wanted class is an `is_a` subclass of the granted one.
-fn class_line_covers(
-    granted: &str,
-    wanted: &str,
-    only: bool,
-    h: Option<&ClassClosure>,
-) -> bool {
-    granted == wanted
-        || (!only && h.is_some_and(|c| c.is_subclass_of(wanted, granted)))
+fn class_line_covers(granted: &str, wanted: &str, only: bool, h: Option<&ClassClosure>) -> bool {
+    granted == wanted || (!only && h.is_some_and(|c| c.is_subclass_of(wanted, granted)))
 }
 
 #[cfg(test)]
@@ -1026,11 +1043,7 @@ mod tests {
             options: GrantOptions::default(),
         });
         assert!(eng.check_class("alice", Action::Read, "erp", "orders"));
-        assert!(eng.check(
-            "alice",
-            Action::Read,
-            &ObjectRef::Namespace("erp".into())
-        ));
+        assert!(eng.check("alice", Action::Read, &ObjectRef::Namespace("erp".into())));
         // Not other namespaces / not writes / not other roles.
         assert!(!eng.check_class("alice", Action::Read, "hr", "people"));
         assert!(!eng.check_class("alice", Action::Write, "erp", "orders"));
@@ -1063,11 +1076,7 @@ mod tests {
         assert!(eng.check_class("alice", Action::Write, "erp", "orders"));
         // Class grant does not cascade to siblings or the namespace.
         assert!(!eng.check_class("alice", Action::Read, "erp", "invoices"));
-        assert!(!eng.check(
-            "alice",
-            Action::Read,
-            &ObjectRef::Namespace("erp".into())
-        ));
+        assert!(!eng.check("alice", Action::Read, &ObjectRef::Namespace("erp".into())));
     }
 
     #[test]
@@ -1365,7 +1374,10 @@ mod tests {
                 ns: "bio".into(),
                 class: "Disease".into(),
             },
-            options: GrantOptions { only: true, ..Default::default() },
+            options: GrantOptions {
+                only: true,
+                ..Default::default()
+            },
         });
         assert!(eng.check_class("alice", Action::Read, "bio", "Disease"));
         assert!(!eng.check_class("alice", Action::Read, "bio", "Cancer"));
@@ -1424,7 +1436,10 @@ mod tests {
                 ns: "bio".into(),
                 class: "Cancer".into(),
             },
-            options: GrantOptions { only: true, ..Default::default() },
+            options: GrantOptions {
+                only: true,
+                ..Default::default()
+            },
         });
         assert!(!eng.check_class("alice", Action::Read, "bio", "Cancer"));
         // The subtree stays readable through the parent allow.
@@ -1596,11 +1611,7 @@ mod tests {
             Action::Read,
             &ObjectRef::Rule("treats-inheritance".into())
         ));
-        assert!(!eng.check(
-            "alice",
-            Action::Read,
-            &ObjectRef::Rule("other-rule".into())
-        ));
+        assert!(!eng.check("alice", Action::Read, &ObjectRef::Rule("other-rule".into())));
         assert!(!eng.check_class("alice", Action::Read, "bio", "Disease"));
     }
 
@@ -1736,9 +1747,19 @@ mod tests {
         });
         let premises = vec![class("bio", "Drug"), class("bio", "Protein")];
         // Exempted rule walks B: conclusion READ is enough.
-        assert!(eng.check_derived_read("alice", "treats-inheritance", &class("bio", "Disease"), &premises));
+        assert!(eng.check_derived_read(
+            "alice",
+            "treats-inheritance",
+            &class("bio", "Disease"),
+            &premises
+        ));
         // A different rule has no exemption: A demands the premise union.
-        assert!(!eng.check_derived_read("alice", "targets-pathway", &class("bio", "Disease"), &premises));
+        assert!(!eng.check_derived_read(
+            "alice",
+            "targets-pathway",
+            &class("bio", "Disease"),
+            &premises
+        ));
     }
 
     /// A fails closed: an empty/unknown premise set must not vacuously allow.
@@ -1920,10 +1941,25 @@ mod tests {
         ));
         // Wide holder reaches the subclass line; namespace holder reaches
         // classes inside the namespace (narrowing is always allowed).
-        assert!(eng.can_delegate("wide_h", Action::Read, &class("bio", "Melanoma"), GrantOptions::default()));
-        assert!(eng.can_delegate("ns_h", Action::Read, &class("erp", "orders"), GrantOptions::default()));
+        assert!(eng.can_delegate(
+            "wide_h",
+            Action::Read,
+            &class("bio", "Melanoma"),
+            GrantOptions::default()
+        ));
+        assert!(eng.can_delegate(
+            "ns_h",
+            Action::Read,
+            &class("erp", "orders"),
+            GrantOptions::default()
+        ));
         // A class grant never delegates a namespace (widening).
-        assert!(!eng.can_delegate("wide_h", Action::Read, &ObjectRef::Namespace("bio".into()), GrantOptions::default()));
+        assert!(!eng.can_delegate(
+            "wide_h",
+            Action::Read,
+            &ObjectRef::Namespace("bio".into()),
+            GrantOptions::default()
+        ));
     }
 
     #[test]
@@ -1940,7 +1976,12 @@ mod tests {
                 ..Default::default()
             },
         });
-        assert!(eng.can_delegate("alice", Action::Read, &class("bio", "Cancer"), GrantOptions::default()));
+        assert!(eng.can_delegate(
+            "alice",
+            Action::Read,
+            &class("bio", "Cancer"),
+            GrantOptions::default()
+        ));
         // REVOKE carve-out on Cancer: the delegator can no longer hand it out.
         eng.revoke(&Grant {
             role: "analyst".into(),
@@ -1948,9 +1989,24 @@ mod tests {
             object: class("bio", "Cancer"),
             options: GrantOptions::default(),
         });
-        assert!(!eng.can_delegate("alice", Action::Read, &class("bio", "Cancer"), GrantOptions::default()));
-        assert!(!eng.can_delegate("alice", Action::Read, &class("bio", "Melanoma"), GrantOptions::default()));
+        assert!(!eng.can_delegate(
+            "alice",
+            Action::Read,
+            &class("bio", "Cancer"),
+            GrantOptions::default()
+        ));
+        assert!(!eng.can_delegate(
+            "alice",
+            Action::Read,
+            &class("bio", "Melanoma"),
+            GrantOptions::default()
+        ));
         // The parent class itself is untouched.
-        assert!(eng.can_delegate("alice", Action::Read, &class("bio", "Disease"), GrantOptions::default()));
+        assert!(eng.can_delegate(
+            "alice",
+            Action::Read,
+            &class("bio", "Disease"),
+            GrantOptions::default()
+        ));
     }
 }

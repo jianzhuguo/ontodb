@@ -727,7 +727,10 @@ mod tests {
             properties: {
                 let mut p = HashMap::new();
                 p.insert("event_agent".to_string(), "ExecAgent::robot_01".to_string());
-                p.insert("event_type".to_string(), "ExecEvent::MaintenanceStart".to_string());
+                p.insert(
+                    "event_type".to_string(),
+                    "ExecEvent::MaintenanceStart".to_string(),
+                );
                 p
             },
         };

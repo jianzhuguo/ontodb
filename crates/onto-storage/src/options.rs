@@ -78,7 +78,7 @@ impl Default for StorageOptions {
         Self {
             data_dir: PathBuf::from("./ontodb_data"),
             memtable_size_limit: 64 * 1024 * 1024, // 64MB
-            block_size: 4096,                     // 4KB
+            block_size: 4096,                      // 4KB
             num_levels: 7,
             size_ratio: 3,
             use_bloom_filter: true,
@@ -90,7 +90,7 @@ impl Default for StorageOptions {
             wal_archive_max_files: 100,                   // Keep last 100 archives
             default_lambda: crate::value_meta::LAMBDA_2Y, // 2-year half-life by default
             value_scorer_enabled: false,                  // Disabled by default, must opt-in
-            defer_compaction_until_rebuild_done: false,   // Server opts in; tests keep immediate compaction
+            defer_compaction_until_rebuild_done: false, // Server opts in; tests keep immediate compaction
         }
     }
 }

@@ -109,7 +109,7 @@ pub use streaming::GraphStream;
 pub use streaming_compute::StreamingComputeEngine;
 
 // Community visualization exports
-pub use visualization::{to_dot, to_d3_json, to_cytoscape_json, to_mermaid, VisualConfig};
+pub use visualization::{to_cytoscape_json, to_d3_json, to_dot, to_mermaid, VisualConfig};
 
 // ══════════════════════════════════════════════════════════════════════════════
 // Edition Information

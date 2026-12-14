@@ -210,7 +210,10 @@ impl AuthState {
     }
 
     /// Attach the RBAC policy service for key→principal resolution.
-    pub fn with_policy(mut self, policy: Option<Arc<onto_ontology::policy_store::PolicyService>>) -> Self {
+    pub fn with_policy(
+        mut self,
+        policy: Option<Arc<onto_ontology::policy_store::PolicyService>>,
+    ) -> Self {
         self.policy = policy;
         self
     }
@@ -836,12 +839,14 @@ mod tests {
         let auth = AuthState::new(&cfg).with_policy(Some(svc));
         // Explicit config field wins.
         assert_eq!(
-            auth.principal_for("sec-explicit", &record(Some("alice"))).as_deref(),
+            auth.principal_for("sec-explicit", &record(Some("alice")))
+                .as_deref(),
             Some("alice")
         );
         // Even over a different token mapping (operator intent).
         assert_eq!(
-            auth.principal_for("sec-mapped", &record(Some("override"))).as_deref(),
+            auth.principal_for("sec-mapped", &record(Some("override")))
+                .as_deref(),
             Some("override")
         );
         // No config field: resolve through the migrated token mapping.
@@ -895,9 +900,14 @@ mod tests {
 
         let rec = auth.validate(&token).expect("bootstrap token validates");
         assert_eq!(rec.permission, Permission::Admin);
-        assert_eq!(rec.principal.as_deref(), Some(crate::rbac::BOOTSTRAP_ADMIN_ID));
+        assert_eq!(
+            rec.principal.as_deref(),
+            Some(crate::rbac::BOOTSTRAP_ADMIN_ID)
+        );
 
-        let rec = auth.validate("analyst-tok").expect("session token validates");
+        let rec = auth
+            .validate("analyst-tok")
+            .expect("session token validates");
         assert_eq!(rec.permission, Permission::ReadOnly);
         assert_eq!(rec.principal.as_deref(), Some("analyst"));
 
@@ -923,7 +933,12 @@ mod tests {
         };
         let auth = AuthState::new(&cfg).with_audit(Some(audit));
 
-        auth.audit_reject("10.0.0.1", Some("secret-key-123456"), "authn_fail", "invalid API key");
+        auth.audit_reject(
+            "10.0.0.1",
+            Some("secret-key-123456"),
+            "authn_fail",
+            "invalid API key",
+        );
         auth.audit_reject("10.0.0.2", None, "authz_deny", "IP not in whitelist");
 
         let mut entries = Vec::new();
@@ -939,11 +954,14 @@ mod tests {
         assert_eq!(entries[0]["success"], false);
         assert_eq!(entries[0]["client_ip"], "10.0.0.1");
         assert_eq!(entries[0]["detail"], "invalid API key");
-        assert!(!entries[0]["api_key_id"]
-            .as_str()
-            .unwrap()
-            .contains("secret-key-123456"),
-            "key must be masked: {}", entries[0]["api_key_id"]);
+        assert!(
+            !entries[0]["api_key_id"]
+                .as_str()
+                .unwrap()
+                .contains("secret-key-123456"),
+            "key must be masked: {}",
+            entries[0]["api_key_id"]
+        );
         assert_eq!(entries[1]["operation"], "authz_deny");
         assert_eq!(entries[1]["success"], false);
         assert_eq!(entries[1]["client_ip"], "10.0.0.2");

@@ -6,8 +6,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use std::collections::BinaryHeap;
 use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 
 /// Wrapper for f64 that implements Ord (for use in BinaryHeap).
 /// Treats NaN as positive infinity.
@@ -412,7 +412,8 @@ pub fn betweenness_centrality(store: &GraphStore) -> HashMap<String, f64> {
             for &v in &predecessors[w as usize] {
                 let v_usize = v as usize;
                 if sigma[w as usize] > 0.0 {
-                    delta[v_usize] += (sigma[v_usize] / sigma[w as usize]) * (1.0 + delta[w as usize]);
+                    delta[v_usize] +=
+                        (sigma[v_usize] / sigma[w as usize]) * (1.0 + delta[w as usize]);
                 }
             }
             if w != s {
@@ -441,10 +442,7 @@ pub fn betweenness_centrality(store: &GraphStore) -> HashMap<String, f64> {
 ///
 /// The filter selects vertices by label. Returns a new GraphStore with the
 /// filtered subgraph.
-pub fn subgraph_extraction(
-    store: &GraphStore,
-    vertex_labels: &[String],
-) -> GraphStore {
+pub fn subgraph_extraction(store: &GraphStore, vertex_labels: &[String]) -> GraphStore {
     let subgraph = GraphStore::new();
 
     // Collect matching vertex IDs
@@ -478,10 +476,7 @@ pub fn subgraph_extraction(
 ///
 /// Returns a new GraphStore containing only edges with the specified label,
 /// and the vertices they connect.
-pub fn subgraph_by_edge_label(
-    store: &GraphStore,
-    edge_label: &str,
-) -> GraphStore {
+pub fn subgraph_by_edge_label(store: &GraphStore, edge_label: &str) -> GraphStore {
     let subgraph = GraphStore::new();
     let mut added_vertices: HashSet<String> = HashSet::new();
 
@@ -592,12 +587,15 @@ pub fn dijkstra(
             }
 
             // Get edge weight
-            let weight = store.get_edge(&edge_id)
-                .and_then(|e| e.properties.get(key).and_then(|w| match w {
-                    crate::model::PropValue::Float(f) => Some(*f),
-                    crate::model::PropValue::Int(i) => Some(*i as f64),
-                    _ => None,
-                }))
+            let weight = store
+                .get_edge(&edge_id)
+                .and_then(|e| {
+                    e.properties.get(key).and_then(|w| match w {
+                        crate::model::PropValue::Float(f) => Some(*f),
+                        crate::model::PropValue::Int(i) => Some(*i as f64),
+                        _ => None,
+                    })
+                })
                 .unwrap_or(1.0);
 
             let new_dist = d + weight;
@@ -664,15 +662,9 @@ mod tests {
         store
             .add_vertex(Vertex::new("c", vec!["Node".to_string()]))
             .unwrap();
-        store
-            .add_edge(Edge::new("e1", "a", "b", "LINK"))
-            .unwrap();
-        store
-            .add_edge(Edge::new("e2", "b", "c", "LINK"))
-            .unwrap();
-        store
-            .add_edge(Edge::new("e3", "c", "a", "LINK"))
-            .unwrap();
+        store.add_edge(Edge::new("e1", "a", "b", "LINK")).unwrap();
+        store.add_edge(Edge::new("e2", "b", "c", "LINK")).unwrap();
+        store.add_edge(Edge::new("e3", "c", "a", "LINK")).unwrap();
 
         // Component 2: isolated edge d-e
         store
@@ -681,9 +673,7 @@ mod tests {
         store
             .add_vertex(Vertex::new("e", vec!["Node".to_string()]))
             .unwrap();
-        store
-            .add_edge(Edge::new("e4", "d", "e", "LINK"))
-            .unwrap();
+        store.add_edge(Edge::new("e4", "d", "e", "LINK")).unwrap();
 
         store
     }
@@ -695,15 +685,9 @@ mod tests {
         store.add_vertex(Vertex::new("2", vec![])).unwrap();
         store.add_vertex(Vertex::new("3", vec![])).unwrap();
         store.add_vertex(Vertex::new("4", vec![])).unwrap();
-        store
-            .add_edge(Edge::new("e1", "1", "2", "NEXT"))
-            .unwrap();
-        store
-            .add_edge(Edge::new("e2", "2", "3", "NEXT"))
-            .unwrap();
-        store
-            .add_edge(Edge::new("e3", "3", "4", "NEXT"))
-            .unwrap();
+        store.add_edge(Edge::new("e1", "1", "2", "NEXT")).unwrap();
+        store.add_edge(Edge::new("e2", "2", "3", "NEXT")).unwrap();
+        store.add_edge(Edge::new("e3", "3", "4", "NEXT")).unwrap();
         store
     }
 
@@ -725,9 +709,7 @@ mod tests {
     #[test]
     fn test_connected_components_single_vertex() {
         let store = GraphStore::new();
-        store
-            .add_vertex(Vertex::new("lonely", vec![]))
-            .unwrap();
+        store.add_vertex(Vertex::new("lonely", vec![])).unwrap();
         let components = connected_components(&store);
         assert_eq!(components.len(), 1);
         assert_eq!(components[0].len(), 1);
@@ -868,9 +850,7 @@ mod tests {
     #[test]
     fn test_pagerank_single_vertex() {
         let store = GraphStore::new();
-        store
-            .add_vertex(Vertex::new("alone", vec![]))
-            .unwrap();
+        store.add_vertex(Vertex::new("alone", vec![])).unwrap();
         let ranks = pagerank(&store, 0.85, 100, 1e-6);
         assert_eq!(ranks.len(), 1);
         assert!((ranks["alone"] - 1.0).abs() < 0.01);
@@ -880,9 +860,7 @@ mod tests {
     fn test_pagerank_star_topology() {
         let store = GraphStore::new();
         // Hub -> spoke1, hub -> spoke2, hub -> spoke3
-        store
-            .add_vertex(Vertex::new("hub", vec![]))
-            .unwrap();
+        store.add_vertex(Vertex::new("hub", vec![])).unwrap();
         for i in 1..=3 {
             store
                 .add_vertex(Vertex::new(format!("spoke{}", i), vec![]))
@@ -912,24 +890,12 @@ mod tests {
     fn test_clustering_coefficient_triangle() {
         let store = GraphStore::new();
         // Perfect triangle: a-b, b-c, c-a
-        store
-            .add_vertex(Vertex::new("a", vec![]))
-            .unwrap();
-        store
-            .add_vertex(Vertex::new("b", vec![]))
-            .unwrap();
-        store
-            .add_vertex(Vertex::new("c", vec![]))
-            .unwrap();
-        store
-            .add_edge(Edge::new("e1", "a", "b", "LINK"))
-            .unwrap();
-        store
-            .add_edge(Edge::new("e2", "b", "c", "LINK"))
-            .unwrap();
-        store
-            .add_edge(Edge::new("e3", "c", "a", "LINK"))
-            .unwrap();
+        store.add_vertex(Vertex::new("a", vec![])).unwrap();
+        store.add_vertex(Vertex::new("b", vec![])).unwrap();
+        store.add_vertex(Vertex::new("c", vec![])).unwrap();
+        store.add_edge(Edge::new("e1", "a", "b", "LINK")).unwrap();
+        store.add_edge(Edge::new("e2", "b", "c", "LINK")).unwrap();
+        store.add_edge(Edge::new("e3", "c", "a", "LINK")).unwrap();
 
         let cc = average_clustering_coefficient(&store);
         // All 3 vertices have degree 2, and each has 1 triangle out of 1 possible
@@ -1040,11 +1006,7 @@ mod tests {
 
         // Clustering coefficient: ring has no triangles
         let ccoef = average_clustering_coefficient(&store);
-        assert!(
-            ccoef.abs() < 0.01,
-            "Ring should have CC ≈ 0, got {}",
-            ccoef
-        );
+        assert!(ccoef.abs() < 0.01, "Ring should have CC ≈ 0, got {}", ccoef);
     }
 
     #[test]
@@ -1078,8 +1040,14 @@ mod tests {
         // In a linear chain 1->2->3->4, vertices 2 and 3 are on more shortest paths
         // than 1 and 4. So bc[2] and bc[3] should be higher.
         assert_eq!(bc.len(), 4);
-        assert!(bc["2"] > 0.0, "Middle vertex should have positive betweenness");
-        assert!(bc["3"] > 0.0, "Middle vertex should have positive betweenness");
+        assert!(
+            bc["2"] > 0.0,
+            "Middle vertex should have positive betweenness"
+        );
+        assert!(
+            bc["3"] > 0.0,
+            "Middle vertex should have positive betweenness"
+        );
     }
 
     #[test]
@@ -1105,7 +1073,10 @@ mod tests {
         let vals: Vec<f64> = bc.values().copied().collect();
         let first = vals[0];
         for v in &vals {
-            assert!((v - first).abs() < 0.01, "Triangle should have equal betweenness");
+            assert!(
+                (v - first).abs() < 0.01,
+                "Triangle should have equal betweenness"
+            );
         }
     }
 
@@ -1114,13 +1085,25 @@ mod tests {
         let store = GraphStore::new();
         store.add_vertex(Vertex::new("hub", vec![])).unwrap();
         for i in 1..=4 {
-            store.add_vertex(Vertex::new(format!("spoke{}", i), vec![])).unwrap();
-            store.add_edge(Edge::new(format!("e{}", i), "hub", format!("spoke{}", i), "L")).unwrap();
+            store
+                .add_vertex(Vertex::new(format!("spoke{}", i), vec![]))
+                .unwrap();
+            store
+                .add_edge(Edge::new(
+                    format!("e{}", i),
+                    "hub",
+                    format!("spoke{}", i),
+                    "L",
+                ))
+                .unwrap();
         }
 
         let bc = betweenness_centrality(&store);
         // Hub should have highest betweenness (it's on all paths between spokes)
-        assert!(bc["hub"] > bc["spoke1"], "Hub should have higher betweenness than spokes");
+        assert!(
+            bc["hub"] > bc["spoke1"],
+            "Hub should have higher betweenness than spokes"
+        );
     }
 
     // ── Subgraph Extraction Tests (Enterprise) ──
@@ -1128,11 +1111,21 @@ mod tests {
     #[test]
     fn test_subgraph_extraction_by_label() {
         let store = GraphStore::new();
-        store.add_vertex(Vertex::new("d1", vec!["Drug".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("d2", vec!["Drug".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("p1", vec!["Protein".to_string()])).unwrap();
-        store.add_edge(Edge::new("e1", "d1", "d2", "interacts")).unwrap();
-        store.add_edge(Edge::new("e2", "d1", "p1", "targets")).unwrap();
+        store
+            .add_vertex(Vertex::new("d1", vec!["Drug".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("d2", vec!["Drug".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("p1", vec!["Protein".to_string()]))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e1", "d1", "d2", "interacts"))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e2", "d1", "p1", "targets"))
+            .unwrap();
 
         let sub = subgraph_extraction(&store, &["Drug".to_string()]);
         assert_eq!(sub.vertex_count(), 2);
@@ -1142,7 +1135,9 @@ mod tests {
     #[test]
     fn test_subgraph_extraction_empty() {
         let store = GraphStore::new();
-        store.add_vertex(Vertex::new("v1", vec!["A".to_string()])).unwrap();
+        store
+            .add_vertex(Vertex::new("v1", vec!["A".to_string()]))
+            .unwrap();
 
         let sub = subgraph_extraction(&store, &["B".to_string()]);
         assert_eq!(sub.vertex_count(), 0);
@@ -1152,11 +1147,21 @@ mod tests {
     #[test]
     fn test_subgraph_by_edge_label() {
         let store = GraphStore::new();
-        store.add_vertex(Vertex::new("d1", vec!["Drug".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("dis1", vec!["Disease".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("p1", vec!["Protein".to_string()])).unwrap();
-        store.add_edge(Edge::new("e1", "d1", "dis1", "treats")).unwrap();
-        store.add_edge(Edge::new("e2", "d1", "p1", "targets")).unwrap();
+        store
+            .add_vertex(Vertex::new("d1", vec!["Drug".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("dis1", vec!["Disease".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("p1", vec!["Protein".to_string()]))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e1", "d1", "dis1", "treats"))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e2", "d1", "p1", "targets"))
+            .unwrap();
 
         let sub = subgraph_by_edge_label(&store, "treats");
         assert_eq!(sub.vertex_count(), 2); // d1 and dis1
@@ -1183,18 +1188,23 @@ mod tests {
         store.add_vertex(Vertex::new("c", vec![])).unwrap();
 
         let mut e1 = Edge::new("e1", "a", "b", "LINK");
-        e1.properties.insert("weight".to_string(), PropValue::Float(1.0));
+        e1.properties
+            .insert("weight".to_string(), PropValue::Float(1.0));
         store.add_edge(e1).unwrap();
 
         let mut e2 = Edge::new("e2", "b", "c", "LINK");
-        e2.properties.insert("weight".to_string(), PropValue::Float(2.0));
+        e2.properties
+            .insert("weight".to_string(), PropValue::Float(2.0));
         store.add_edge(e2).unwrap();
 
         let result = dijkstra(&store, "a", Some("c"), None);
         assert_eq!(result.distances.get("c"), Some(&3.0));
 
         let path = dijkstra_path(&result, "a", "c");
-        assert_eq!(path, Some(vec!["a".to_string(), "b".to_string(), "c".to_string()]));
+        assert_eq!(
+            path,
+            Some(vec!["a".to_string(), "b".to_string(), "c".to_string()])
+        );
     }
 
     #[test]
@@ -1229,7 +1239,8 @@ mod tests {
         store.add_vertex(Vertex::new("b", vec![])).unwrap();
 
         let mut e1 = Edge::new("e1", "a", "b", "LINK");
-        e1.properties.insert("cost".to_string(), PropValue::Float(5.0));
+        e1.properties
+            .insert("cost".to_string(), PropValue::Float(5.0));
         store.add_edge(e1).unwrap();
 
         let result = dijkstra(&store, "a", Some("b"), Some("cost"));
@@ -1242,8 +1253,17 @@ mod tests {
         // Build a wide graph
         store.add_vertex(Vertex::new("root", vec![])).unwrap();
         for i in 0..10 {
-            store.add_vertex(Vertex::new(format!("child{}", i), vec![])).unwrap();
-            store.add_edge(Edge::new(format!("e{}", i), "root", format!("child{}", i), "LINK")).unwrap();
+            store
+                .add_vertex(Vertex::new(format!("child{}", i), vec![]))
+                .unwrap();
+            store
+                .add_edge(Edge::new(
+                    format!("e{}", i),
+                    "root",
+                    format!("child{}", i),
+                    "LINK",
+                ))
+                .unwrap();
         }
 
         let root_idx = store.get_idx("root").unwrap();

@@ -280,9 +280,11 @@ impl MemTable {
     pub fn snapshot_flat(&self) -> Vec<(Vec<u8>, Vec<u8>, SeqNo, EntryKind)> {
         let mut out = Vec::with_capacity(self.flat.len());
         for e in &self.flat {
-            let key = crate::ptr_guard::checked_vec(&e.key, "snapshot_flat key", "memtable flush").to_vec();
+            let key = crate::ptr_guard::checked_vec(&e.key, "snapshot_flat key", "memtable flush")
+                .to_vec();
             let value =
-                crate::ptr_guard::checked_vec(&e.value, "snapshot_flat value", "memtable flush").to_vec();
+                crate::ptr_guard::checked_vec(&e.value, "snapshot_flat value", "memtable flush")
+                    .to_vec();
             out.push((key, value, e.seq_no, e.kind));
         }
         out
@@ -521,10 +523,8 @@ mod tests {
         assert_eq!(mt.flat_len(), mt.len());
 
         // Every flat entry must appear in the sorted tree snapshot.
-        let mut from_tree: Vec<(Vec<u8>, u64)> = mt
-            .entries()
-            .map(|e| (e.key.clone(), e.seq_no))
-            .collect();
+        let mut from_tree: Vec<(Vec<u8>, u64)> =
+            mt.entries().map(|e| (e.key.clone(), e.seq_no)).collect();
         from_tree.sort();
         let mut from_flat: Vec<(Vec<u8>, u64)> =
             flat.iter().map(|(k, _, s, _)| (k.clone(), *s)).collect();

@@ -201,8 +201,11 @@ impl<'a> TraversalEngine<'a> {
         edge_label: &str,
         vertex_filter: Option<&PropertyFilter>,
     ) -> Result<Vec<Vertex>, GraphError> {
-        let label_edge_ids: HashSet<String> =
-            self.store.get_edge_ids_by_label(edge_label).into_iter().collect();
+        let label_edge_ids: HashSet<String> = self
+            .store
+            .get_edge_ids_by_label(edge_label)
+            .into_iter()
+            .collect();
 
         let edge_ids = match direction {
             Direction::Out => self.store.get_out_edge_ids(vertex_id),
@@ -723,7 +726,10 @@ impl<'a> TraversalEngine<'a> {
                 if visited.contains_key(&next_id) {
                     continue;
                 }
-                visited.insert(next_id.clone(), (Some(current_id.clone()), Some(edge.id.clone())));
+                visited.insert(
+                    next_id.clone(),
+                    (Some(current_id.clone()), Some(edge.id.clone())),
+                );
                 queue.push_back((next_id, depth + 1));
             }
         }

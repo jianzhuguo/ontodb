@@ -80,9 +80,7 @@ impl IntoResponse for StreamedRows {
             Ok::<_, Infallible>(Bytes::from(buf))
         }));
 
-        let footer_chunk = stream::once(async move {
-            Ok::<_, Infallible>(Bytes::from(footer))
-        });
+        let footer_chunk = stream::once(async move { Ok::<_, Infallible>(Bytes::from(footer)) });
 
         let body_stream = header_chunk.chain(row_chunks).chain(footer_chunk);
         let body = Body::from_stream(body_stream);
@@ -121,24 +119,23 @@ impl IntoResponse for StreamedRowsChannel {
         let (tx, body_rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(8);
         tokio::task::spawn_blocking(move || {
             let mut first_row = true;
-            let send_rows = |rows: Vec<serde_json::Map<String, Value>>,
-                                 first_row: &mut bool|
-             -> bool {
-                for row in rows {
-                    let mut buf = Vec::with_capacity(256);
-                    if !*first_row {
-                        buf.push(b',');
+            let send_rows =
+                |rows: Vec<serde_json::Map<String, Value>>, first_row: &mut bool| -> bool {
+                    for row in rows {
+                        let mut buf = Vec::with_capacity(256);
+                        if !*first_row {
+                            buf.push(b',');
+                        }
+                        *first_row = false;
+                        if serde_json::to_writer(&mut buf, &row).is_err() {
+                            buf.extend_from_slice(b"null");
+                        }
+                        if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
+                            return false;
+                        }
                     }
-                    *first_row = false;
-                    if serde_json::to_writer(&mut buf, &row).is_err() {
-                        buf.extend_from_slice(b"null");
-                    }
-                    if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
-                        return false;
-                    }
-                }
-                true
-            };
+                    true
+                };
 
             let _ = tx.blocking_send(Ok(Bytes::from(header)));
             if !send_rows(first, &mut first_row) {
@@ -712,10 +709,7 @@ pub fn shutdown_requested() -> bool {
 async fn request_shutdown() -> impl IntoResponse {
     SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
     tracing::info!("Shutdown requested via /api/shutdown");
-    (
-        StatusCode::OK,
-        Json(json!({"status": "shutting down"})),
-    )
+    (StatusCode::OK, Json(json!({"status": "shutting down"})))
 }
 
 /// Builds the HTTP router with all API endpoints (no auth).
@@ -749,7 +743,10 @@ pub fn build_router(state: AppState, cors_origins: &str) -> Router {
         .route("/api/semantic/trace", post(crate::semantic::semantic_trace))
         .route("/api/semantic/infer", post(crate::semantic::semantic_infer))
         .route("/api/semantic/path", post(crate::semantic::semantic_path))
-        .route("/api/semantic/explain", post(crate::semantic::semantic_explain))
+        .route(
+            "/api/semantic/explain",
+            post(crate::semantic::semantic_explain),
+        )
         // Schema introspection
         .route("/api/schema", get(get_schema))
         // Cluster info
@@ -822,11 +819,23 @@ pub fn build_router(state: AppState, cors_origins: &str) -> Router {
     // Enterprise-only routes (community builds get a 403 stub)
     #[cfg(feature = "enterprise")]
     let router = router
-        .route("/api/semantic/similar", post(crate::semantic::semantic_similar))
-        .route("/api/semantic/expand", post(crate::semantic::semantic_expand))
+        .route(
+            "/api/semantic/similar",
+            post(crate::semantic::semantic_similar),
+        )
+        .route(
+            "/api/semantic/expand",
+            post(crate::semantic::semantic_expand),
+        )
         .route("/api/semantic/gap", post(crate::semantic::semantic_gap))
-        .route("/api/semantic/bridge", post(crate::semantic::semantic_bridge))
-        .route("/api/semantic/subgraph", post(crate::semantic::semantic_subgraph))
+        .route(
+            "/api/semantic/bridge",
+            post(crate::semantic::semantic_bridge),
+        )
+        .route(
+            "/api/semantic/subgraph",
+            post(crate::semantic::semantic_subgraph),
+        )
         .route("/api/batch", post(batch_query))
         .route("/api/backup/incremental", post(backup_incremental));
 
@@ -856,7 +865,10 @@ async fn ontodb_headers_mw(
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
     headers.insert("X-Powered-By", "OntoDB".parse().unwrap());
-    headers.insert("X-OntoDB-Version", onto_core::ONTODB_VERSION.parse().unwrap());
+    headers.insert(
+        "X-OntoDB-Version",
+        onto_core::ONTODB_VERSION.parse().unwrap(),
+    );
     response
 }
 
@@ -891,7 +903,10 @@ pub fn build_router_with_auth(
         .route("/api/semantic/trace", post(crate::semantic::semantic_trace))
         .route("/api/semantic/infer", post(crate::semantic::semantic_infer))
         .route("/api/semantic/path", post(crate::semantic::semantic_path))
-        .route("/api/semantic/explain", post(crate::semantic::semantic_explain))
+        .route(
+            "/api/semantic/explain",
+            post(crate::semantic::semantic_explain),
+        )
         .route("/api/schema", get(get_schema))
         .route("/api/cluster", get(cluster_info))
         // Graph endpoints
@@ -912,16 +927,25 @@ pub fn build_router_with_auth(
     let router = router
         .route("/api/graph/visualize/dot", get(graph_visualize_dot))
         .route("/api/graph/visualize/d3", get(graph_visualize_d3))
-        .route("/api/graph/visualize/cytoscape", get(graph_visualize_cytoscape))
+        .route(
+            "/api/graph/visualize/cytoscape",
+            get(graph_visualize_cytoscape),
+        )
         .route("/api/graph/visualize/mermaid", get(graph_visualize_mermaid));
 
     // Graph routes (all editions — engine layer is edition-uniform)
     let router = router
         .route("/api/graph/reasoning/infer", post(graph_reasoning_infer))
-        .route("/api/graph/reasoning/explain", post(graph_reasoning_explain))
+        .route(
+            "/api/graph/reasoning/explain",
+            post(graph_reasoning_explain),
+        )
         .route("/api/graph/pattern/match", post(graph_pattern_match))
         .route("/api/graph/gnn/embed", post(graph_gnn_embed))
-        .route("/api/graph/distributed/status", get(graph_distributed_status))
+        .route(
+            "/api/graph/distributed/status",
+            get(graph_distributed_status),
+        )
         .route("/api/graph/streaming/event", post(graph_streaming_event))
         .route("/api/graph/streaming/stats", get(graph_streaming_stats))
         .route("/api/graph/analyze/dijkstra", post(graph_analyze_dijkstra));
@@ -929,11 +953,23 @@ pub fn build_router_with_auth(
     // Enterprise-only routes (community builds get a 403 stub)
     #[cfg(feature = "enterprise")]
     let router = router
-        .route("/api/semantic/similar", post(crate::semantic::semantic_similar))
-        .route("/api/semantic/expand", post(crate::semantic::semantic_expand))
+        .route(
+            "/api/semantic/similar",
+            post(crate::semantic::semantic_similar),
+        )
+        .route(
+            "/api/semantic/expand",
+            post(crate::semantic::semantic_expand),
+        )
         .route("/api/semantic/gap", post(crate::semantic::semantic_gap))
-        .route("/api/semantic/bridge", post(crate::semantic::semantic_bridge))
-        .route("/api/semantic/subgraph", post(crate::semantic::semantic_subgraph))
+        .route(
+            "/api/semantic/bridge",
+            post(crate::semantic::semantic_bridge),
+        )
+        .route(
+            "/api/semantic/subgraph",
+            post(crate::semantic::semantic_subgraph),
+        )
         .route("/api/batch", post(batch_query))
         .route("/api/backup/incremental", post(backup_incremental));
 
@@ -1266,7 +1302,10 @@ async fn alerts_handler(State(state): State<AppState>) -> impl IntoResponse {
 /// `principal_id` carries the key's RBAC principal (api_keys.json `principal`)
 /// so `prepare_as` can enforce class/namespace grants; keys without one keep
 /// the pre-RBAC namespace-ACL behavior.
-pub(crate) fn actor_of(info: Option<crate::auth::KeyInfo>, client_ip: &str) -> onto_query::QueryActor {
+pub(crate) fn actor_of(
+    info: Option<crate::auth::KeyInfo>,
+    client_ip: &str,
+) -> onto_query::QueryActor {
     match info {
         Some(k) => {
             let is_admin = k.permission == crate::auth::Permission::Admin;
@@ -1327,13 +1366,15 @@ async fn execute_query(
                                         ),
                                         req.pretty,
                                     ),
-                                ).into_response();
+                                )
+                                    .into_response();
                             }
                             Err(e) => {
                                 return (
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     PrettyJson(ApiResponse::<Value>::error(e), false),
-                                ).into_response();
+                                )
+                                    .into_response();
                             }
                         }
                     } else {
@@ -1345,7 +1386,8 @@ async fn execute_query(
                                 ),
                                 false,
                             ),
-                        ).into_response();
+                        )
+                            .into_response();
                     }
                 }
                 onto_query::OntoQLAst::InsertTriples { triples } => {
@@ -1379,7 +1421,8 @@ async fn execute_query(
                                 return (
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     PrettyJson(ApiResponse::<Value>::error(e), false),
-                                ).into_response();
+                                )
+                                    .into_response();
                             }
                         }
                     } else {
@@ -1391,7 +1434,8 @@ async fn execute_query(
                                 ),
                                 false,
                             ),
-                        ).into_response();
+                        )
+                            .into_response();
                     }
                 }
                 onto_query::OntoQLAst::DeleteTriple {
@@ -1417,13 +1461,15 @@ async fn execute_query(
                                         ),
                                         req.pretty,
                                     ),
-                                ).into_response();
+                                )
+                                    .into_response();
                             }
                             Err(e) => {
                                 return (
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     PrettyJson(ApiResponse::<Value>::error(e), false),
-                                ).into_response();
+                                )
+                                    .into_response();
                             }
                         }
                     } else {
@@ -1435,7 +1481,8 @@ async fn execute_query(
                                 ),
                                 false,
                             ),
-                        ).into_response();
+                        )
+                            .into_response();
                     }
                 }
                 onto_query::OntoQLAst::DropClass { name } => {
@@ -1455,13 +1502,15 @@ async fn execute_query(
                                     ),
                                     req.pretty,
                                 ),
-                            ).into_response();
+                            )
+                                .into_response();
                         }
                         Err(e) => {
                             return (
                                 StatusCode::BAD_REQUEST,
                                 PrettyJson(ApiResponse::<Value>::error(e.to_string()), false),
-                            ).into_response();
+                            )
+                                .into_response();
                         }
                     }
                 }
@@ -1484,13 +1533,15 @@ async fn execute_query(
                                     ),
                                     req.pretty,
                                 ),
-                            ).into_response();
+                            )
+                                .into_response();
                         }
                         Err(e) => {
                             return (
                                 StatusCode::BAD_REQUEST,
                                 PrettyJson(ApiResponse::<Value>::error(e.to_string()), false),
-                            ).into_response();
+                            )
+                                .into_response();
                         }
                     }
                 }
@@ -1510,13 +1561,15 @@ async fn execute_query(
                                     ),
                                     req.pretty,
                                 ),
-                            ).into_response();
+                            )
+                                .into_response();
                         }
                         Err(e) => {
                             return (
                                 StatusCode::BAD_REQUEST,
                                 PrettyJson(ApiResponse::<Value>::error(e.to_string()), false),
-                            ).into_response();
+                            )
+                                .into_response();
                         }
                     }
                 }
@@ -1526,7 +1579,11 @@ async fn execute_query(
                         match state.executor.add_class_extends(name, parent) {
                             Ok(()) => {
                                 let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-                                state.metrics.record_query("ALTER_CLASS_EXTENDS", elapsed_ms / 1000.0, true);
+                                state.metrics.record_query(
+                                    "ALTER_CLASS_EXTENDS",
+                                    elapsed_ms / 1000.0,
+                                    true,
+                                );
                                 return (
                                     StatusCode::OK,
                                     PrettyJson(
@@ -1542,7 +1599,8 @@ async fn execute_query(
                                 return (
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     PrettyJson(ApiResponse::<Value>::error(e.to_string()), false),
-                                ).into_response();
+                                )
+                                    .into_response();
                             }
                         }
                     }
@@ -1552,8 +1610,15 @@ async fn execute_query(
                         Err(e) => {
                             return (
                                 StatusCode::BAD_REQUEST,
-                                PrettyJson(ApiResponse::<Value>::error(format!("OntoQL translation error: {}", e)), false),
-                            ).into_response();
+                                PrettyJson(
+                                    ApiResponse::<Value>::error(format!(
+                                        "OntoQL translation error: {}",
+                                        e
+                                    )),
+                                    false,
+                                ),
+                            )
+                                .into_response();
                         }
                     }
                 }
@@ -1590,7 +1655,11 @@ async fn execute_query(
                     ) {
                         Ok(()) => {
                             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-                            state.metrics.record_query("CREATE_PROPERTY", elapsed_ms / 1000.0, true);
+                            state.metrics.record_query(
+                                "CREATE_PROPERTY",
+                                elapsed_ms / 1000.0,
+                                true,
+                            );
                             return (
                                 StatusCode::OK,
                                 PrettyJson(
@@ -1606,7 +1675,8 @@ async fn execute_query(
                             return (
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 PrettyJson(ApiResponse::<Value>::error(e.to_string()), false),
-                            ).into_response();
+                            )
+                                .into_response();
                         }
                     }
                 }
@@ -1640,7 +1710,8 @@ async fn execute_query(
                                 ),
                                 false,
                             ),
-                        ).into_response();
+                        )
+                            .into_response();
                     }
                     match state.executor.alter_ontology_property(
                         name,
@@ -1654,7 +1725,9 @@ async fn execute_query(
                     ) {
                         Ok(()) => {
                             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-                            state.metrics.record_query("ALTER_PROPERTY", elapsed_ms / 1000.0, true);
+                            state
+                                .metrics
+                                .record_query("ALTER_PROPERTY", elapsed_ms / 1000.0, true);
                             return (
                                 StatusCode::OK,
                                 PrettyJson(
@@ -1670,7 +1743,8 @@ async fn execute_query(
                             return (
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 PrettyJson(ApiResponse::<Value>::error(e.to_string()), false),
-                            ).into_response();
+                            )
+                                .into_response();
                         }
                     }
                 }
@@ -1700,13 +1774,15 @@ async fn execute_query(
                                     ApiResponse::success(json!(rows), elapsed_ms),
                                     req.pretty,
                                 ),
-                            ).into_response();
+                            )
+                                .into_response();
                         }
                         Err(e) => {
                             return (
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 PrettyJson(ApiResponse::<Value>::error(e.to_string()), false),
-                            ).into_response();
+                            )
+                                .into_response();
                         }
                     }
                 }
@@ -1725,7 +1801,8 @@ async fn execute_query(
                                     )),
                                     false,
                                 ),
-                            ).into_response();
+                            )
+                                .into_response();
                         }
                     }
                 }
@@ -1743,7 +1820,8 @@ async fn execute_query(
                             ApiResponse::<Value>::error(format!("Parse error: {}", e)),
                             false,
                         ),
-                    ).into_response();
+                    )
+                        .into_response();
                 }
             }
         }
@@ -1971,7 +2049,8 @@ async fn execute_query(
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 PrettyJson(ApiResponse::<Value>::error(safe_msg), false),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
@@ -2045,14 +2124,7 @@ async fn execute_query(
                 let response = ApiResponse::success(json!(rows), elapsed_ms);
                 (StatusCode::OK, PrettyJson(response, true)).into_response()
             } else {
-                (
-                    StatusCode::OK,
-                    StreamedRows {
-                        rows,
-                        elapsed_ms,
-                    },
-                )
-                    .into_response()
+                (StatusCode::OK, StreamedRows { rows, elapsed_ms }).into_response()
             }
         }
     }
@@ -3748,24 +3820,17 @@ async fn get_neighbors(
 }
 
 /// GET /api/graph/cache/status - Get cache status for all relation types.
-async fn graph_cache_status(
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+async fn graph_cache_status(State(state): State<AppState>) -> impl IntoResponse {
     let start = std::time::Instant::now();
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
 
     let summary = state.graph.cache_summary();
 
-    (
-        StatusCode::OK,
-        Json(ApiResponse::success(summary, elapsed)),
-    )
+    (StatusCode::OK, Json(ApiResponse::success(summary, elapsed)))
 }
 
 /// GET /api/graph/cache/stats - Get cache statistics.
-async fn graph_cache_stats(
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+async fn graph_cache_stats(State(state): State<AppState>) -> impl IntoResponse {
     let start = std::time::Instant::now();
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -3813,7 +3878,9 @@ async fn graph_cache_preload(
     if relation_types.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(ApiResponse::<serde_json::Value>::error("missing relation_types")),
+            Json(ApiResponse::<serde_json::Value>::error(
+                "missing relation_types",
+            )),
         );
     }
 
@@ -3852,9 +3919,7 @@ async fn graph_cache_preload(
 }
 
 /// GET /api/graph/visualize/dot - Export graph in DOT (Graphviz) format.
-async fn graph_visualize_dot(
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+async fn graph_visualize_dot(State(state): State<AppState>) -> impl IntoResponse {
     let dot = onto_graph::visualization::to_dot(&state.graph, None);
     (
         StatusCode::OK,
@@ -3864,33 +3929,21 @@ async fn graph_visualize_dot(
 }
 
 /// GET /api/graph/visualize/d3 - Export graph in D3.js JSON format.
-async fn graph_visualize_d3(
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+async fn graph_visualize_d3(State(state): State<AppState>) -> impl IntoResponse {
     let d3 = onto_graph::visualization::to_d3_json(&state.graph, None);
     let elapsed = 0.0;
-    (
-        StatusCode::OK,
-        Json(ApiResponse::success(d3, elapsed)),
-    )
+    (StatusCode::OK, Json(ApiResponse::success(d3, elapsed)))
 }
 
 /// GET /api/graph/visualize/cytoscape - Export graph in Cytoscape.js JSON format.
-async fn graph_visualize_cytoscape(
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+async fn graph_visualize_cytoscape(State(state): State<AppState>) -> impl IntoResponse {
     let cy = onto_graph::visualization::to_cytoscape_json(&state.graph, None);
     let elapsed = 0.0;
-    (
-        StatusCode::OK,
-        Json(ApiResponse::success(cy, elapsed)),
-    )
+    (StatusCode::OK, Json(ApiResponse::success(cy, elapsed)))
 }
 
 /// GET /api/graph/visualize/mermaid - Export graph in Mermaid diagram format.
-async fn graph_visualize_mermaid(
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+async fn graph_visualize_mermaid(State(state): State<AppState>) -> impl IntoResponse {
     let mermaid = onto_graph::visualization::to_mermaid(&state.graph, None);
     (
         StatusCode::OK,
@@ -3993,7 +4046,10 @@ async fn graph_reasoning_infer(
     let start = std::time::Instant::now();
     let actor = actor_of(caller.map(|e| e.0), &addr.ip().to_string());
 
-    let rules_val = req.get("rules").cloned().unwrap_or(serde_json::Value::Array(vec![]));
+    let rules_val = req
+        .get("rules")
+        .cloned()
+        .unwrap_or(serde_json::Value::Array(vec![]));
     let mut reasoner = onto_graph::Reasoner::new();
 
     if let serde_json::Value::Array(rules) = rules_val {
@@ -4057,14 +4113,17 @@ async fn graph_reasoning_infer(
 
     (
         StatusCode::OK,
-        Json(ApiResponse::success(serde_json::json!({
-            "inferred_triples": kept,
-            "count": count,
-            "stats": {
-                "triples_inferred": reasoner.stats().triples_inferred,
-                "rules_applied": reasoner.stats().rules_applied,
-            }
-        }), elapsed)),
+        Json(ApiResponse::success(
+            serde_json::json!({
+                "inferred_triples": kept,
+                "count": count,
+                "stats": {
+                    "triples_inferred": reasoner.stats().triples_inferred,
+                    "rules_applied": reasoner.stats().rules_applied,
+                }
+            }),
+            elapsed,
+        )),
     )
 }
 
@@ -4085,8 +4144,11 @@ async fn graph_reasoning_explain(
     if subject.is_empty() || predicate.is_empty() || object.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(ApiResponse::<serde_json::Value>::error("subject, predicate, and object are required")),
-        ).into_response();
+            Json(ApiResponse::<serde_json::Value>::error(
+                "subject, predicate, and object are required",
+            )),
+        )
+            .into_response();
     }
 
     let mut reasoner = onto_graph::Reasoner::new();
@@ -4169,7 +4231,9 @@ async fn graph_reasoning_explain(
             for (var, val) in &p.bindings {
                 let dark = p.premises.iter().any(|pre| {
                     (pre.subject == *val || pre.object == *val)
-                        && gate.as_ref().is_some_and(|g| !g.fact_allows(&graph_triple(pre)))
+                        && gate
+                            .as_ref()
+                            .is_some_and(|g| !g.fact_allows(&graph_triple(pre)))
                 });
                 m.insert(
                     var.clone(),
@@ -4187,12 +4251,16 @@ async fn graph_reasoning_explain(
 
     (
         StatusCode::OK,
-        Json(ApiResponse::success(serde_json::json!({
-            "goal": { "subject": subject, "predicate": predicate, "object": object },
-            "bindings": rendered,
-            "found": !rendered.is_empty(),
-        }), elapsed)),
-    ).into_response()
+        Json(ApiResponse::success(
+            serde_json::json!({
+                "goal": { "subject": subject, "predicate": predicate, "object": object },
+                "bindings": rendered,
+                "found": !rendered.is_empty(),
+            }),
+            elapsed,
+        )),
+    )
+        .into_response()
 }
 
 /// POST /api/graph/pattern/match - Find subgraph pattern matches.
@@ -4202,8 +4270,14 @@ async fn graph_pattern_match(
 ) -> impl IntoResponse {
     let start = std::time::Instant::now();
 
-    let vertices_val = req.get("vertices").cloned().unwrap_or(serde_json::Value::Array(vec![]));
-    let edges_val = req.get("edges").cloned().unwrap_or(serde_json::Value::Array(vec![]));
+    let vertices_val = req
+        .get("vertices")
+        .cloned()
+        .unwrap_or(serde_json::Value::Array(vec![]));
+    let edges_val = req
+        .get("edges")
+        .cloned()
+        .unwrap_or(serde_json::Value::Array(vec![]));
 
     let mut pattern = onto_graph::pattern::PatternGraph {
         vertices: Vec::new(),
@@ -4213,8 +4287,20 @@ async fn graph_pattern_match(
     if let serde_json::Value::Array(verts) = vertices_val {
         for (i, v) in verts.iter().enumerate() {
             pattern.vertices.push(onto_graph::pattern::PatternVertex {
-                variable: v.get("variable").and_then(|x| x.as_str()).unwrap_or(&format!("v{}", i)).to_string(),
-                labels: v.get("labels").and_then(|x| x.as_array()).map(|arr| arr.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default(),
+                variable: v
+                    .get("variable")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&format!("v{}", i))
+                    .to_string(),
+                labels: v
+                    .get("labels")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|s| s.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 index: i,
             });
         }
@@ -4225,7 +4311,11 @@ async fn graph_pattern_match(
             pattern.edges.push(onto_graph::pattern::PatternEdge {
                 source: e.get("source").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
                 target: e.get("target").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
-                label: e.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                label: e
+                    .get("label")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             });
         }
     }
@@ -4235,10 +4325,13 @@ async fn graph_pattern_match(
 
     (
         StatusCode::OK,
-        Json(ApiResponse::success(serde_json::json!({
-            "matches": matches,
-            "count": matches.len(),
-        }), elapsed)),
+        Json(ApiResponse::success(
+            serde_json::json!({
+                "matches": matches,
+                "count": matches.len(),
+            }),
+            elapsed,
+        )),
     )
 }
 
@@ -4255,7 +4348,9 @@ async fn graph_gnn_embed(
     if state.graph.vertex_count() == 0 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(ApiResponse::<serde_json::Value>::error("Graph is empty, cannot generate embeddings")),
+            Json(ApiResponse::<serde_json::Value>::error(
+                "Graph is empty, cannot generate embeddings",
+            )),
         );
     }
 
@@ -4269,38 +4364,47 @@ async fn graph_gnn_embed(
         .take(10)
         .collect();
 
-    let sample_embeddings: Vec<serde_json::Value> = vertex_ids.iter().filter_map(|id| {
-        embeddings.get(id).map(|emb| serde_json::json!({
-            "vertex_id": id,
-            "dimension": emb.len(),
-            "sample": emb.iter().take(5).cloned().collect::<Vec<_>>(),
-        }))
-    }).collect();
+    let sample_embeddings: Vec<serde_json::Value> = vertex_ids
+        .iter()
+        .filter_map(|id| {
+            embeddings.get(id).map(|emb| {
+                serde_json::json!({
+                    "vertex_id": id,
+                    "dimension": emb.len(),
+                    "sample": emb.iter().take(5).cloned().collect::<Vec<_>>(),
+                })
+            })
+        })
+        .collect();
 
     (
         StatusCode::OK,
-        Json(ApiResponse::success(serde_json::json!({
-            "dimension": dimension,
-            "vertex_count": state.graph.vertex_count(),
-            "embeddings_generated": sample_embeddings.len(),
-            "samples": sample_embeddings,
-        }), elapsed)),
+        Json(ApiResponse::success(
+            serde_json::json!({
+                "dimension": dimension,
+                "vertex_count": state.graph.vertex_count(),
+                "embeddings_generated": sample_embeddings.len(),
+                "samples": sample_embeddings,
+            }),
+            elapsed,
+        )),
     )
 }
 
 /// GET /api/graph/distributed/status - Get distributed graph partition status.
-async fn graph_distributed_status(
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+async fn graph_distributed_status(State(state): State<AppState>) -> impl IntoResponse {
     let elapsed = 0.0;
     (
         StatusCode::OK,
-        Json(ApiResponse::success(serde_json::json!({
-            "mode": "standalone",
-            "vertex_count": state.graph.vertex_count(),
-            "edge_count": state.graph.edge_count(),
-            "message": "Distributed mode not configured. Use --distributed-partitions N to enable."
-        }), elapsed)),
+        Json(ApiResponse::success(
+            serde_json::json!({
+                "mode": "standalone",
+                "vertex_count": state.graph.vertex_count(),
+                "edge_count": state.graph.edge_count(),
+                "message": "Distributed mode not configured. Use --distributed-partitions N to enable."
+            }),
+            elapsed,
+        )),
     )
 }
 
@@ -4342,26 +4446,30 @@ async fn graph_streaming_event(
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
     (
         StatusCode::OK,
-        Json(ApiResponse::success(serde_json::json!({
-            "event_type": event_type,
-            "accepted": true,
-        }), elapsed)),
+        Json(ApiResponse::success(
+            serde_json::json!({
+                "event_type": event_type,
+                "accepted": true,
+            }),
+            elapsed,
+        )),
     )
 }
 
 /// GET /api/graph/streaming/stats - Get streaming graph statistics.
-async fn graph_streaming_stats(
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+async fn graph_streaming_stats(State(state): State<AppState>) -> impl IntoResponse {
     let elapsed = 0.0;
     (
         StatusCode::OK,
-        Json(ApiResponse::success(serde_json::json!({
-            "vertex_count": state.graph.vertex_count(),
-            "edge_count": state.graph.edge_count(),
-            "streaming_enabled": true,
-            "message": "Streaming compute engine initialized"
-        }), elapsed)),
+        Json(ApiResponse::success(
+            serde_json::json!({
+                "vertex_count": state.graph.vertex_count(),
+                "edge_count": state.graph.edge_count(),
+                "streaming_enabled": true,
+                "message": "Streaming compute engine initialized"
+            }),
+            elapsed,
+        )),
     )
 }
 
@@ -4379,7 +4487,9 @@ async fn graph_analyze_dijkstra(
     if source.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(ApiResponse::<serde_json::Value>::error("source vertex ID is required")),
+            Json(ApiResponse::<serde_json::Value>::error(
+                "source vertex ID is required",
+            )),
         );
     }
 
@@ -4390,26 +4500,41 @@ async fn graph_analyze_dijkstra(
         let path = onto_graph::dijkstra_path(&result, source, target_id);
         (
             StatusCode::OK,
-            Json(ApiResponse::success(serde_json::json!({
-                "source": source,
-                "target": target_id,
-                "distance": result.distances.get(target_id).copied(),
-                "path": path,
-                "vertices_reached": result.distances.len(),
-            }), elapsed)),
+            Json(ApiResponse::success(
+                serde_json::json!({
+                    "source": source,
+                    "target": target_id,
+                    "distance": result.distances.get(target_id).copied(),
+                    "path": path,
+                    "vertices_reached": result.distances.len(),
+                }),
+                elapsed,
+            )),
         )
     } else {
-        let distances: serde_json::Map<String, serde_json::Value> = result.distances.iter()
+        let distances: serde_json::Map<String, serde_json::Value> = result
+            .distances
+            .iter()
             .filter(|(_, d)| d.is_finite())
-            .map(|(k, v)| (k.clone(), serde_json::Value::Number(serde_json::Number::from_f64(*v).unwrap_or(serde_json::Number::from(0)))))
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    serde_json::Value::Number(
+                        serde_json::Number::from_f64(*v).unwrap_or(serde_json::Number::from(0)),
+                    ),
+                )
+            })
             .collect();
         (
             StatusCode::OK,
-            Json(ApiResponse::success(serde_json::json!({
-                "source": source,
-                "distances": distances,
-                "vertices_reached": distances.len(),
-            }), elapsed)),
+            Json(ApiResponse::success(
+                serde_json::json!({
+                    "source": source,
+                    "distances": distances,
+                    "vertices_reached": distances.len(),
+                }),
+                elapsed,
+            )),
         )
     }
 }
@@ -4867,9 +4992,8 @@ async fn compact(State(state): State<AppState>) -> impl IntoResponse {
 
     let _ = state.executor.flush();
 
-    let compact_result = tokio::task::block_in_place(|| {
-        state.executor.engine().flush_compaction_all()
-    });
+    let compact_result =
+        tokio::task::block_in_place(|| state.executor.engine().flush_compaction_all());
 
     let after_stats = state.executor.engine_stats();
     let after_sst = after_stats.as_ref().map(|s| s.total_sstables).unwrap_or(0);
@@ -4891,7 +5015,10 @@ async fn compact(State(state): State<AppState>) -> impl IntoResponse {
         ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiResponse::<serde_json::Value>::error(format!("Compaction failed: {}", e))),
+            Json(ApiResponse::<serde_json::Value>::error(format!(
+                "Compaction failed: {}",
+                e
+            ))),
         ),
     }
 }
@@ -4917,7 +5044,9 @@ async fn recover_entries(
         None => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(ApiResponse::<Value>::error("'class' field required".to_string())),
+                Json(ApiResponse::<Value>::error(
+                    "'class' field required".to_string(),
+                )),
             );
         }
     };
@@ -4928,18 +5057,27 @@ async fn recover_entries(
         None => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(ApiResponse::<Value>::error("'output' field required".to_string())),
+                Json(ApiResponse::<Value>::error(
+                    "'output' field required".to_string(),
+                )),
             );
         }
     };
 
     let prefix = format!("{}.{}::", ns, class);
-    let entries = match state.executor.engine().scan_prefix_recovery(prefix.as_bytes()) {
+    let entries = match state
+        .executor
+        .engine()
+        .scan_prefix_recovery(prefix.as_bytes())
+    {
         Ok(e) => e,
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse::<Value>::error(format!("Recovery scan failed: {}", e))),
+                Json(ApiResponse::<Value>::error(format!(
+                    "Recovery scan failed: {}",
+                    e
+                ))),
             );
         }
     };
@@ -4973,7 +5111,10 @@ async fn recover_entries(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse::<Value>::error(format!("Failed to create file: {}", e))),
+                Json(ApiResponse::<Value>::error(format!(
+                    "Failed to create file: {}",
+                    e
+                ))),
             );
         }
     }
@@ -4981,11 +5122,14 @@ async fn recover_entries(
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
     (
         StatusCode::OK,
-        Json(ApiResponse::success(serde_json::json!({
-            "total_scanned": total,
-            "written": written,
-            "output": output
-        }), elapsed)),
+        Json(ApiResponse::success(
+            serde_json::json!({
+                "total_scanned": total,
+                "written": written,
+                "output": output
+            }),
+            elapsed,
+        )),
     )
 }
 
@@ -5012,7 +5156,9 @@ async fn activate_entries(
         None => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(ApiResponse::<Value>::error("'class' field required".to_string())),
+                Json(ApiResponse::<Value>::error(
+                    "'class' field required".to_string(),
+                )),
             );
         }
     };
@@ -5040,7 +5186,11 @@ async fn activate_entries(
         let key_str = String::from_utf8_lossy(key);
         // Extract PK from key: namespace::class::pk
         if let Some(pk) = key_str.split("::").last() {
-            match state.executor.engine().activate(class, pk, delta, "batch_import") {
+            match state
+                .executor
+                .engine()
+                .activate(class, pk, delta, "batch_import")
+            {
                 Ok(()) => activated += 1,
                 Err(_) => errors += 1,
             }
@@ -5067,7 +5217,7 @@ async fn activate_entries(
 
 /// Sharding configuration request.
 #[derive(Debug, Deserialize)]
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 pub struct ShardConfigRequest {
     /// Shard ID.
     pub id: u32,
@@ -5084,14 +5234,14 @@ pub struct ShardConfigRequest {
     pub is_primary: bool,
 }
 
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 fn default_true() -> bool {
     true
 }
 
 /// Class sharding assignment request.
 #[derive(Debug, Deserialize)]
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 pub struct ClassShardRequest {
     /// Class (table) name.
     pub class: String,
@@ -5112,14 +5262,14 @@ pub struct ClassShardRequest {
     pub slot_map: Option<Vec<u32>>,
 }
 
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 fn default_class_strategy() -> String {
     "class".to_string()
 }
 
 /// Range shard configuration.
 #[derive(Debug, Deserialize, Serialize)]
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 pub struct RangeShardConfig {
     /// Upper bound (exclusive).
     pub end_key: String,
@@ -5128,7 +5278,7 @@ pub struct RangeShardConfig {
 }
 
 /// GET /api/sharding/config - Get current sharding configuration.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn get_sharding_config(State(state): State<AppState>) -> impl IntoResponse {
     let start = std::time::Instant::now();
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
@@ -5209,7 +5359,7 @@ async fn get_sharding_config(State(state): State<AppState>) -> impl IntoResponse
 }
 
 /// PUT /api/sharding/config - Update sharding configuration.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn update_sharding_config(
     State(state): State<AppState>,
     Json(config): Json<serde_json::Value>,
@@ -5253,7 +5403,7 @@ async fn update_sharding_config(
 }
 
 /// POST /api/sharding/shard - Add a new shard.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn add_shard(
     State(state): State<AppState>,
     Json(req): Json<ShardConfigRequest>,
@@ -5293,7 +5443,7 @@ async fn add_shard(
 }
 
 /// POST /api/sharding/class - Assign a class to a sharding strategy.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn assign_class_shard(
     State(state): State<AppState>,
     Json(req): Json<ClassShardRequest>,
@@ -5368,7 +5518,7 @@ async fn assign_class_shard(
 }
 
 /// GET /api/sharding/status - Get sharding status and statistics.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn get_sharding_status(State(state): State<AppState>) -> impl IntoResponse {
     let start = std::time::Instant::now();
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
@@ -5423,7 +5573,7 @@ async fn get_sharding_status(State(state): State<AppState>) -> impl IntoResponse
 
 /// Migration request.
 #[derive(Debug, Deserialize)]
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 pub struct MigrationRequest {
     /// Source shard ID.
     pub source_shard: u32,
@@ -5437,14 +5587,14 @@ pub struct MigrationRequest {
     pub key_range: Option<KeyRange>,
 }
 
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 fn default_all_classes() -> String {
     "*".to_string()
 }
 
 /// Key range for migration.
 #[derive(Debug, Deserialize)]
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 pub struct KeyRange {
     /// Start key (inclusive).
     pub start: String,
@@ -5453,7 +5603,7 @@ pub struct KeyRange {
 }
 
 /// POST /api/sharding/migrate - Start a migration task.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn start_migration(
     State(state): State<AppState>,
     Json(req): Json<MigrationRequest>,
@@ -5504,7 +5654,7 @@ async fn start_migration(
 
 /// Migration progress update request.
 #[derive(Debug, Deserialize)]
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 pub struct MigrationProgressRequest {
     /// Migration ID.
     pub migration_id: String,
@@ -5515,7 +5665,7 @@ pub struct MigrationProgressRequest {
 }
 
 /// PUT /api/sharding/migrate/progress - Update migration progress.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn update_migration_progress(
     State(state): State<AppState>,
     Json(req): Json<MigrationProgressRequest>,
@@ -5566,14 +5716,14 @@ async fn update_migration_progress(
 
 /// Migration completion request.
 #[derive(Debug, Deserialize)]
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 pub struct MigrationCompleteRequest {
     /// Migration ID.
     pub migration_id: String,
 }
 
 /// POST /api/sharding/migrate/complete - Complete a migration.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn complete_migration(
     State(state): State<AppState>,
     Json(req): Json<MigrationCompleteRequest>,
@@ -5626,7 +5776,7 @@ async fn complete_migration(
 }
 
 /// POST /api/sharding/migrate/cancel - Cancel a migration.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn cancel_migration(
     State(state): State<AppState>,
     Json(req): Json<MigrationCompleteRequest>,
@@ -5669,7 +5819,7 @@ async fn cancel_migration(
 }
 
 /// GET /api/sharding/migrations - List all migrations.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn list_migrations(State(state): State<AppState>) -> impl IntoResponse {
     let start = std::time::Instant::now();
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
@@ -5722,7 +5872,7 @@ async fn list_migrations(State(state): State<AppState>) -> impl IntoResponse {
 
 /// Rebalance request.
 #[derive(Debug, Deserialize)]
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 pub struct RebalanceRequest {
     /// Classes to rebalance. If empty, rebalances all classes.
     #[serde(default)]
@@ -5730,7 +5880,7 @@ pub struct RebalanceRequest {
 }
 
 /// POST /api/sharding/rebalance - Rebalance classes across shards.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn rebalance_shards(
     State(state): State<AppState>,
     Json(req): Json<RebalanceRequest>,
@@ -5797,7 +5947,7 @@ async fn rebalance_shards(
 
 /// Scale request - add shard and optionally rebalance.
 #[derive(Debug, Deserialize)]
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 pub struct ScaleRequest {
     /// Shard configuration.
     pub shard: ShardConfigRequest,
@@ -5807,7 +5957,7 @@ pub struct ScaleRequest {
 }
 
 /// POST /api/sharding/scale/add - Add a new shard and optionally rebalance.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn add_shard_and_rebalance(
     State(state): State<AppState>,
     Json(req): Json<ScaleRequest>,
@@ -5868,7 +6018,7 @@ async fn add_shard_and_rebalance(
 
 /// Remove shard request.
 #[derive(Debug, Deserialize)]
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 pub struct RemoveShardRequest {
     /// Shard ID to remove.
     pub shard_id: u32,
@@ -5877,7 +6027,7 @@ pub struct RemoveShardRequest {
 }
 
 /// POST /api/sharding/scale/remove - Remove a shard and migrate its data.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn remove_shard(
     State(state): State<AppState>,
     Json(req): Json<RemoveShardRequest>,
@@ -5930,7 +6080,7 @@ async fn remove_shard(
 
 /// Split shard request.
 #[derive(Debug, Deserialize)]
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 pub struct SplitRequest {
     /// Source shard ID to split.
     pub source_shard: u32,
@@ -5944,13 +6094,13 @@ pub struct SplitRequest {
     pub ranges: Option<Vec<KeyRange>>,
 }
 
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 fn default_split_strategy() -> String {
     "even".to_string()
 }
 
 /// POST /api/sharding/split - Split a shard into multiple new shards.
-    #[cfg(feature = "sharding")]
+#[cfg(feature = "sharding")]
 async fn split_shard(
     State(state): State<AppState>,
     Json(req): Json<SplitRequest>,
@@ -6032,7 +6182,6 @@ async fn split_shard(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::sanitize_error;
@@ -6043,25 +6192,44 @@ mod tests {
         // split is the empty trailing segment).
         let out = sanitize_error("invalid value in E:\\sembio\\data\\");
         assert!(!out.trim().is_empty(), "must not return an empty string");
-        assert!(out.contains("invalid value in"), "message text must survive: {}", out);
+        assert!(
+            out.contains("invalid value in"),
+            "message text must survive: {}",
+            out
+        );
         assert!(!out.contains("sembio"), "path must be redacted: {}", out);
     }
 
     #[test]
     fn test_sanitize_error_redacts_internal_paths() {
         let out = sanitize_error("parse error at C:\\ontodb\\src\\main.rs");
-        assert!(out.contains("parse error at"), "message text must survive: {}", out);
+        assert!(
+            out.contains("parse error at"),
+            "message text must survive: {}",
+            out
+        );
         assert!(!out.contains("ontodb"), "path must be redacted: {}", out);
         assert!(out.contains("<path>"), "path token becomes <path>: {}", out);
 
         let out = sanitize_error("syntax error near /var/lib/ontodb/file.sst");
-        assert!(out.contains("syntax error near"), "message text must survive: {}", out);
-        assert!(!out.contains("lib/ontodb"), "path must be redacted: {}", out);
+        assert!(
+            out.contains("syntax error near"),
+            "message text must survive: {}",
+            out
+        );
+        assert!(
+            !out.contains("lib/ontodb"),
+            "path must be redacted: {}",
+            out
+        );
     }
 
     #[test]
     fn test_sanitize_error_keeps_plain_messages() {
-        assert_eq!(sanitize_error("parse error: unexpected token 'foo'"), "parse error: unexpected token 'foo'");
+        assert_eq!(
+            sanitize_error("parse error: unexpected token 'foo'"),
+            "parse error: unexpected token 'foo'"
+        );
     }
 
     #[test]

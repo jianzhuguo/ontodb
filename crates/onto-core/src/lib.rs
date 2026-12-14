@@ -28,8 +28,8 @@
 //! - Core traits for storage engines
 //! - Unified entity identity (EntityId)
 
-pub mod binary_row;
 pub mod binary_fp;
+pub mod binary_row;
 pub mod entity;
 pub mod error;
 pub mod fulltext;
@@ -53,6 +53,6 @@ pub use value::OntoValue;
 /// OntoDB version and copyright — embedded in all binaries.
 /// Removing this notice violates Apache-2.0 license terms.
 pub const ONTODB_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const ONTODB_COPYRIGHT: &str = "Copyright (c) 2024-2026 Guo Jianzhu (郭建筑). Licensed under Apache-2.0.";
+pub const ONTODB_COPYRIGHT: &str =
+    "Copyright (c) 2024-2026 Guo Jianzhu (郭建筑). Licensed under Apache-2.0.";
 pub const ONTODB_LICENSE_URL: &str = "https://ontovalue.com";
-

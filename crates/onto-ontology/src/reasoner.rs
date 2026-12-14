@@ -1384,7 +1384,11 @@ mod tests {
         let steps = reasoner.explain(&facts, &target);
 
         // Must return full chain (not just last hop)
-        assert!(steps.len() >= 2, "chain should have 2+ derivation steps, got {}", steps.len());
+        assert!(
+            steps.len() >= 2,
+            "chain should have 2+ derivation steps, got {}",
+            steps.len()
+        );
         // Final step produces the target
         assert_eq!(steps[0].conclusion, target);
         assert_eq!(steps[0].rule, RuleId::PrpTrp);
@@ -1414,7 +1418,11 @@ mod tests {
         let target = Triple::new("e1", "caused_by", "e6");
         let steps = reasoner.explain(&facts, &target);
 
-        assert!(steps.len() >= 2, "chain should have 2+ derivation steps, got {}", steps.len());
+        assert!(
+            steps.len() >= 2,
+            "chain should have 2+ derivation steps, got {}",
+            steps.len()
+        );
         assert_eq!(steps[0].conclusion, target);
     }
 

@@ -129,7 +129,8 @@ impl CsrGraph {
         let end = self.offsets[v + 1] as usize;
         (start..end)
             .map(|i| {
-                let label = self.label_dict
+                let label = self
+                    .label_dict
                     .get(self.edge_labels[i] as usize)
                     .map(|s| s.as_str())
                     .unwrap_or("");
@@ -235,11 +236,7 @@ mod tests {
 
     #[test]
     fn test_csr_bfs() {
-        let edges = vec![
-            (0, 1, "LINK"),
-            (1, 2, "LINK"),
-            (2, 3, "LINK"),
-        ];
+        let edges = vec![(0, 1, "LINK"), (1, 2, "LINK"), (2, 3, "LINK")];
         let graph = CsrGraph::from_edges(4, &edges);
 
         let result = graph.bfs(0, 3);
@@ -253,9 +250,7 @@ mod tests {
     fn test_csr_memory_savings() {
         // Build a graph and compare memory usage
         let edges: Vec<(u32, u32, &str)> = (0..1000)
-            .flat_map(|i| {
-                (0..10).map(move |j| (i, (i + j) % 1000, "EDGE"))
-            })
+            .flat_map(|i| (0..10).map(move |j| (i, (i + j) % 1000, "EDGE")))
             .collect();
 
         let graph = CsrGraph::from_edges(1000, &edges);
@@ -263,16 +258,17 @@ mod tests {
 
         // CSR should use less than HashMap-based storage
         // HashMap overhead is ~80 bytes per entry vs ~6 bytes per entry in CSR
-        println!("CSR memory: {} bytes for {} edges", memory, graph.edge_count());
+        println!(
+            "CSR memory: {} bytes for {} edges",
+            memory,
+            graph.edge_count()
+        );
         assert!(memory < 1000 * 80); // Should be much less than HashMap
     }
 
     #[test]
     fn test_csr_neighbors_with_labels() {
-        let edges = vec![
-            (0, 1, "KNOWS"),
-            (0, 2, "WORKS_WITH"),
-        ];
+        let edges = vec![(0, 1, "KNOWS"), (0, 2, "WORKS_WITH")];
         let graph = CsrGraph::from_edges(3, &edges);
 
         let neighbors = graph.neighbors_with_labels(0);

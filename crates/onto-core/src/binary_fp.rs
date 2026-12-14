@@ -108,16 +108,10 @@ mod tests {
     #[test]
     fn json_accepts_both_shapes() {
         let arr = json!([1.0, 0.0, 1.0, 0.0]);
-        assert_eq!(
-            json_to_f32_vec(&arr, 4).unwrap(),
-            vec![1.0, 0.0, 1.0, 0.0]
-        );
+        assert_eq!(json_to_f32_vec(&arr, 4).unwrap(), vec![1.0, 0.0, 1.0, 0.0]);
 
         let packed = f32_to_packed_bits(&[1.0, 0.0, 1.0, 0.0]);
         let s = json!(bytes_to_b64(&packed));
-        assert_eq!(
-            json_to_f32_vec(&s, 4).unwrap(),
-            vec![1.0, 0.0, 1.0, 0.0]
-        );
+        assert_eq!(json_to_f32_vec(&s, 4).unwrap(), vec![1.0, 0.0, 1.0, 0.0]);
     }
 }

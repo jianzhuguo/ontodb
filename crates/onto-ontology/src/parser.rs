@@ -275,7 +275,9 @@ impl OntologyParser {
         }
 
         // Parse optional modifiers (REQUIRED, MULTI_VALUED) after the data type
-        let required = after_range.iter().any(|w| w.eq_ignore_ascii_case("REQUIRED"));
+        let required = after_range
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case("REQUIRED"));
         let multi_valued = after_range
             .iter()
             .any(|w| w.eq_ignore_ascii_case("MULTI_VALUED"));

@@ -337,7 +337,12 @@ pub fn compress_block(data: &[u8]) -> Vec<u8> {
             0xB1, 0x7E,
         ];
         let canary_start = bound;
-        let mut buf = vec![0u8; canary_start.saturating_add(MARGIN).saturating_add(CANARY.len())];
+        let mut buf = vec![
+            0u8;
+            canary_start
+                .saturating_add(MARGIN)
+                .saturating_add(CANARY.len())
+        ];
         buf[canary_start.saturating_add(MARGIN)..].copy_from_slice(&CANARY);
         let result = compressor.compress_to_buffer(data, &mut buf[..bound]);
         if buf[canary_start.saturating_add(MARGIN)..] != CANARY[..] {
@@ -374,7 +379,9 @@ pub fn decompress_block(data: &[u8]) -> onto_core::Result<Vec<u8>> {
     }
     let declared = match zstd::zstd_safe::get_frame_content_size(data) {
         Ok(Some(0)) => {
-            return Err(onto_core::CoreError::corruption("zstd frame declares empty content"))
+            return Err(onto_core::CoreError::corruption(
+                "zstd frame declares empty content",
+            ))
         }
         Ok(Some(n)) if n as usize > MAX_BLOCK => {
             return Err(onto_core::CoreError::corruption(format!(
@@ -385,7 +392,9 @@ pub fn decompress_block(data: &[u8]) -> onto_core::Result<Vec<u8>> {
         Ok(Some(n)) => Some(n as usize),
         Ok(None) => None,
         Err(_) => {
-            return Err(onto_core::CoreError::corruption("invalid zstd frame header"))
+            return Err(onto_core::CoreError::corruption(
+                "invalid zstd frame header",
+            ))
         }
     };
 
@@ -423,7 +432,11 @@ pub fn decompress_block(data: &[u8]) -> onto_core::Result<Vec<u8>> {
         });
     }
 
-    let mut cap = data.len().saturating_mul(4).clamp(64 * 1024, 4 * 1024 * 1024).min(MAX_BLOCK);
+    let mut cap = data
+        .len()
+        .saturating_mul(4)
+        .clamp(64 * 1024, 4 * 1024 * 1024)
+        .min(MAX_BLOCK);
     loop {
         match try_once(cap) {
             Ok(buf) => return Ok(buf),

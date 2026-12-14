@@ -58,10 +58,7 @@ impl VisualConfig {
 }
 
 /// Export graph to DOT (Graphviz) format.
-pub fn to_dot(
-    store: &crate::store::GraphStore,
-    config: Option<&VisualConfig>,
-) -> String {
+pub fn to_dot(store: &crate::store::GraphStore, config: Option<&VisualConfig>) -> String {
     let config = config.cloned().unwrap_or_default();
     let mut dot = String::from("digraph G {\n");
     dot.push_str("  rankdir=LR;\n");
@@ -73,7 +70,8 @@ pub fn to_dot(
     let vertices_to_show = vertices.iter().take(max_nodes);
 
     for vertex in vertices_to_show {
-        let label = vertex.properties
+        let label = vertex
+            .properties
             .get("name")
             .and_then(|v| match v {
                 crate::model::PropValue::String(s) => Some(s.clone()),
@@ -81,12 +79,16 @@ pub fn to_dot(
             })
             .unwrap_or_else(|| vertex.id.clone());
 
-        let color = vertex.labels.first()
+        let color = vertex
+            .labels
+            .first()
             .and_then(|l| config.node_colors.get(l))
             .cloned()
             .unwrap_or_else(|| "lightblue".to_string());
 
-        let size = vertex.labels.first()
+        let size = vertex
+            .labels
+            .first()
             .and_then(|l| config.node_sizes.get(l))
             .unwrap_or(&1.0);
 
@@ -109,7 +111,9 @@ pub fn to_dot(
                 continue;
             }
 
-            let color = config.edge_colors.get(&edge.label)
+            let color = config
+                .edge_colors
+                .get(&edge.label)
                 .cloned()
                 .unwrap_or_else(|| "gray".to_string());
 
@@ -165,10 +169,7 @@ pub struct D3Link {
 }
 
 /// Export graph to D3.js compatible JSON format.
-pub fn to_d3_json(
-    store: &crate::store::GraphStore,
-    config: Option<&VisualConfig>,
-) -> D3Graph {
+pub fn to_d3_json(store: &crate::store::GraphStore, config: Option<&VisualConfig>) -> D3Graph {
     let config = config.cloned().unwrap_or_default();
     let vertices = store.get_all_vertices();
     let max_nodes = config.max_nodes.unwrap_or(vertices.len());
@@ -177,30 +178,40 @@ pub fn to_d3_json(
         .iter()
         .take(max_nodes)
         .map(|v| {
-            let group = v.labels.first().cloned().unwrap_or_else(|| "default".to_string());
-            let color = config.node_colors.get(&group)
+            let group = v
+                .labels
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "default".to_string());
+            let color = config
+                .node_colors
+                .get(&group)
                 .cloned()
                 .unwrap_or_else(|| "#1f77b4".to_string());
             let size = config.node_sizes.get(&group).copied().unwrap_or(1.0);
 
             let properties = if config.show_properties {
-                v.properties.iter().map(|(k, val)| {
-                    let json_val = match val {
-                        crate::model::PropValue::String(s) => serde_json::json!(s),
-                        crate::model::PropValue::Int(i) => serde_json::json!(i),
-                        crate::model::PropValue::Float(f) => serde_json::json!(f),
-                        crate::model::PropValue::Bool(b) => serde_json::json!(b),
-                        _ => serde_json::json!(null),
-                    };
-                    (k.clone(), json_val)
-                }).collect()
+                v.properties
+                    .iter()
+                    .map(|(k, val)| {
+                        let json_val = match val {
+                            crate::model::PropValue::String(s) => serde_json::json!(s),
+                            crate::model::PropValue::Int(i) => serde_json::json!(i),
+                            crate::model::PropValue::Float(f) => serde_json::json!(f),
+                            crate::model::PropValue::Bool(b) => serde_json::json!(b),
+                            _ => serde_json::json!(null),
+                        };
+                        (k.clone(), json_val)
+                    })
+                    .collect()
             } else {
                 HashMap::new()
             };
 
             D3Node {
                 id: v.id.clone(),
-                label: v.properties
+                label: v
+                    .properties
                     .get("name")
                     .and_then(|val| match val {
                         crate::model::PropValue::String(s) => Some(s.clone()),
@@ -224,11 +235,14 @@ pub fn to_d3_json(
                 continue;
             }
 
-            let color = config.edge_colors.get(&edge.label)
+            let color = config
+                .edge_colors
+                .get(&edge.label)
                 .cloned()
                 .unwrap_or_else(|| "#999".to_string());
 
-            let weight = edge.properties
+            let weight = edge
+                .properties
                 .get("weight")
                 .and_then(|v| match v {
                     crate::model::PropValue::Float(f) => Some(*f),
@@ -303,7 +317,11 @@ pub fn to_cytoscape_json(
         .iter()
         .take(max_nodes)
         .map(|v| {
-            let group = v.labels.first().cloned().unwrap_or_else(|| "default".to_string());
+            let group = v
+                .labels
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "default".to_string());
 
             let mut properties = HashMap::new();
             if config.show_properties {
@@ -322,7 +340,8 @@ pub fn to_cytoscape_json(
             CytoscapeNode {
                 data: CytoscapeNodeData {
                     id: v.id.clone(),
-                    label: v.properties
+                    label: v
+                        .properties
                         .get("name")
                         .and_then(|val| match val {
                             crate::model::PropValue::String(s) => Some(s.clone()),
@@ -336,7 +355,8 @@ pub fn to_cytoscape_json(
         })
         .collect();
 
-    let node_ids: std::collections::HashSet<String> = nodes.iter().map(|n| n.data.id.clone()).collect();
+    let node_ids: std::collections::HashSet<String> =
+        nodes.iter().map(|n| n.data.id.clone()).collect();
 
     let mut edges = Vec::new();
     let mut edge_id = 0;
@@ -346,7 +366,8 @@ pub fn to_cytoscape_json(
                 continue;
             }
 
-            let weight = edge.properties
+            let weight = edge
+                .properties
                 .get("weight")
                 .and_then(|v| match v {
                     crate::model::PropValue::Float(f) => Some(*f),
@@ -374,10 +395,7 @@ pub fn to_cytoscape_json(
 }
 
 /// Export graph to Mermaid diagram format.
-pub fn to_mermaid(
-    store: &crate::store::GraphStore,
-    config: Option<&VisualConfig>,
-) -> String {
+pub fn to_mermaid(store: &crate::store::GraphStore, config: Option<&VisualConfig>) -> String {
     let config = config.cloned().unwrap_or_default();
     let mut mermaid = String::from("graph LR\n");
 
@@ -386,7 +404,8 @@ pub fn to_mermaid(
 
     // Add nodes
     for vertex in &vertices[..vertices.len().min(max_nodes)] {
-        let label = vertex.properties
+        let label = vertex
+            .properties
             .get("name")
             .and_then(|v| match v {
                 crate::model::PropValue::String(s) => Some(s.clone()),
@@ -394,7 +413,11 @@ pub fn to_mermaid(
             })
             .unwrap_or_else(|| vertex.id.clone());
 
-        let node_type = vertex.labels.first().cloned().unwrap_or_else(|| "default".to_string());
+        let node_type = vertex
+            .labels
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "default".to_string());
         let style = match node_type.as_str() {
             "Drug" => "{{",
             "Disease" => "((",
@@ -410,7 +433,10 @@ pub fn to_mermaid(
 
         mermaid.push_str(&format!(
             "    {}{}{}{}\n",
-            sanitize_id(&vertex.id), style, label, style_end
+            sanitize_id(&vertex.id),
+            style,
+            label,
+            style_end
         ));
     }
 
@@ -442,9 +468,7 @@ pub fn to_mermaid(
 
 /// Sanitize an ID for use in Mermaid diagrams.
 fn sanitize_id(id: &str) -> String {
-    id.replace("::", "_")
-        .replace(" ", "_")
-        .replace("-", "_")
+    id.replace("::", "_").replace(" ", "_").replace("-", "_")
 }
 
 #[cfg(test)]
@@ -455,19 +479,35 @@ mod tests {
     fn build_test_graph() -> crate::store::GraphStore {
         let store = crate::store::GraphStore::new();
 
-        store.add_vertex(Vertex::new("D1", vec!["Drug".to_string()])
-            .with_property("name", crate::model::PropValue::String("Aspirin".to_string())))
+        store
+            .add_vertex(Vertex::new("D1", vec!["Drug".to_string()]).with_property(
+                "name",
+                crate::model::PropValue::String("Aspirin".to_string()),
+            ))
             .unwrap();
-        store.add_vertex(Vertex::new("Dis1", vec!["Disease".to_string()])
-            .with_property("name", crate::model::PropValue::String("Headache".to_string())))
+        store
+            .add_vertex(
+                Vertex::new("Dis1", vec!["Disease".to_string()]).with_property(
+                    "name",
+                    crate::model::PropValue::String("Headache".to_string()),
+                ),
+            )
             .unwrap();
-        store.add_vertex(Vertex::new("P1", vec!["Protein".to_string()])
-            .with_property("name", crate::model::PropValue::String("COX-2".to_string())))
+        store
+            .add_vertex(
+                Vertex::new("P1", vec!["Protein".to_string()])
+                    .with_property("name", crate::model::PropValue::String("COX-2".to_string())),
+            )
             .unwrap();
 
-        store.add_edge(Edge::new("e1", "D1", "Dis1", "treats")).unwrap();
-        store.add_edge(Edge::new("e2", "Dis1", "P1", "associated_with")
-            .with_property("weight", crate::model::PropValue::Float(0.85)))
+        store
+            .add_edge(Edge::new("e1", "D1", "Dis1", "treats"))
+            .unwrap();
+        store
+            .add_edge(
+                Edge::new("e2", "Dis1", "P1", "associated_with")
+                    .with_property("weight", crate::model::PropValue::Float(0.85)),
+            )
             .unwrap();
 
         store
@@ -519,7 +559,10 @@ mod tests {
     fn test_visual_config_biomedical() {
         let config = VisualConfig::biomedical();
         assert_eq!(config.node_colors.get("Drug"), Some(&"#4CAF50".to_string()));
-        assert_eq!(config.edge_colors.get("treats"), Some(&"#4CAF50".to_string()));
+        assert_eq!(
+            config.edge_colors.get("treats"),
+            Some(&"#4CAF50".to_string())
+        );
     }
 
     #[test]

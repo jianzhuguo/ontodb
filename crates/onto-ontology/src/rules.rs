@@ -836,8 +836,11 @@ mod tests {
         let rule = StateReach;
         let inferred = rule.apply(&onto, &facts, &[]);
 
-        assert!(inferred
-            .contains(&Triple::new("tr1", "ambiguous_transition", "multiple_from_state")));
+        assert!(inferred.contains(&Triple::new(
+            "tr1",
+            "ambiguous_transition",
+            "multiple_from_state"
+        )));
         // tr1 contributes no edge at all...
         assert!(!inferred.contains(&Triple::new("State::A", "reachable", "State::B")));
         assert!(!inferred.contains(&Triple::new("State::Z", "reachable", "State::B")));
@@ -859,7 +862,11 @@ mod tests {
         let rule = StateReach;
         let inferred = rule.apply(&onto, &facts, &[]);
 
-        assert!(inferred.contains(&Triple::new("tr1", "ambiguous_transition", "multiple_to_state")));
+        assert!(inferred.contains(&Triple::new(
+            "tr1",
+            "ambiguous_transition",
+            "multiple_to_state"
+        )));
         assert!(!inferred.contains(&Triple::new("State::A", "reachable", "State::B")));
         assert!(!inferred.contains(&Triple::new("State::A", "reachable", "State::Y")));
         assert_eq!(inferred.len(), 1);

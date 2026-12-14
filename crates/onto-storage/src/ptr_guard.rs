@@ -85,9 +85,7 @@ pub fn checked_vec<'a>(v: &'a Vec<u8>, what: &str, ctx: &str) -> &'a [u8] {
 pub fn checked_slice<'a>(s: &'a [u8], what: &str, ctx: &str) -> &'a [u8] {
     let (ptr, len) = (s.as_ptr() as usize, s.len());
     if len > 0 && !is_plausible_heap_ptr(ptr) {
-        panic!(
-            "{what}: corrupt slice ({ctx}) ptr={ptr:#x} len={len} — refusing to read",
-        );
+        panic!("{what}: corrupt slice ({ctx}) ptr={ptr:#x} len={len} — refusing to read",);
     }
     s
 }

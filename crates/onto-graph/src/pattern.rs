@@ -78,10 +78,7 @@ pub fn find_pattern_matches(
 }
 
 /// Find candidate graph vertices for each pattern vertex.
-fn find_candidates(
-    graph: &crate::store::GraphStore,
-    pattern: &PatternGraph,
-) -> Vec<Vec<String>> {
+fn find_candidates(graph: &crate::store::GraphStore, pattern: &PatternGraph) -> Vec<Vec<String>> {
     pattern
         .vertices
         .iter()
@@ -239,16 +236,34 @@ mod tests {
         let store = crate::store::GraphStore::new();
 
         // Drug-Disease-Protein graph
-        store.add_vertex(Vertex::new("D1", vec!["Drug".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("D2", vec!["Drug".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("Dis1", vec!["Disease".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("Dis2", vec!["Disease".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("P1", vec!["Protein".to_string()])).unwrap();
+        store
+            .add_vertex(Vertex::new("D1", vec!["Drug".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("D2", vec!["Drug".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("Dis1", vec!["Disease".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("Dis2", vec!["Disease".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("P1", vec!["Protein".to_string()]))
+            .unwrap();
 
-        store.add_edge(Edge::new("e1", "D1", "Dis1", "treats")).unwrap();
-        store.add_edge(Edge::new("e2", "D1", "Dis2", "treats")).unwrap();
-        store.add_edge(Edge::new("e3", "D2", "Dis1", "treats")).unwrap();
-        store.add_edge(Edge::new("e4", "Dis1", "P1", "associated_with")).unwrap();
+        store
+            .add_edge(Edge::new("e1", "D1", "Dis1", "treats"))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e2", "D1", "Dis2", "treats"))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e3", "D2", "Dis1", "treats"))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e4", "Dis1", "P1", "associated_with"))
+            .unwrap();
 
         store
     }

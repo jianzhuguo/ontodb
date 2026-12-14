@@ -14,7 +14,9 @@ use tempfile::{tempdir, TempDir};
 //  Helpers
 // ═══════════════════════════════════════════════════════════════════
 
-fn setup_engine(options_overrides: Option<StorageOptions>) -> (Arc<onto_storage::EngineSet>, TempDir) {
+fn setup_engine(
+    options_overrides: Option<StorageOptions>,
+) -> (Arc<onto_storage::EngineSet>, TempDir) {
     let dir = tempdir().unwrap();
     let options = options_overrides.unwrap_or(StorageOptions {
         data_dir: dir.path().to_path_buf(),
@@ -2090,10 +2092,7 @@ fn integration_vector_search_large_dataset() {
             let t = ((i - 50) as f64) / 50.0 * 0.05;
             (0.05 - t, 0.95 + t)
         };
-        let vec = format!(
-            "[{}, {}, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]",
-            d0, d1
-        );
+        let vec = format!("[{}, {}, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]", d0, d1);
         exec_ok(
             &executor,
             &format!(
@@ -2160,7 +2159,10 @@ fn integration_count_star_unfiltered_matches_row_scan() {
     }
     // Deletes must be excluded from COUNT(*)
     for i in 0..5 {
-        exec_ok(&executor, &format!("DELETE FROM Product WHERE name = 'item_{}'", i));
+        exec_ok(
+            &executor,
+            &format!("DELETE FROM Product WHERE name = 'item_{}'", i),
+        );
     }
 
     // Fresh executor has no row-count cache → exercises count_prefix path.

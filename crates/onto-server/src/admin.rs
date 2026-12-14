@@ -893,7 +893,9 @@ fn policy_audit(
     }
 }
 
-fn policy_svc(state: &AdminState) -> Result<&std::sync::Arc<onto_ontology::policy_store::PolicyService>, PolicyOpErr> {
+fn policy_svc(
+    state: &AdminState,
+) -> Result<&std::sync::Arc<onto_ontology::policy_store::PolicyService>, PolicyOpErr> {
     state.policy.as_ref().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -972,9 +974,7 @@ fn grant_row_id(role: &str, action: Action, object: &ObjectRef) -> String {
     let (kind, ref_) = match object {
         ObjectRef::Namespace(ns) => ("NAMESPACE", ns.clone()),
         ObjectRef::Class { ns, class } => ("CLASS", format!("{ns}.{class}")),
-        ObjectRef::Property { ns, class, prop } => {
-            ("PROPERTY", format!("{ns}.{class}.{prop}"))
-        }
+        ObjectRef::Property { ns, class, prop } => ("PROPERTY", format!("{ns}.{class}.{prop}")),
         ObjectRef::Rule(r) => ("RULE", r.clone()),
     };
     format!("{role}:{}:{kind}:{ref_}", action.as_str())
@@ -1094,7 +1094,10 @@ fn op_create_role(
     if name.is_empty() {
         return Err(op_bad("name is required"));
     }
-    if !svc.create_role(name).map_err(|e| op_internal(e.to_string()))? {
+    if !svc
+        .create_role(name)
+        .map_err(|e| op_internal(e.to_string()))?
+    {
         return Err(op_conflict(format!("role '{name}' already exists")));
     }
     Ok(json!({
@@ -1117,9 +1120,7 @@ fn op_create_grant(
         return Err(op_bad("role is required"));
     }
     if !svc.engine.role_exists(role) {
-        return Err(op_bad(format!(
-            "no such role '{role}' (CREATE ROLE first)"
-        )));
+        return Err(op_bad(format!("no such role '{role}' (CREATE ROLE first)")));
     }
     let action = parse_action_word(action).map_err(op_bad)?;
     let object = parse_object_ref(object).map_err(op_bad)?;
@@ -1277,7 +1278,13 @@ pub async fn admin_create_user(
     let op_detail = format!("CREATE USER {}", req.name);
     match op_create_user(svc, &req.name, req.kind.as_deref(), req.password.as_deref()) {
         Ok(v) => {
-            policy_audit(&state, "grant_change", &format!("{op_detail} -> {}", v["message"]), true, None);
+            policy_audit(
+                &state,
+                "grant_change",
+                &format!("{op_detail} -> {}", v["message"]),
+                true,
+                None,
+            );
             (StatusCode::CREATED, Json(v))
         }
         Err((st, v)) => {
@@ -1309,7 +1316,13 @@ pub async fn admin_create_role(
     let op_detail = format!("CREATE ROLE {}", req.name);
     match op_create_role(svc, &req.name) {
         Ok(v) => {
-            policy_audit(&state, "grant_change", &format!("{op_detail} -> {}", v["message"]), true, None);
+            policy_audit(
+                &state,
+                "grant_change",
+                &format!("{op_detail} -> {}", v["message"]),
+                true,
+                None,
+            );
             (StatusCode::CREATED, Json(v))
         }
         Err((st, v)) => {
@@ -1362,7 +1375,13 @@ pub async fn admin_create_grant(
         with_grant_option,
     ) {
         Ok(v) => {
-            policy_audit(&state, "grant_change", &format!("{op_detail} -> {}", v["message"]), true, None);
+            policy_audit(
+                &state,
+                "grant_change",
+                &format!("{op_detail} -> {}", v["message"]),
+                true,
+                None,
+            );
             (StatusCode::CREATED, Json(v))
         }
         Err((st, v)) => {
@@ -1395,7 +1414,13 @@ pub async fn admin_delete_grant(
     let op_detail = format!("REVOKE {id}");
     match op_delete_grant(svc, &id) {
         Ok(v) => {
-            policy_audit(&state, "grant_change", &format!("{op_detail} -> {}", v["message"]), true, None);
+            policy_audit(
+                &state,
+                "grant_change",
+                &format!("{op_detail} -> {}", v["message"]),
+                true,
+                None,
+            );
             (StatusCode::OK, Json(v))
         }
         Err((st, v)) => {
@@ -1593,9 +1618,7 @@ mod policy_tests {
         assert_eq!(list["count"], 1);
         assert_eq!(list["grants"][0]["effect"], "DENY");
         assert_eq!(list["grants"][0]["id"], id.as_str());
-        assert!(!svc
-            .engine
-            .check_class("alice", Action::Read, "zoo", "Dog"));
+        assert!(!svc.engine.check_class("alice", Action::Read, "zoo", "Dog"));
         // Deleting again is a no-op deny (no allow left to remove).
         let d = op_delete_grant(&svc, &id).unwrap();
         assert_eq!(d["revoked"], false);
@@ -1610,7 +1633,10 @@ mod policy_tests {
         let t2 = op_rotate_token(&svc, "alice").unwrap();
         let token2 = t2["token"].as_str().unwrap().to_string();
         assert_ne!(token, token2);
-        assert!(svc.engine.authenticate_token(&token).is_none(), "old token dies with the epoch bump");
+        assert!(
+            svc.engine.authenticate_token(&token).is_none(),
+            "old token dies with the epoch bump"
+        );
         assert!(svc.engine.authenticate_token(&token2).is_some());
         assert!(matches!(
             op_rotate_token(&svc, "ghost"),

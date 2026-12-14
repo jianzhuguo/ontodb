@@ -785,11 +785,13 @@ impl IndexManager {
                 }
 
                 // Insert into disk-based index
-                if let Some(disk_idx) = self
-                    .disk_indexes
-                    .get(&(idx_class.clone(), idx_col.clone()))
+                if let Some(disk_idx) = self.disk_indexes.get(&(idx_class.clone(), idx_col.clone()))
                 {
-                    if let Err(e) = disk_idx.lock().unwrap_or_else(|e| e.into_inner()).insert(&encoded, primary_key.to_vec()) {
+                    if let Err(e) = disk_idx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(&encoded, primary_key.to_vec())
+                    {
                         eprintln!(
                             "Warning: disk index insert failed for {}.{}: {}",
                             idx_class, idx_col, e
@@ -868,11 +870,13 @@ impl IndexManager {
                 }
 
                 // Remove from disk-based index
-                if let Some(disk_idx) = self
-                    .disk_indexes
-                    .get(&(idx_class.clone(), idx_col.clone()))
+                if let Some(disk_idx) = self.disk_indexes.get(&(idx_class.clone(), idx_col.clone()))
                 {
-                    if let Err(e) = disk_idx.lock().unwrap_or_else(|e| e.into_inner()).remove(&encoded, primary_key) {
+                    if let Err(e) = disk_idx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&encoded, primary_key)
+                    {
                         eprintln!(
                             "Warning: disk index remove failed for {}.{}: {}",
                             idx_class, idx_col, e
@@ -925,7 +929,8 @@ impl IndexManager {
 
     /// Returns all registered index keys as (class, column) pairs.
     pub fn all_index_keys(&self) -> Vec<(String, String)> {
-        let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        let mut seen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for key in self.indexes.keys() {
             seen.insert(key.clone());
         }
@@ -1014,7 +1019,11 @@ impl IndexManager {
         // 500k-element sort/dedup on the restart path.
         let mem_pks = self.indexes.get(&key).map(|tree| tree.lookup(&encoded));
         let disk_pks = match self.disk_indexes.get(&key) {
-            Some(disk_idx) => disk_idx.lock().unwrap_or_else(|e| e.into_inner()).lookup(&encoded).ok(),
+            Some(disk_idx) => disk_idx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lookup(&encoded)
+                .ok(),
             None => None,
         };
         match (mem_pks, disk_pks) {
@@ -1066,16 +1075,18 @@ impl IndexManager {
 
         // Fast path: memory tree is authoritative, already in value order.
         if mem_has && self.mem_complete.contains(&key) {
-            return self.indexes.get(&key).map(|tree| {
-                collect_pks(tree.range_cursor(lo, hi), limit)
-            });
+            return self
+                .indexes
+                .get(&key)
+                .map(|tree| collect_pks(tree.range_cursor(lo, hi), limit));
         }
 
         // Single source — already value-ordered, no merge needed.
         if mem_has && !disk_has {
-            return self.indexes.get(&key).map(|tree| {
-                collect_pks(tree.range_cursor(lo, hi), limit)
-            });
+            return self
+                .indexes
+                .get(&key)
+                .map(|tree| collect_pks(tree.range_cursor(lo, hi), limit));
         }
         if !mem_has && disk_has {
             return self
@@ -1368,14 +1379,20 @@ impl IndexManager {
         // Fast path: memory tree is authoritative, already in value order.
         if mem_has && self.mem_complete.contains(&key) {
             return self.indexes.get(&key).map(|tree| {
-                collect_pks(tree.range_cursor(low_bytes.as_deref(), high_bytes.as_deref()), limit)
+                collect_pks(
+                    tree.range_cursor(low_bytes.as_deref(), high_bytes.as_deref()),
+                    limit,
+                )
             });
         }
 
         // Single source — already value-ordered, no merge needed.
         if mem_has && !disk_has {
             return self.indexes.get(&key).map(|tree| {
-                collect_pks(tree.range_cursor(low_bytes.as_deref(), high_bytes.as_deref()), limit)
+                collect_pks(
+                    tree.range_cursor(low_bytes.as_deref(), high_bytes.as_deref()),
+                    limit,
+                )
             });
         }
         if !mem_has && disk_has {
@@ -1431,9 +1448,10 @@ impl IndexManager {
         }
 
         if mem_has && self.mem_complete.contains(&key) {
-            return self.indexes.get(&key).map(|tree| {
-                collect_pks(tree.gt_cursor(&encoded), limit)
-            });
+            return self
+                .indexes
+                .get(&key)
+                .map(|tree| collect_pks(tree.gt_cursor(&encoded), limit));
         }
 
         if mem_has && !disk_has {
@@ -1497,9 +1515,10 @@ impl IndexManager {
         }
 
         if mem_has && self.mem_complete.contains(&key) {
-            return self.indexes.get(&key).map(|tree| {
-                collect_pks(tree.lt_cursor(&encoded), limit)
-            });
+            return self
+                .indexes
+                .get(&key)
+                .map(|tree| collect_pks(tree.lt_cursor(&encoded), limit));
         }
 
         if mem_has && !disk_has {
@@ -1572,17 +1591,17 @@ impl IndexManager {
             out.extend(tree.lookup_limited(&encoded, limit));
         }
         if let Some(disk_idx) = self.disk_indexes.get(&key) {
-            if let Ok(pks) = disk_idx.lock().unwrap_or_else(|e| e.into_inner()).lookup_limited(&encoded, limit) {
+            if let Ok(pks) = disk_idx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lookup_limited(&encoded, limit)
+            {
                 out.extend(pks);
             }
         }
         if out.is_empty() {
             // Distinguish "index missing" from "no matches".
-            return if mem_has || disk_has {
-                Some(out)
-            } else {
-                None
-            };
+            return if mem_has || disk_has { Some(out) } else { None };
         }
         out.sort();
         out.dedup();
@@ -1620,10 +1639,16 @@ impl IndexManager {
             .map(|tree| tree.count(&encoded))
             .unwrap_or(0);
         if mem_cnt > 0 {
-            return self.lookup_eq_read(class, column, value).map(|p| p.len() as u64);
+            return self
+                .lookup_eq_read(class, column, value)
+                .map(|p| p.len() as u64);
         }
         self.disk_indexes.get(&key).and_then(|disk_idx| {
-            disk_idx.lock().unwrap_or_else(|e| e.into_inner()).count_value(&encoded).ok()
+            disk_idx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .count_value(&encoded)
+                .ok()
         })
     }
 
@@ -1647,9 +1672,10 @@ impl IndexManager {
         }
 
         if mem_has && self.mem_complete.contains(&key) {
-            return self.indexes.get(&key).map(|tree| {
-                tree.count_range(low_bytes.as_deref(), high_bytes.as_deref())
-            });
+            return self
+                .indexes
+                .get(&key)
+                .map(|tree| tree.count_range(low_bytes.as_deref(), high_bytes.as_deref()));
         }
 
         let mem_cnt = self
@@ -1726,7 +1752,8 @@ impl IndexManager {
         // Merge path: prefer whichever side has data. When both have data the
         // union count is unknown without pk materialization — use max() which
         // is exact when one side is empty and a safe lower bound otherwise.
-        let mut merged: std::collections::BTreeMap<Vec<u8>, u64> = std::collections::BTreeMap::new();
+        let mut merged: std::collections::BTreeMap<Vec<u8>, u64> =
+            std::collections::BTreeMap::new();
         let mut overflow = false;
         if let Some(tree) = self.indexes.get(&key) {
             tree.for_each_key_count(|k, n| {
@@ -1768,7 +1795,15 @@ impl IndexManager {
         let cb = class.as_bytes();
         let kb = column.as_bytes();
         let mut key = Vec::with_capacity(
-            INDEX_PREFIX.len() + 2 + cb.len() + 2 + kb.len() + 2 + value.len() + 2 + primary_key.len(),
+            INDEX_PREFIX.len()
+                + 2
+                + cb.len()
+                + 2
+                + kb.len()
+                + 2
+                + value.len()
+                + 2
+                + primary_key.len(),
         );
         key.extend_from_slice(INDEX_PREFIX);
         key.extend_from_slice(&(cb.len() as u16).to_le_bytes());
@@ -1814,7 +1849,9 @@ impl IndexManager {
                     let ordered = (i as u64) ^ (1u64 << 63);
                     let mut out = Vec::with_capacity(1 + 8);
                     out.push(Self::TAG_INT);
-                    out.extend_from_slice(&crate::index::disk::escape_bytes(&ordered.to_be_bytes()));
+                    out.extend_from_slice(&crate::index::disk::escape_bytes(
+                        &ordered.to_be_bytes(),
+                    ));
                     out
                 } else if let Some(f) = n.as_f64() {
                     // Order-preserving f64: positive → flip sign bit; negative → flip all bits.
@@ -1826,13 +1863,17 @@ impl IndexManager {
                     };
                     let mut out = Vec::with_capacity(1 + 8);
                     out.push(Self::TAG_FLOAT);
-                    out.extend_from_slice(&crate::index::disk::escape_bytes(&ordered.to_be_bytes()));
+                    out.extend_from_slice(&crate::index::disk::escape_bytes(
+                        &ordered.to_be_bytes(),
+                    ));
                     out
                 } else {
                     // Fallback: treat as string
                     let mut out = Vec::with_capacity(1 + n.to_string().len());
                     out.push(Self::TAG_STRING);
-                    out.extend_from_slice(&crate::index::disk::escape_bytes(n.to_string().as_bytes()));
+                    out.extend_from_slice(&crate::index::disk::escape_bytes(
+                        n.to_string().as_bytes(),
+                    ));
                     out
                 }
             }
@@ -1863,9 +1904,7 @@ impl IndexManager {
         let payload = crate::index::disk::unescape_bytes(&encoded[1..]);
         match tag {
             Self::TAG_NULL => serde_json::Value::Null,
-            Self::TAG_BOOL => {
-                serde_json::Value::Bool(payload.first() == Some(&0x02))
-            }
+            Self::TAG_BOOL => serde_json::Value::Bool(payload.first() == Some(&0x02)),
             Self::TAG_INT => {
                 if payload.len() == 8 {
                     let mut buf = [0u8; 8];
@@ -1897,15 +1936,11 @@ impl IndexManager {
             }
             Self::TAG_STRING => match std::str::from_utf8(&payload) {
                 Ok(s) => serde_json::Value::String(s.to_string()),
-                Err(_) => {
-                    serde_json::Value::String(String::from_utf8_lossy(&payload).into_owned())
-                }
+                Err(_) => serde_json::Value::String(String::from_utf8_lossy(&payload).into_owned()),
             },
             _ => match std::str::from_utf8(&payload) {
                 Ok(s) => serde_json::Value::String(s.to_string()),
-                Err(_) => {
-                    serde_json::Value::String(String::from_utf8_lossy(&payload).into_owned())
-                }
+                Err(_) => serde_json::Value::String(String::from_utf8_lossy(&payload).into_owned()),
             },
         }
     }
@@ -2071,7 +2106,9 @@ impl IndexManager {
             self.keep_in_memory(expected_total)
         } else {
             // Unknown total: prefer memory only when the index is still small.
-            self.keep_in_memory(self.indexes.get(&disk_key).map(|t| t.len()).unwrap_or(0) + entries.len())
+            self.keep_in_memory(
+                self.indexes.get(&disk_key).map(|t| t.len()).unwrap_or(0) + entries.len(),
+            )
         };
 
         // Disk-backed index: create on first batch, then insert incrementally.
@@ -2147,12 +2184,16 @@ impl IndexManager {
 
         let class_len = u16::from_le_bytes([*rest.get(off)?, *rest.get(off + 1)?]) as usize;
         off += 2;
-        let class = std::str::from_utf8(rest.get(off..off + class_len)?).ok()?.to_string();
+        let class = std::str::from_utf8(rest.get(off..off + class_len)?)
+            .ok()?
+            .to_string();
         off += class_len;
 
         let col_len = u16::from_le_bytes([*rest.get(off)?, *rest.get(off + 1)?]) as usize;
         off += 2;
-        let column = std::str::from_utf8(rest.get(off..off + col_len)?).ok()?.to_string();
+        let column = std::str::from_utf8(rest.get(off..off + col_len)?)
+            .ok()?
+            .to_string();
         off += col_len;
 
         let val_len = u16::from_le_bytes([*rest.get(off)?, *rest.get(off + 1)?]) as usize;
@@ -2269,8 +2310,7 @@ mod tests {
         let val = IndexManager::encode_value(&json!("a::b"));
         let pk = b"pk1";
         let key = IndexManager::make_index_key("Cls", "col", &val, pk);
-        let (class, column, decoded_val, decoded_pk) =
-            IndexManager::parse_index_key(&key).unwrap();
+        let (class, column, decoded_val, decoded_pk) = IndexManager::parse_index_key(&key).unwrap();
         assert_eq!(class, "Cls");
         assert_eq!(column, "col");
         assert_eq!(decoded_val, val);
@@ -2301,8 +2341,7 @@ mod tests {
         let val = IndexManager::encode_value(&json!("x"));
         let pk = b"pk1";
         let key = IndexManager::make_index_key("my__table", "col", &val, pk);
-        let (class, column, decoded_val, decoded_pk) =
-            IndexManager::parse_index_key(&key).unwrap();
+        let (class, column, decoded_val, decoded_pk) = IndexManager::parse_index_key(&key).unwrap();
         assert_eq!(class, "my__table");
         assert_eq!(column, "col");
         assert_eq!(decoded_val, val);
@@ -2445,10 +2484,7 @@ mod tests {
         let encoded_200 = IndexManager::encode_value(&json!(200));
         let key1 = IndexManager::make_index_key("Product", "price", &encoded_100, b"pk1");
         let key2 = IndexManager::make_index_key("Product", "price", &encoded_200, b"pk2");
-        let entries = vec![
-            (key1, Vec::new()),
-            (key2, Vec::new()),
-        ];
+        let entries = vec![(key1, Vec::new()), (key2, Vec::new())];
         mgr.rebuild_from_entries(&entries);
 
         // Disk index should be recreated
@@ -2491,7 +2527,8 @@ mod tests {
                 (val, format!("pk_{}", i).into_bytes())
             })
             .collect();
-        mgr.bulk_load_index("BioAssay", "assay_type", &entries).unwrap();
+        mgr.bulk_load_index("BioAssay", "assay_type", &entries)
+            .unwrap();
 
         // lookup_eq should return all matching pks
         let pks_b = mgr
@@ -2541,7 +2578,8 @@ mod tests {
                 (val, format!("pk_{}", i).into_bytes())
             })
             .collect();
-        mgr.bulk_load_index("BioAssay", "assay_type", &entries).unwrap();
+        mgr.bulk_load_index("BioAssay", "assay_type", &entries)
+            .unwrap();
 
         let key = ("BioAssay".to_string(), "assay_type".to_string());
         assert!(
@@ -2631,7 +2669,10 @@ mod tests {
         let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..200u32)
             .map(|i| {
                 let val = format!("long_value_{:040}_pad_{:06}", i % 50, i).into_bytes();
-                (val, format!("pk_{i:06}_padding_to_make_entry_large").into_bytes())
+                (
+                    val,
+                    format!("pk_{i:06}_padding_to_make_entry_large").into_bytes(),
+                )
             })
             .collect();
 
@@ -2692,7 +2733,10 @@ mod tests {
 
         let key = ("T".to_string(), "v".to_string());
         assert!(!mgr.mem_complete.contains(&key));
-        assert!(mgr.get_index("T", "v").is_none(), "must not keep memory tree");
+        assert!(
+            mgr.get_index("T", "v").is_none(),
+            "must not keep memory tree"
+        );
 
         let pks = mgr.lookup_eq("T", "v", &json!(1)).unwrap();
         assert_eq!(pks.len(), 10);
@@ -2717,7 +2761,10 @@ mod tests {
             let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..100)
                 .map(|i| {
                     let name = if i < 50 { "aspirin" } else { "ibuprofen" };
-                    (IndexManager::encode_value(&json!(name)), format!("drug_{}", i).into_bytes())
+                    (
+                        IndexManager::encode_value(&json!(name)),
+                        format!("drug_{}", i).into_bytes(),
+                    )
                 })
                 .collect();
             mgr.bulk_load_index("Drug", "drug_name", &entries).unwrap();
@@ -2905,9 +2952,7 @@ mod tests {
             assert_eq!(pks.len(), 50);
 
             // GT 150 should return 49 items (151..199)
-            let pks = mgr
-                .lookup_gt("Item", "score", &json!(150))
-                .unwrap();
+            let pks = mgr.lookup_gt("Item", "score", &json!(150)).unwrap();
             assert_eq!(pks.len(), 49);
         }
     }
@@ -2948,7 +2993,8 @@ mod tests {
         }
         // Drop mem_complete so lookups take the mem+disk merge path
         // (the live situation after restart / open_disk_indexes / new writes).
-        mgr.mem_complete.remove(&("Compound".to_string(), "id".to_string()));
+        mgr.mem_complete
+            .remove(&("Compound".to_string(), "id".to_string()));
 
         // Gte-style range: value order must be CHEMBL100, CHEMBL200, CHEMBL300
         let pks = mgr
@@ -2971,7 +3017,11 @@ mod tests {
 
         // Gt-style lookup must agree on order too.
         let pks = mgr
-            .lookup_gt_read("Compound", "id", &serde_json::Value::String("CHEMBL100".into()))
+            .lookup_gt_read(
+                "Compound",
+                "id",
+                &serde_json::Value::String("CHEMBL100".into()),
+            )
             .expect("gt should hit");
         let got: Vec<String> = pks
             .iter()

@@ -987,7 +987,10 @@ fn handle_meta_command(cmd: &str, stream: &TcpStream) {
 }
 
 fn print_banner(addr: &str) {
-    println!("OntoDB CLI v{} | Copyright (c) 2024-2026 Guo Jianzhu (郭建筑)", env!("CARGO_PKG_VERSION"));
+    println!(
+        "OntoDB CLI v{} | Copyright (c) 2024-2026 Guo Jianzhu (郭建筑)",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("Connected to {}", addr);
     println!();
     println!("Type SQL queries ending with ';' to execute.");
@@ -1171,7 +1174,8 @@ mod tests {
     #[test]
     fn test_split_script_comments_and_escaped_quotes() {
         // `;` inside comments is ignored; '' escaped quotes stay inside literals.
-        let stmts = split_script("-- comment; with semicolon\nSELECT 'it''s; ok'; # hash; c\nSELECT 2");
+        let stmts =
+            split_script("-- comment; with semicolon\nSELECT 'it''s; ok'; # hash; c\nSELECT 2");
         assert_eq!(stmts.len(), 2);
         assert!(stmts[0].contains("it''s; ok"), "got: {:?}", stmts[0]);
         assert_eq!(stmts[1], "SELECT 2");

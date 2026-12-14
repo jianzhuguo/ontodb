@@ -50,7 +50,12 @@ pub struct CacheEntry {
 
 impl CacheEntry {
     fn not_loaded() -> Self {
-        Self { status: CacheStatus::NotLoaded, edge_count: 0, memory_bytes: 0, loaded_at_secs: 0 }
+        Self {
+            status: CacheStatus::NotLoaded,
+            edge_count: 0,
+            memory_bytes: 0,
+            loaded_at_secs: 0,
+        }
     }
 }
 
@@ -161,7 +166,11 @@ pub struct GraphStore {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EdgeChange {
     /// An edge was added.
-    Added { source: String, target: String, edge_id: String },
+    Added {
+        source: String,
+        target: String,
+        edge_id: String,
+    },
     /// An edge was removed.
     Removed { edge_id: String },
 }
@@ -355,7 +364,8 @@ impl GraphStore {
         }
 
         // ── Build all indexes locally (no locks) ──
-        let mut local_vertices: HashMap<String, Vertex> = HashMap::with_capacity(vertices_vec.len());
+        let mut local_vertices: HashMap<String, Vertex> =
+            HashMap::with_capacity(vertices_vec.len());
         let mut local_label_index: HashMap<String, HashSet<String>> = HashMap::new();
         let mut local_id_to_idx: HashMap<String, u32> = HashMap::new();
         let mut local_idx_to_id: Vec<String> = Vec::new();
@@ -369,7 +379,10 @@ impl GraphStore {
 
             // Integer index
             let idx: u32 = local_idx_to_id.len().try_into().unwrap_or_else(|_| {
-                tracing::error!("Vertex index overflow: {} vertices exceed u32::MAX", local_idx_to_id.len());
+                tracing::error!(
+                    "Vertex index overflow: {} vertices exceed u32::MAX",
+                    local_idx_to_id.len()
+                );
                 u32::MAX
             });
             local_id_to_idx.insert(id.clone(), idx);
@@ -379,7 +392,10 @@ impl GraphStore {
 
             // Label index
             for label in &labels {
-                local_label_index.entry(label.clone()).or_default().insert(id.clone());
+                local_label_index
+                    .entry(label.clone())
+                    .or_default()
+                    .insert(id.clone());
             }
 
             local_vertices.insert(id, vertex);
@@ -388,7 +404,8 @@ impl GraphStore {
         // Build edge data and adjacency lists
         let mut local_edges: HashMap<String, Edge> = HashMap::with_capacity(edges_vec.len());
         let mut local_edge_label_index: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut local_edge_prop_index: HashMap<String, HashMap<String, HashSet<String>>> = HashMap::new();
+        let mut local_edge_prop_index: HashMap<String, HashMap<String, HashSet<String>>> =
+            HashMap::new();
 
         for edge in edges_vec {
             let edge_id = edge.id.clone();
@@ -417,10 +434,9 @@ impl GraphStore {
             }
 
             // Adjacency lists
-            if let (Some(&from_idx), Some(&to_idx)) = (
-                local_id_to_idx.get(&from_id),
-                local_id_to_idx.get(&to_id),
-            ) {
+            if let (Some(&from_idx), Some(&to_idx)) =
+                (local_id_to_idx.get(&from_id), local_id_to_idx.get(&to_id))
+            {
                 let fi = from_idx as usize;
                 let ti = to_idx as usize;
                 if fi < local_adj_out.len() {
@@ -735,7 +751,8 @@ impl GraphStore {
             {
                 let mut adj_in = self.adj_in.write();
                 for (neighbor_id, edge_id) in &outgoing_neighbor_ids {
-                    if let Some(nbr_idx) = self.id_to_idx.read().get(neighbor_id.as_str()).copied() {
+                    if let Some(nbr_idx) = self.id_to_idx.read().get(neighbor_id.as_str()).copied()
+                    {
                         if let Some(list) = adj_in.get_mut(nbr_idx as usize) {
                             list.retain(|(_, eid)| eid != edge_id);
                         }
@@ -745,7 +762,8 @@ impl GraphStore {
             {
                 let mut adj_out = self.adj_out.write();
                 for (neighbor_id, edge_id) in &incoming_neighbor_ids {
-                    if let Some(nbr_idx) = self.id_to_idx.read().get(neighbor_id.as_str()).copied() {
+                    if let Some(nbr_idx) = self.id_to_idx.read().get(neighbor_id.as_str()).copied()
+                    {
                         if let Some(list) = adj_out.get_mut(nbr_idx as usize) {
                             list.retain(|(_, eid)| eid != edge_id);
                         }
@@ -1343,7 +1361,10 @@ impl GraphStore {
                             n
                         }
                     };
-                    neighbors.into_iter().map(|(nbr, _)| nbr).collect::<Vec<_>>()
+                    neighbors
+                        .into_iter()
+                        .map(|(nbr, _)| nbr)
+                        .collect::<Vec<_>>()
                 })
                 .collect();
 
@@ -1372,7 +1393,12 @@ impl GraphStore {
     }
 
     /// Parallel BFS that returns all visited nodes (including start).
-    pub fn bfs_parallel_all(&self, start_idx: u32, max_depth: usize, direction: Direction) -> Vec<u32> {
+    pub fn bfs_parallel_all(
+        &self,
+        start_idx: u32,
+        max_depth: usize,
+        direction: Direction,
+    ) -> Vec<u32> {
         let mut result = vec![start_idx];
         result.extend(self.bfs_parallel(start_idx, max_depth, direction));
         result
@@ -1673,7 +1699,8 @@ impl GraphStore {
     /// Check if a relationship type is loaded and ready to use.
     pub fn is_relation_loaded(&self, relation_type: &str) -> bool {
         let relation_type = normalize_relation_label(relation_type);
-        self.cache_state.read()
+        self.cache_state
+            .read()
             .get(&relation_type)
             .map(|e| e.status == CacheStatus::Loaded)
             .unwrap_or(false)
@@ -1697,7 +1724,9 @@ impl GraphStore {
         self.partial_loaded.write().remove(&relation_type);
 
         // Record invalidation timestamp for debounce
-        self.last_invalidation.write().insert(relation_type.clone(), now);
+        self.last_invalidation
+            .write()
+            .insert(relation_type.clone(), now);
 
         // Track statistics
         self.cache_stats.write().invalidations += 1;
@@ -1712,7 +1741,8 @@ impl GraphStore {
             .unwrap_or_default()
             .as_secs();
 
-        self.last_invalidation.read()
+        self.last_invalidation
+            .read()
             .get(&relation_type)
             .map(|&last| now.saturating_sub(last) < INVALIDATION_COOLDOWN_SECS)
             .unwrap_or(false)
@@ -1721,7 +1751,8 @@ impl GraphStore {
     /// Get cache status for a relationship type.
     pub fn cache_status(&self, relation_type: &str) -> CacheEntry {
         let relation_type = normalize_relation_label(relation_type);
-        self.cache_state.read()
+        self.cache_state
+            .read()
             .get(&relation_type)
             .cloned()
             .unwrap_or_else(CacheEntry::not_loaded)
@@ -1765,10 +1796,22 @@ impl GraphStore {
         let mut relations = serde_json::Map::new();
         for (name, entry) in &entries {
             let mut rel_info = serde_json::Map::new();
-            rel_info.insert("status".to_string(), serde_json::json!(format!("{:?}", entry.status)));
-            rel_info.insert("edge_count".to_string(), serde_json::json!(entry.edge_count));
-            rel_info.insert("memory_bytes".to_string(), serde_json::json!(entry.memory_bytes));
-            rel_info.insert("loaded_at_secs".to_string(), serde_json::json!(entry.loaded_at_secs));
+            rel_info.insert(
+                "status".to_string(),
+                serde_json::json!(format!("{:?}", entry.status)),
+            );
+            rel_info.insert(
+                "edge_count".to_string(),
+                serde_json::json!(entry.edge_count),
+            );
+            rel_info.insert(
+                "memory_bytes".to_string(),
+                serde_json::json!(entry.memory_bytes),
+            );
+            rel_info.insert(
+                "loaded_at_secs".to_string(),
+                serde_json::json!(entry.loaded_at_secs),
+            );
             relations.insert(name.clone(), serde_json::Value::Object(rel_info));
         }
 
@@ -1795,7 +1838,8 @@ impl GraphStore {
     fn get_loading_lock(&self, relation_type: &str) -> Arc<parking_lot::Mutex<()>> {
         let relation_type = normalize_relation_label(relation_type);
         let mut locks = self.loading_locks.lock();
-        locks.entry(relation_type)
+        locks
+            .entry(relation_type)
             .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
             .clone()
     }
@@ -1811,7 +1855,9 @@ impl GraphStore {
     /// 5. Marks status as Loaded (or Failed on error/timeout/OOM)
     pub fn load_relation_from_lsm(&self, relation_type: &str) -> Result<usize, GraphError> {
         let relation_type = normalize_relation_label(relation_type);
-        let engine = self.engine.as_ref()
+        let engine = self
+            .engine
+            .as_ref()
             .ok_or_else(|| GraphError::StorageError("No LSM engine configured".to_string()))?;
 
         let lock = self.get_loading_lock(&relation_type);
@@ -1841,10 +1887,13 @@ impl GraphStore {
         // Mark as loading
         {
             let mut state = self.cache_state.write();
-            state.insert(relation_type.clone(), CacheEntry {
-                status: CacheStatus::Loading,
-                ..CacheEntry::not_loaded()
-            });
+            state.insert(
+                relation_type.clone(),
+                CacheEntry {
+                    status: CacheStatus::Loading,
+                    ..CacheEntry::not_loaded()
+                },
+            );
         }
 
         // Execute load with timeout protection. Relation rows live in the
@@ -1907,68 +1956,70 @@ impl GraphStore {
                 break;
             }
             let last_key = entries.last().expect("non-empty page").0.clone();
-        for (_key, value) in &entries {
-            // Timeout check
-            if load_start.elapsed().as_secs() >= LOAD_TIMEOUT_SECS {
-                return Err(GraphError::StorageError(format!(
-                    "Loading relation '{}' timed out after {}s (loaded {} edges so far)",
-                    label, LOAD_TIMEOUT_SECS, edge_count
-                )));
-            }
-
-            // Memory check (rough estimate: ~200 bytes per edge)
-            let estimated_memory = edge_count * 200;
-            if estimated_memory >= self.limits.max_cache_memory_bytes {
-                return Err(GraphError::StorageError(format!(
-                    "Loading relation '{}' would exceed memory limit ({} edges, ~{}MB)",
-                    label, edge_count, estimated_memory / (1024 * 1024)
-                )));
-            }
-
-            // Parse the relationship document
-            if let Some(doc) = parse_relation_doc(value) {
-                let source = doc.get("source").and_then(|v| v.as_str()).unwrap_or("");
-                let target = doc.get("target").and_then(|v| v.as_str()).unwrap_or("");
-
-                if source.is_empty() || target.is_empty() {
-                    skipped += 1;
-                    continue;
+            for (_key, value) in &entries {
+                // Timeout check
+                if load_start.elapsed().as_secs() >= LOAD_TIMEOUT_SECS {
+                    return Err(GraphError::StorageError(format!(
+                        "Loading relation '{}' timed out after {}s (loaded {} edges so far)",
+                        label, LOAD_TIMEOUT_SECS, edge_count
+                    )));
                 }
 
-                // Ensure source and target vertices exist
-                if self.get_vertex(source).is_none() {
-                    let labels = extract_labels_from_id(source);
-                    let _ = self.add_vertex(Vertex::new(source, labels));
-                }
-                if self.get_vertex(target).is_none() {
-                    let labels = extract_labels_from_id(target);
-                    let _ = self.add_vertex(Vertex::new(target, labels));
+                // Memory check (rough estimate: ~200 bytes per edge)
+                let estimated_memory = edge_count * 200;
+                if estimated_memory >= self.limits.max_cache_memory_bytes {
+                    return Err(GraphError::StorageError(format!(
+                        "Loading relation '{}' would exceed memory limit ({} edges, ~{}MB)",
+                        label,
+                        edge_count,
+                        estimated_memory / (1024 * 1024)
+                    )));
                 }
 
-                // Create edge (label is always the bare form, e.g. `treats`)
-                let edge_id = format!("{}->{}::{}", source, target, label);
-                let edge = Edge::new(&edge_id, source, target, &label);
-                if self.add_edge(edge).is_ok() {
-                    edge_count += 1;
-                    batch_count += 1;
+                // Parse the relationship document
+                if let Some(doc) = parse_relation_doc(value) {
+                    let source = doc.get("source").and_then(|v| v.as_str()).unwrap_or("");
+                    let target = doc.get("target").and_then(|v| v.as_str()).unwrap_or("");
 
-                    // Yield every LOAD_BATCH_SIZE edges to avoid memory spikes
-                    if batch_count >= LOAD_BATCH_SIZE {
-                        batch_count = 0;
-                        // Brief yield point - in production this would be async yield
-                        tracing::debug!(
-                            relation = label,
-                            loaded_so_far = edge_count,
-                            "Loaded batch"
-                        );
+                    if source.is_empty() || target.is_empty() {
+                        skipped += 1;
+                        continue;
+                    }
+
+                    // Ensure source and target vertices exist
+                    if self.get_vertex(source).is_none() {
+                        let labels = extract_labels_from_id(source);
+                        let _ = self.add_vertex(Vertex::new(source, labels));
+                    }
+                    if self.get_vertex(target).is_none() {
+                        let labels = extract_labels_from_id(target);
+                        let _ = self.add_vertex(Vertex::new(target, labels));
+                    }
+
+                    // Create edge (label is always the bare form, e.g. `treats`)
+                    let edge_id = format!("{}->{}::{}", source, target, label);
+                    let edge = Edge::new(&edge_id, source, target, &label);
+                    if self.add_edge(edge).is_ok() {
+                        edge_count += 1;
+                        batch_count += 1;
+
+                        // Yield every LOAD_BATCH_SIZE edges to avoid memory spikes
+                        if batch_count >= LOAD_BATCH_SIZE {
+                            batch_count = 0;
+                            // Brief yield point - in production this would be async yield
+                            tracing::debug!(
+                                relation = label,
+                                loaded_so_far = edge_count,
+                                "Loaded batch"
+                            );
+                        }
                     }
                 }
             }
-        }
-        if entries.len() < PAGE {
-            break;
-        }
-        after = Some(last_key);
+            if entries.len() < PAGE {
+                break;
+            }
+            after = Some(last_key);
         }
 
         Ok((edge_count, skipped))
@@ -2105,12 +2156,15 @@ impl GraphStore {
             .as_secs();
 
         let mut state = self.cache_state.write();
-        state.insert(relation_type.to_string(), CacheEntry {
-            status: CacheStatus::Loaded,
-            edge_count,
-            memory_bytes: edge_count * 200,
-            loaded_at_secs: now,
-        });
+        state.insert(
+            relation_type.to_string(),
+            CacheEntry {
+                status: CacheStatus::Loaded,
+                edge_count,
+                memory_bytes: edge_count * 200,
+                loaded_at_secs: now,
+            },
+        );
         // Full load supersedes any partial per-vertex tracking.
         self.partial_loaded.write().remove(&relation_type);
 
@@ -2122,10 +2176,13 @@ impl GraphStore {
     pub fn mark_failed(&self, relation_type: &str) {
         let relation_type = normalize_relation_label(relation_type);
         let mut state = self.cache_state.write();
-        state.insert(relation_type.to_string(), CacheEntry {
-            status: CacheStatus::Failed,
-            ..CacheEntry::not_loaded()
-        });
+        state.insert(
+            relation_type.to_string(),
+            CacheEntry {
+                status: CacheStatus::Failed,
+                ..CacheEntry::not_loaded()
+            },
+        );
 
         // Track statistics
         self.cache_stats.write().load_failures += 1;
@@ -2134,7 +2191,9 @@ impl GraphStore {
     /// Clear all loaded edges for a relationship type.
     pub fn unload_relation(&self, relation_type: &str) {
         let relation_type = normalize_relation_label(relation_type);
-        let edge_ids: Vec<String> = self.edges.read()
+        let edge_ids: Vec<String> = self
+            .edges
+            .read()
             .iter()
             .filter(|(_, e)| e.label == relation_type)
             .map(|(id, _)| id.clone())
@@ -2172,7 +2231,10 @@ impl GraphStore {
         let evict_name = oldest.map(|(name, _)| name.clone())?;
         drop(state);
 
-        tracing::info!(relation = evict_name.as_str(), "LRU evicting relation from graph cache");
+        tracing::info!(
+            relation = evict_name.as_str(),
+            "LRU evicting relation from graph cache"
+        );
         self.unload_relation(&evict_name);
         Some(evict_name)
     }
@@ -2180,7 +2242,8 @@ impl GraphStore {
     /// Check if total cache memory exceeds the limit and evict if needed.
     pub fn enforce_memory_limit(&self) {
         let state = self.cache_state.read();
-        let total_memory: usize = state.values()
+        let total_memory: usize = state
+            .values()
             .filter(|e| e.status == CacheStatus::Loaded)
             .map(|e| e.memory_bytes)
             .sum();
@@ -2224,9 +2287,7 @@ impl GraphStore {
     pub fn record_edge_change(&self, relation_type: &str, change: EdgeChange) {
         let relation_type = normalize_relation_label(relation_type);
         let mut changes = self.pending_changes.write();
-        changes.entry(relation_type)
-            .or_default()
-            .push(change);
+        changes.entry(relation_type).or_default().push(change);
     }
 
     /// Apply pending changes incrementally instead of full reload.
@@ -2245,7 +2306,11 @@ impl GraphStore {
         let mut applied = 0;
         for change in &changes {
             match change {
-                EdgeChange::Added { source, target, edge_id } => {
+                EdgeChange::Added {
+                    source,
+                    target,
+                    edge_id,
+                } => {
                     // Ensure vertices exist
                     if self.get_vertex(source).is_none() {
                         let labels = extract_labels_from_id(source);
@@ -2273,7 +2338,10 @@ impl GraphStore {
         if applied > 0 {
             let mut state = self.cache_state.write();
             if let Some(entry) = state.get_mut(&relation_type) {
-                entry.edge_count = self.edges.read().values()
+                entry.edge_count = self
+                    .edges
+                    .read()
+                    .values()
                     .filter(|e| e.label == relation_type)
                     .count();
                 entry.memory_bytes = entry.edge_count * 200;
@@ -2292,7 +2360,8 @@ impl GraphStore {
     /// Check if there are pending changes for a relation type.
     pub fn has_pending_changes(&self, relation_type: &str) -> bool {
         let relation_type = normalize_relation_label(relation_type);
-        self.pending_changes.read()
+        self.pending_changes
+            .read()
             .get(&relation_type)
             .map(|changes| !changes.is_empty())
             .unwrap_or(false)
@@ -2301,7 +2370,8 @@ impl GraphStore {
     /// Get the number of pending changes for a relation type.
     pub fn pending_changes_count(&self, relation_type: &str) -> usize {
         let relation_type = normalize_relation_label(relation_type);
-        self.pending_changes.read()
+        self.pending_changes
+            .read()
             .get(&relation_type)
             .map(|changes| changes.len())
             .unwrap_or(0)
@@ -2341,12 +2411,12 @@ pub fn relation_table_name(relation_type: &str) -> String {
 
 /// Parse a relationship document from LSM bytes.
 /// Tries binary BinaryRow format first, falls back to JSON.
-fn parse_relation_doc(bytes: &[u8]) -> Option<std::collections::HashMap<String, serde_json::Value>> {
+fn parse_relation_doc(
+    bytes: &[u8],
+) -> Option<std::collections::HashMap<String, serde_json::Value>> {
     // Try binary format first
     if let Some(row) = onto_core::binary_row::BinaryRow::parse(bytes) {
-        return row.to_map().map(|m| {
-            m.into_iter().collect()
-        });
+        return row.to_map().map(|m| m.into_iter().collect());
     }
     // Fall back to JSON
     serde_json::from_slice(bytes).ok()
@@ -2462,15 +2532,11 @@ mod tests {
         store.add_vertex(Vertex::new("a", vec![])).unwrap();
         store.add_vertex(Vertex::new("b", vec![])).unwrap();
         store.add_vertex(Vertex::new("c", vec![])).unwrap();
-        store
-            .add_edge(Edge::new("e1", "a", "b", "KNOWS"))
-            .unwrap();
+        store.add_edge(Edge::new("e1", "a", "b", "KNOWS")).unwrap();
         store
             .add_edge(Edge::new("e2", "a", "c", "WORKS_AT"))
             .unwrap();
-        store
-            .add_edge(Edge::new("e3", "c", "a", "KNOWS"))
-            .unwrap();
+        store.add_edge(Edge::new("e3", "c", "a", "KNOWS")).unwrap();
 
         let out_knows = store.get_out_neighbor_ids_by_label("a", "KNOWS");
         assert_eq!(out_knows, vec!["b".to_string()]);
@@ -2482,9 +2548,7 @@ mod tests {
         assert_eq!(in_knows, vec!["c".to_string()]);
 
         // Unknown label / vertex → empty, no panic
-        assert!(store
-            .get_out_neighbor_ids_by_label("a", "NOPE")
-            .is_empty());
+        assert!(store.get_out_neighbor_ids_by_label("a", "NOPE").is_empty());
         assert!(store
             .get_out_neighbor_ids_by_label("missing", "KNOWS")
             .is_empty());
@@ -2713,7 +2777,10 @@ mod tests {
     fn test_normalize_relation_label_accepts_both_forms() {
         assert_eq!(normalize_relation_label("treats"), "treats");
         assert_eq!(normalize_relation_label("sembio.treats"), "treats");
-        assert_eq!(normalize_relation_label("other.associated_with"), "associated_with");
+        assert_eq!(
+            normalize_relation_label("other.associated_with"),
+            "associated_with"
+        );
         assert_eq!(relation_table_name("treats"), "sembio.treats");
         assert_eq!(relation_table_name("sembio.treats"), "sembio.treats");
     }
@@ -2747,8 +2814,14 @@ mod tests {
 
         assert_eq!(store.get_edge_ids_by_label("treats").len(), 1);
         assert_eq!(store.get_edge_ids_by_label("sembio.treats").len(), 1);
-        assert_eq!(store.get_out_neighbor_ids_by_label("a", "treats"), vec!["b"]);
-        assert_eq!(store.get_out_neighbor_ids_by_label("a", "sembio.treats"), vec!["b"]);
+        assert_eq!(
+            store.get_out_neighbor_ids_by_label("a", "treats"),
+            vec!["b"]
+        );
+        assert_eq!(
+            store.get_out_neighbor_ids_by_label("a", "sembio.treats"),
+            vec!["b"]
+        );
     }
 
     // ── Persistence Tests ──
@@ -2903,15 +2976,21 @@ mod tests {
     fn test_invalidate_relation() {
         let store = GraphStore::new();
         // Manually set to loaded via cache_state
-        store.cache_state.write().insert("treats".to_string(), CacheEntry {
-            status: CacheStatus::Loaded,
-            edge_count: 100,
-            ..CacheEntry::not_loaded()
-        });
+        store.cache_state.write().insert(
+            "treats".to_string(),
+            CacheEntry {
+                status: CacheStatus::Loaded,
+                edge_count: 100,
+                ..CacheEntry::not_loaded()
+            },
+        );
         assert!(store.is_relation_loaded("treats"));
         store.invalidate_relation("treats");
         assert!(!store.is_relation_loaded("treats"));
-        assert_eq!(store.cache_status("treats").status, CacheStatus::Invalidated);
+        assert_eq!(
+            store.cache_status("treats").status,
+            CacheStatus::Invalidated
+        );
     }
 
     #[test]
@@ -2971,7 +3050,10 @@ mod tests {
 
         // Loaded → Invalidated
         store.invalidate_relation("treats");
-        assert_eq!(store.cache_status("treats").status, CacheStatus::Invalidated);
+        assert_eq!(
+            store.cache_status("treats").status,
+            CacheStatus::Invalidated
+        );
 
         // Invalidated → Loaded (re-load)
         store.mark_loaded("treats", 200);

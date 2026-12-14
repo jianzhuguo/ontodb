@@ -500,10 +500,8 @@ impl HnswIndex {
 
         // ---- Pass 3: enforce bidirectionality on every layer ----
         {
-            let mut lists: Vec<Vec<Vec<u32>>> = survivors
-                .iter()
-                .map(|nd| nd.neighbors.clone())
-                .collect();
+            let mut lists: Vec<Vec<Vec<u32>>> =
+                survivors.iter().map(|nd| nd.neighbors.clone()).collect();
 
             let mut pending: Vec<(usize, usize, u32)> = Vec::new();
             for (a, layers) in lists.iter().enumerate() {
@@ -541,8 +539,9 @@ impl HnswIndex {
         }
 
         // ---- Pass 4: entry_point + max_layer ----
-        let mut new_ep: Option<usize> =
-            self.entry_point.and_then(|ep| remap.get(ep).copied().flatten());
+        let mut new_ep: Option<usize> = self
+            .entry_point
+            .and_then(|ep| remap.get(ep).copied().flatten());
         let mut new_max = 0usize;
         for nd in survivors.iter() {
             let lvl = nd.neighbors.len().saturating_sub(1);
@@ -1032,7 +1031,12 @@ impl HnswIndex {
         }
         let mut with_dist: Vec<(usize, f32)> = candidates
             .iter()
-            .map(|&i| (i, query.distance_to(&self.nodes[i].data, self.config.metric)))
+            .map(|&i| {
+                (
+                    i,
+                    query.distance_to(&self.nodes[i].data, self.config.metric),
+                )
+            })
             .collect();
         with_dist.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
 
@@ -1048,7 +1052,9 @@ impl HnswIndex {
                 continue;
             }
             let diverse = selected.iter().all(|&s| {
-                let d_er = self.nodes[i].data.distance_to(&self.nodes[s].data, self.config.metric);
+                let d_er = self.nodes[i]
+                    .data
+                    .distance_to(&self.nodes[s].data, self.config.metric);
                 dist_q <= d_er
             });
             if diverse {
@@ -1317,11 +1323,26 @@ mod tests {
             .with_ef_construction(32)
             .with_ef_search(16);
         let mut index = HnswIndex::new(config);
-        index.insert(VectorEntry { id: b"L0".to_vec(), vector: vec![0.0, 1.0] });
-        index.insert(VectorEntry { id: b"L1".to_vec(), vector: vec![0.05, 0.95] });
-        index.insert(VectorEntry { id: b"BR".to_vec(), vector: vec![0.5, 0.5] });
-        index.insert(VectorEntry { id: b"R0".to_vec(), vector: vec![1.0, 0.0] });
-        index.insert(VectorEntry { id: b"R1".to_vec(), vector: vec![0.95, 0.05] });
+        index.insert(VectorEntry {
+            id: b"L0".to_vec(),
+            vector: vec![0.0, 1.0],
+        });
+        index.insert(VectorEntry {
+            id: b"L1".to_vec(),
+            vector: vec![0.05, 0.95],
+        });
+        index.insert(VectorEntry {
+            id: b"BR".to_vec(),
+            vector: vec![0.5, 0.5],
+        });
+        index.insert(VectorEntry {
+            id: b"R0".to_vec(),
+            vector: vec![1.0, 0.0],
+        });
+        index.insert(VectorEntry {
+            id: b"R1".to_vec(),
+            vector: vec![0.95, 0.05],
+        });
 
         let mut keep = index.id_set();
         keep.remove(b"BR".to_vec().as_slice());
@@ -1399,10 +1420,22 @@ mod tests {
 
         // id "dup" gets inserted three times with three different vectors
         // (simulating fp v0 -> v1 -> v2 updates). "other" is a normal node.
-        index.insert(VectorEntry { id: b"dup".to_vec(), vector: vec![0.0, 1.0] }); // v0 stale
-        index.insert(VectorEntry { id: b"other".to_vec(), vector: vec![1.0, 0.0] });
-        index.insert(VectorEntry { id: b"dup".to_vec(), vector: vec![0.3, 0.7] }); // v1 stale
-        index.insert(VectorEntry { id: b"dup".to_vec(), vector: vec![0.6, 0.4] }); // v2 live
+        index.insert(VectorEntry {
+            id: b"dup".to_vec(),
+            vector: vec![0.0, 1.0],
+        }); // v0 stale
+        index.insert(VectorEntry {
+            id: b"other".to_vec(),
+            vector: vec![1.0, 0.0],
+        });
+        index.insert(VectorEntry {
+            id: b"dup".to_vec(),
+            vector: vec![0.3, 0.7],
+        }); // v1 stale
+        index.insert(VectorEntry {
+            id: b"dup".to_vec(),
+            vector: vec![0.6, 0.4],
+        }); // v2 live
         assert_eq!(index.len(), 4, "three dup nodes + one other");
 
         let mut keep: HashSet<Vec<u8>> = HashSet::new();
@@ -1426,8 +1459,14 @@ mod tests {
         // Without `prefer`, the LAST insert wins (v2 anyway here) — but if we
         // point prefer at v0, the first node must win instead.
         let mut index2 = make_index(&["x"]);
-        index2.insert(VectorEntry { id: b"dup".to_vec(), vector: vec![0.0, 1.0] });
-        index2.insert(VectorEntry { id: b"dup".to_vec(), vector: vec![0.6, 0.4] });
+        index2.insert(VectorEntry {
+            id: b"dup".to_vec(),
+            vector: vec![0.0, 1.0],
+        });
+        index2.insert(VectorEntry {
+            id: b"dup".to_vec(),
+            vector: vec![0.6, 0.4],
+        });
         let mut keep2: HashSet<Vec<u8>> = HashSet::new();
         keep2.insert(b"dup".to_vec());
         keep2.insert(b"x".to_vec());
@@ -1437,6 +1476,10 @@ mod tests {
         assert_eq!(removed2, 1);
         let s2: Vec<&HnswNode> = index2.nodes.iter().filter(|n| n.id == b"dup").collect();
         assert_eq!(s2.len(), 1);
-        assert_eq!(*s2[0].data, VecData::from_f32(&[0.0, 1.0]), "prefer wins over last-insert");
+        assert_eq!(
+            *s2[0].data,
+            VecData::from_f32(&[0.0, 1.0]),
+            "prefer wins over last-insert"
+        );
     }
 }

@@ -7,10 +7,10 @@
 //! - Triple pattern matching
 //! - Inference explanation and provenance
 
+use crate::model::{Edge, PropValue, Vertex};
+use crate::store::GraphStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use crate::store::GraphStore;
-use crate::model::{Edge, Vertex, PropValue};
 
 /// A triple (subject, predicate, object).
 #[derive(Debug, Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
@@ -334,7 +334,8 @@ impl Reasoner {
 
     /// Get all active rules.
     pub fn active_rules(&self) -> Vec<&Rule> {
-        self.rules.iter()
+        self.rules
+            .iter()
             .chain(self.custom_rules.iter())
             .filter(|r| r.enabled)
             .collect()
@@ -432,7 +433,8 @@ impl Reasoner {
         }
 
         // Generate conclusions
-        valid_bindings.into_iter()
+        valid_bindings
+            .into_iter()
             .filter_map(|binding| {
                 let conclusion = self.expand_pattern(&rule.conclusion, &binding);
                 let triple = self.pattern_to_triple(&conclusion)?;
@@ -544,7 +546,9 @@ impl Reasoner {
     fn is_known(&self, store: &GraphStore, triple: &Triple) -> bool {
         // Check edges
         let edges = store.get_out_edges(&triple.subject);
-        edges.iter().any(|e| e.label == triple.predicate && e.to == triple.object)
+        edges
+            .iter()
+            .any(|e| e.label == triple.predicate && e.to == triple.object)
     }
 
     /// Add a triple to the graph store.
@@ -558,8 +562,16 @@ impl Reasoner {
         }
 
         // Add edge
-        let edge_id = format!("{}->{}::{}", triple.subject, triple.object, triple.predicate);
-        let _ = store.add_edge(Edge::new(&edge_id, &triple.subject, &triple.object, &triple.predicate));
+        let edge_id = format!(
+            "{}->{}::{}",
+            triple.subject, triple.object, triple.predicate
+        );
+        let _ = store.add_edge(Edge::new(
+            &edge_id,
+            &triple.subject,
+            &triple.object,
+            &triple.predicate,
+        ));
     }
 
     /// Backward chaining: find all triples matching a goal pattern.
@@ -573,7 +585,11 @@ impl Reasoner {
     /// Backward chaining with provenance (M2 T4.3 redaction surface): each
     /// proof carries its rule and the grounded premises behind it so callers
     /// can apply the derived-read gate (hard 403 / `[redacted]` values).
-    pub fn backward_chain_provenanced(&self, store: &GraphStore, goal: &TriplePattern) -> Vec<Proof> {
+    pub fn backward_chain_provenanced(
+        &self,
+        store: &GraphStore,
+        goal: &TriplePattern,
+    ) -> Vec<Proof> {
         // First, try direct matching — the goal itself is the premise.
         let direct_matches = self.match_pattern(store, goal);
 
@@ -632,13 +648,19 @@ impl Reasoner {
     fn patterns_compatible(&self, a: &TriplePattern, b: &TriplePattern) -> bool {
         // Constants must match
         if let (PatternTerm::Constant(a), PatternTerm::Constant(b)) = (&a.subject, &b.subject) {
-            if a != b { return false; }
+            if a != b {
+                return false;
+            }
         }
         if let (PatternTerm::Constant(a), PatternTerm::Constant(b)) = (&a.predicate, &b.predicate) {
-            if a != b { return false; }
+            if a != b {
+                return false;
+            }
         }
         if let (PatternTerm::Constant(a), PatternTerm::Constant(b)) = (&a.object, &b.object) {
-            if a != b { return false; }
+            if a != b {
+                return false;
+            }
         }
         true
     }
@@ -650,7 +672,9 @@ impl Reasoner {
         // Match subject
         match (&pattern.subject, &goal.subject) {
             (PatternTerm::Constant(a), PatternTerm::Constant(b)) => {
-                if a != b { return None; }
+                if a != b {
+                    return None;
+                }
             }
             (PatternTerm::Constant(val), PatternTerm::Variable(var)) => {
                 bindings.insert(var.clone(), val.clone());
@@ -664,7 +688,9 @@ impl Reasoner {
         // Similar for predicate and object...
         match (&pattern.predicate, &goal.predicate) {
             (PatternTerm::Constant(a), PatternTerm::Constant(b)) => {
-                if a != b { return None; }
+                if a != b {
+                    return None;
+                }
             }
             (PatternTerm::Constant(val), PatternTerm::Variable(var)) => {
                 bindings.insert(var.clone(), val.clone());
@@ -677,7 +703,9 @@ impl Reasoner {
 
         match (&pattern.object, &goal.object) {
             (PatternTerm::Constant(a), PatternTerm::Constant(b)) => {
-                if a != b { return None; }
+                if a != b {
+                    return None;
+                }
             }
             (PatternTerm::Constant(val), PatternTerm::Variable(var)) => {
                 bindings.insert(var.clone(), val.clone());
@@ -706,7 +734,8 @@ impl Reasoner {
                 results.push(binding);
             } else {
                 // Expand remaining conditions with current bindings
-                let expanded: Vec<TriplePattern> = remaining.iter()
+                let expanded: Vec<TriplePattern> = remaining
+                    .iter()
                     .map(|c| self.expand_pattern(c, &binding))
                     .collect();
 
@@ -755,28 +784,58 @@ mod tests {
         let store = GraphStore::new();
 
         // Classes
-        store.add_vertex(Vertex::new("Animal", vec!["Class".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("Mammal", vec!["Class".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("Dog", vec!["Class".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("Cat", vec!["Class".to_string()])).unwrap();
+        store
+            .add_vertex(Vertex::new("Animal", vec!["Class".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("Mammal", vec!["Class".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("Dog", vec!["Class".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("Cat", vec!["Class".to_string()]))
+            .unwrap();
 
         // Subclass relationships
-        store.add_edge(Edge::new("e1", "Mammal", "Animal", "subClassOf")).unwrap();
-        store.add_edge(Edge::new("e2", "Dog", "Mammal", "subClassOf")).unwrap();
-        store.add_edge(Edge::new("e3", "Cat", "Mammal", "subClassOf")).unwrap();
+        store
+            .add_edge(Edge::new("e1", "Mammal", "Animal", "subClassOf"))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e2", "Dog", "Mammal", "subClassOf"))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e3", "Cat", "Mammal", "subClassOf"))
+            .unwrap();
 
         // Instances
-        store.add_vertex(Vertex::new("Rex", vec!["Instance".to_string()])).unwrap();
-        store.add_edge(Edge::new("e4", "Rex", "Dog", "type")).unwrap();
+        store
+            .add_vertex(Vertex::new("Rex", vec!["Instance".to_string()]))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e4", "Rex", "Dog", "type"))
+            .unwrap();
 
         // Properties
-        store.add_vertex(Vertex::new("knows", vec!["Property".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("SymmetricProperty", vec!["Class".to_string()])).unwrap();
-        store.add_edge(Edge::new("e5", "knows", "SymmetricProperty", "type")).unwrap();
+        store
+            .add_vertex(Vertex::new("knows", vec!["Property".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("SymmetricProperty", vec!["Class".to_string()]))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e5", "knows", "SymmetricProperty", "type"))
+            .unwrap();
 
-        store.add_vertex(Vertex::new("Alice", vec!["Instance".to_string()])).unwrap();
-        store.add_vertex(Vertex::new("Bob", vec!["Instance".to_string()])).unwrap();
-        store.add_edge(Edge::new("e6", "Alice", "Bob", "knows")).unwrap();
+        store
+            .add_vertex(Vertex::new("Alice", vec!["Instance".to_string()]))
+            .unwrap();
+        store
+            .add_vertex(Vertex::new("Bob", vec!["Instance".to_string()]))
+            .unwrap();
+        store
+            .add_edge(Edge::new("e6", "Alice", "Bob", "knows"))
+            .unwrap();
 
         store
     }
@@ -789,9 +848,9 @@ mod tests {
         let inferred = reasoner.forward_chain(&store);
 
         // Should infer: Dog subClassOf Animal
-        let has_dog_animal = inferred.iter().any(|t|
-            t.subject == "Dog" && t.predicate == "subClassOf" && t.object == "Animal"
-        );
+        let has_dog_animal = inferred
+            .iter()
+            .any(|t| t.subject == "Dog" && t.predicate == "subClassOf" && t.object == "Animal");
         assert!(has_dog_animal, "Should infer Dog subClassOf Animal");
     }
 
@@ -803,12 +862,12 @@ mod tests {
         let inferred = reasoner.forward_chain(&store);
 
         // Should infer: Rex type Mammal, Rex type Animal
-        let has_rex_mammal = inferred.iter().any(|t|
-            t.subject == "Rex" && t.predicate == "type" && t.object == "Mammal"
-        );
-        let has_rex_animal = inferred.iter().any(|t|
-            t.subject == "Rex" && t.predicate == "type" && t.object == "Animal"
-        );
+        let has_rex_mammal = inferred
+            .iter()
+            .any(|t| t.subject == "Rex" && t.predicate == "type" && t.object == "Mammal");
+        let has_rex_animal = inferred
+            .iter()
+            .any(|t| t.subject == "Rex" && t.predicate == "type" && t.object == "Animal");
         assert!(has_rex_mammal, "Should infer Rex type Mammal");
         assert!(has_rex_animal, "Should infer Rex type Animal");
     }
@@ -821,9 +880,9 @@ mod tests {
         let inferred = reasoner.forward_chain(&store);
 
         // Should infer: Bob knows Alice
-        let has_bob_alice = inferred.iter().any(|t|
-            t.subject == "Bob" && t.predicate == "knows" && t.object == "Alice"
-        );
+        let has_bob_alice = inferred
+            .iter()
+            .any(|t| t.subject == "Bob" && t.predicate == "knows" && t.object == "Alice");
         assert!(has_bob_alice, "Should infer Bob knows Alice");
     }
 
@@ -842,7 +901,9 @@ mod tests {
         assert!(!results.is_empty(), "Should find at least one type for Rex");
 
         // Direct type should be Dog
-        let has_dog = results.iter().any(|b| b.get("class") == Some(&"Dog".to_string()));
+        let has_dog = results
+            .iter()
+            .any(|b| b.get("class") == Some(&"Dog".to_string()));
         assert!(has_dog, "Should find Rex type Dog");
     }
 
@@ -855,13 +916,11 @@ mod tests {
         reasoner.add_rule(Rule {
             name: "custom:friendOf".to_string(),
             description: "Friend of friend".to_string(),
-            conditions: vec![
-                TriplePattern {
-                    subject: PatternTerm::Variable("x".to_string()),
-                    predicate: PatternTerm::Constant("knows".to_string()),
-                    object: PatternTerm::Variable("y".to_string()),
-                },
-            ],
+            conditions: vec![TriplePattern {
+                subject: PatternTerm::Variable("x".to_string()),
+                predicate: PatternTerm::Constant("knows".to_string()),
+                object: PatternTerm::Variable("y".to_string()),
+            }],
             conclusion: TriplePattern {
                 subject: PatternTerm::Variable("y".to_string()),
                 predicate: PatternTerm::Constant("friendOf".to_string()),
@@ -874,9 +933,9 @@ mod tests {
         let inferred = reasoner.forward_chain(&store);
 
         // Should infer: Bob friendOf Alice
-        let has_friend = inferred.iter().any(|t|
-            t.subject == "Bob" && t.predicate == "friendOf" && t.object == "Alice"
-        );
+        let has_friend = inferred
+            .iter()
+            .any(|t| t.subject == "Bob" && t.predicate == "friendOf" && t.object == "Alice");
         assert!(has_friend, "Should infer Bob friendOf Alice");
     }
 

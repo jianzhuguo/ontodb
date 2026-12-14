@@ -166,8 +166,14 @@ fn main() {
     println!(
         "[stress] verify live={live} (expect {expect_live}) missing={missing} resurrected={resurrected} io_err={io_errors}"
     );
-    assert_eq!(io_errors, 0, "SST NotFound during read — file lifetime race");
-    assert_eq!(resurrected, 0, "tombstones resurrected — delete/compaction bug");
+    assert_eq!(
+        io_errors, 0,
+        "SST NotFound during read — file lifetime race"
+    );
+    assert_eq!(
+        resurrected, 0,
+        "tombstones resurrected — delete/compaction bug"
+    );
     assert_eq!(missing, 0, "live keys lost during compaction");
     assert_eq!(live, expect_live, "live count mismatch");
 

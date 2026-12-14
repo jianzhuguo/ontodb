@@ -248,9 +248,7 @@ impl TripleStore {
     pub fn get_all_triples(&self) -> Result<Vec<Triple>, String> {
         let mut out = Vec::new();
         for engine in self.engine_set.all_engines() {
-            let results = engine
-                .scan_prefix(PREFIX_SPO)
-                .map_err(|e| e.to_string())?;
+            let results = engine.scan_prefix(PREFIX_SPO).map_err(|e| e.to_string())?;
             for (key, _) in results {
                 if let Some(s) = std::str::from_utf8(&key).ok() {
                     if let Some(parts) = Self::parse_spo_key(s) {

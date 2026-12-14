@@ -136,7 +136,12 @@ struct Args {
     data_dir: PathBuf,
 
     /// MemTable size limit in bytes
-    #[arg(short, long, default_value = "268435456", env = "STORAGE_MEMTABLE_SIZE")]
+    #[arg(
+        short,
+        long,
+        default_value = "268435456",
+        env = "STORAGE_MEMTABLE_SIZE"
+    )]
     memtable_size: usize,
 
     /// zstd compression level for SSTable blocks (0 = disabled, 1-21 = enabled)
@@ -807,8 +812,7 @@ fn main() -> Result<()> {
                 // through this future lets main flush per-ops state (persisted
                 // row counts) before the process goes away.
                 futs.push(Box::pin(async {
-                    let mut tick =
-                        tokio::time::interval(std::time::Duration::from_millis(250));
+                    let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
                     loop {
                         tokio::select! {
                             r = tokio::signal::ctrl_c() => {
@@ -859,7 +863,12 @@ fn main() -> Result<()> {
                 res
             })?;
         } else {
-            rt.block_on(run_tcp_server(&args.listen, executor.clone(), metrics, args.auth))?;
+            rt.block_on(run_tcp_server(
+                &args.listen,
+                executor.clone(),
+                metrics,
+                args.auth,
+            ))?;
         }
     }
 
@@ -1037,13 +1046,13 @@ async fn run_http_server(
                     keys.insert(k.key.clone(), auth::KeyRecord::from(k));
                 }
                 // AuthState uses parking_lot::RwLock, so we can update it directly
-            *auth_for_callback.keys.write() = keys;
-            tracing::info!(
-                "AuthState updated from config change ({} keys)",
-                config.keys.len()
-            );
-        }
-    }));
+                *auth_for_callback.keys.write() = keys;
+                tracing::info!(
+                    "AuthState updated from config change ({} keys)",
+                    config.keys.len()
+                );
+            }
+        }));
         store
     };
 
@@ -1219,7 +1228,10 @@ async fn run_tcp_server(
 /// `AUTHORIZE ...` does not match `AUTH` (the separator is required).
 fn strip_auth_cmd<'a>(input: &'a str, cmd: &str) -> Option<&'a str> {
     let rest = input.get(cmd.len()..)?;
-    if input.len() > cmd.len() && input[..cmd.len()].eq_ignore_ascii_case(cmd) && rest.starts_with(' ') {
+    if input.len() > cmd.len()
+        && input[..cmd.len()].eq_ignore_ascii_case(cmd)
+        && rest.starts_with(' ')
+    {
         let rest = rest.trim_start();
         if !rest.is_empty() {
             return Some(rest);
@@ -1261,11 +1273,9 @@ fn cli_authenticate(executor: &QueryExecutor, token: &str) -> Option<onto_core::
 fn cli_login(executor: &QueryExecutor, user: &str, password: &str) -> Option<String> {
     let svc = executor.policy_service()?;
     let pepper = std::env::var("ONTODB_CRED_PEPPER").ok();
-    let p = svc.engine.authenticate_password(
-        user,
-        password,
-        pepper.as_ref().map(|s| s.as_bytes()),
-    )?;
+    let p =
+        svc.engine
+            .authenticate_password(user, password, pepper.as_ref().map(|s| s.as_bytes()))?;
     let mut raw = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw);
     let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -1662,7 +1672,10 @@ mod tcp_auth_tests {
         assert_eq!(strip_auth_cmd("auth tok-1", "AUTH"), Some("tok-1"));
         assert_eq!(strip_auth_cmd("AUTHORIZE now", "AUTH"), None);
         assert_eq!(strip_auth_cmd("AUTH", "AUTH"), None);
-        assert_eq!(strip_auth_cmd("LOGIN bob PASSWORD 'pw'", "LOGIN"), Some("bob PASSWORD 'pw'"));
+        assert_eq!(
+            strip_auth_cmd("LOGIN bob PASSWORD 'pw'", "LOGIN"),
+            Some("bob PASSWORD 'pw'")
+        );
     }
 
     #[test]
@@ -1690,10 +1703,12 @@ mod tcp_auth_tests {
         run(&executor, "CREATE USER viewer WITH PASSWORD 'pw'");
         run(&executor, "GRANT ROLE reader TO viewer");
         run(&executor, "GRANT READ ON CLASS erp.orders TO reader");
-        run(&executor, "INSERT INTO erp.orders (name, price) VALUES ('o1', 1)");
+        run(
+            &executor,
+            "INSERT INTO erp.orders (name, price) VALUES ('o1', 1)",
+        );
         // Config-managed key (migrated api_keys style): not epoch-gated.
-        svc.engine
-            .put_token("cfg-key-1", "viewer", None);
+        svc.engine.put_token("cfg-key-1", "viewer", None);
         let port = spawn_server(executor, true);
 
         let mut c = connect(port);
@@ -1705,7 +1720,10 @@ mod tcp_auth_tests {
         // Good token binds the principal; PEP then applies per action.
         assert!(send(&mut c, "AUTH cfg-key-1").trim().starts_with("OK"));
         assert!(!send(&mut c, "SELECT name FROM erp.orders").starts_with("ERR"));
-        let denied = send(&mut c, "INSERT INTO erp.orders (name, price) VALUES ('o2', 2)");
+        let denied = send(
+            &mut c,
+            "INSERT INTO erp.orders (name, price) VALUES ('o2', 2)",
+        );
         assert!(denied.contains("permission denied"), "{denied}");
     }
 
@@ -1716,7 +1734,10 @@ mod tcp_auth_tests {
         run(&executor, "CREATE USER alice WITH PASSWORD 'pw'");
         run(&executor, "GRANT ROLE reader TO alice");
         run(&executor, "GRANT READ ON CLASS erp.orders TO reader");
-        run(&executor, "INSERT INTO erp.orders (name, price) VALUES ('o1', 1)");
+        run(
+            &executor,
+            "INSERT INTO erp.orders (name, price) VALUES ('o1', 1)",
+        );
         let port = spawn_server(Arc::clone(&executor), true);
 
         let mut c = connect(port);
@@ -1729,7 +1750,9 @@ mod tcp_auth_tests {
         assert!(!send(&mut c, "SELECT name FROM erp.orders").starts_with("ERR"));
         // The session token also works on a fresh connection (design: 会话 token).
         let mut c2 = connect(port);
-        assert!(send(&mut c2, &format!("AUTH {token}")).trim().starts_with("OK"));
+        assert!(send(&mut c2, &format!("AUTH {token}"))
+            .trim()
+            .starts_with("OK"));
         // Password change bumps the epoch: in-flight tokens die (§9.1).
         run(&executor, "ALTER USER alice PASSWORD 'newpw'");
         assert!(send(&mut c, "SELECT name FROM erp.orders").contains("session expired"));
@@ -1770,7 +1793,10 @@ mod tcp_auth_tests {
             2,
             "failed LOGIN + failed AUTH: {audit}"
         );
-        assert!(!audit.contains(&token), "session token must not reach audit: {audit}");
+        assert!(
+            !audit.contains(&token),
+            "session token must not reach audit: {audit}"
+        );
     }
 
     #[test]
@@ -1779,10 +1805,8 @@ mod tcp_auth_tests {
         run(&executor, "CREATE USER bob WITH PASSWORD 'pw'");
         run(&executor, "CREATE USER alice WITH PASSWORD 'pw'");
         svc.engine.grant_role("bob", BUILTIN_ROLE_ADMIN);
-        svc.engine
-            .put_token("bob-key", "bob", None);
-        svc.engine
-            .put_token("alice-key", "alice", None);
+        svc.engine.put_token("bob-key", "bob", None);
+        svc.engine.put_token("alice-key", "alice", None);
         let port = spawn_server(executor, true);
 
         let mut bob = connect(port);
@@ -1798,7 +1822,10 @@ mod tcp_auth_tests {
     #[test]
     fn tcp_auth_disabled_keeps_anonymous_behavior() {
         let (executor, _svc, _audit) = setup();
-        run(&executor, "INSERT INTO erp.orders (name, price) VALUES ('o1', 1)");
+        run(
+            &executor,
+            "INSERT INTO erp.orders (name, price) VALUES ('o1', 1)",
+        );
         let port = spawn_server(executor, false);
 
         let mut c = connect(port);
@@ -1815,7 +1842,10 @@ mod tcp_auth_tests {
         // Smoke: the PDP decision matrix reaches the wire (READ ≠ WRITE).
         let (executor, svc, _audit) = setup();
         run(&executor, "CREATE USER ops WITH PASSWORD 'pw'");
-        run(&executor, "INSERT INTO erp.orders (name, price) VALUES ('o1', 1)");
+        run(
+            &executor,
+            "INSERT INTO erp.orders (name, price) VALUES ('o1', 1)",
+        );
         svc.engine.grant_role("ops", BUILTIN_ROLE_ADMIN);
         svc.engine.put_token("ops-key", "ops", None);
         assert!(svc.engine.check_class("ops", Action::Ddl, "erp", "orders"));

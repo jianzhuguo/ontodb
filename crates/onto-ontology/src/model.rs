@@ -1069,8 +1069,7 @@ mod tests {
 
     #[test]
     fn test_object_property_range_class() {
-        let prop = Property::new("treats", "Drug", DataType::String)
-            .with_range_class("Disease");
+        let prop = Property::new("treats", "Drug", DataType::String).with_range_class("Disease");
         assert_eq!(prop.range_class.as_deref(), Some("Disease"));
         // Storage type stays String - class refs are stored as string ids.
         assert_eq!(prop.range, DataType::String);
