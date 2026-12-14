@@ -525,6 +525,23 @@ pub enum QueryAst {
         is_transitive: bool,
     },
 
+    /// ALTER ONTOLOGY <name> ADD CLASS <class> [SUBCLASS OF <parent>]
+    /// Adds a new class to an existing ontology at runtime.
+    AlterOntologyAddClass {
+        ontology: String,
+        class: String,
+        parent: Option<String>,
+    },
+
+    /// ALTER ONTOLOGY <name> ADD PROPERTY <prop> DOMAIN <class> RANGE <type>
+    /// Adds a new property to an existing ontology at runtime.
+    AlterOntologyAddProperty {
+        ontology: String,
+        property: String,
+        domain: String,
+        range: String,
+    },
+
     /// ALTER CLASS <name> EXTENDS <parent>
     /// Updates a class's superclass in its ontology.
     AlterClassExtends {
@@ -614,7 +631,10 @@ pub struct GraphEdge {
 }
 
 /// READ < INFER < WRITE < DDL, for compound statements whose branches disagree.
-fn action_max(a: onto_core::policy::Action, b: onto_core::policy::Action) -> onto_core::policy::Action {
+fn action_max(
+    a: onto_core::policy::Action,
+    b: onto_core::policy::Action,
+) -> onto_core::policy::Action {
     use onto_core::policy::Action;
     match (a, b) {
         (Action::Ddl, _) | (_, Action::Ddl) => Action::Ddl,
@@ -746,7 +766,8 @@ impl QueryAst {
             | A::RefreshMaterializedView { .. } => Some(Action::Write),
             // Compound SELECTs: the strongest action of their branches, so a
             // pure read UNION/WITH stays readable with just a READ grant.
-            A::Union { left, right, .. } => match (left.required_action(), right.required_action()) {
+            A::Union { left, right, .. } => match (left.required_action(), right.required_action())
+            {
                 (Some(x), Some(y)) => Some(action_max(x, y)),
                 (x, y) => x.or(y),
             },
@@ -778,6 +799,8 @@ impl QueryAst {
             | A::DropOntologyProperty { .. }
             | A::CreateOntologyProperty { .. }
             | A::AlterOntologyProperty { .. }
+            | A::AlterOntologyAddClass { .. }
+            | A::AlterOntologyAddProperty { .. }
             | A::AlterClassExtends { .. }
             | A::AlterClassDisjoint { .. }
             | A::AlterClassUnique { .. }
@@ -851,6 +874,8 @@ impl QueryAst {
             QueryAst::Describe { .. } => true,
             QueryAst::CreateOntologyProperty { .. } => false,
             QueryAst::AlterOntologyProperty { .. } => false,
+            QueryAst::AlterOntologyAddClass { .. } => false,
+            QueryAst::AlterOntologyAddProperty { .. } => false,
             QueryAst::AlterClassExtends { .. } => false,
             QueryAst::AlterClassDisjoint { .. } => false,
             QueryAst::AlterClassUnique { .. } => false,
@@ -1423,6 +1448,8 @@ impl QueryParser {
             || starts_with("CREATE PROPERTY")
         {
             Self::parse_create_ontology_property(input)
+        } else if starts_with("ALTER ONTOLOGY") {
+            return Self::parse_alter_ontology(input);
         } else if starts_with("ALTER PROPERTY") {
             Self::parse_alter_ontology_property(input)
         } else if starts_with("ALTER CLASS") {
@@ -1640,24 +1667,20 @@ impl QueryParser {
     }
 
     fn parse_drop_user(input: &str) -> Result<QueryAst> {
-        let (id, rest) = Self::split_word(input["DROP USER".len()..].trim()).ok_or_else(|| {
-            CoreError::InvalidArgument("usage: DROP USER <id>".to_string())
-        })?;
+        let (id, rest) = Self::split_word(input["DROP USER".len()..].trim())
+            .ok_or_else(|| CoreError::InvalidArgument("usage: DROP USER <id>".to_string()))?;
         if !rest.is_empty() {
             return Err(CoreError::InvalidArgument(format!(
                 "trailing input in DROP USER: {rest}"
             )));
         }
-        Ok(QueryAst::DropUser {
-            id: id.to_string(),
-        })
+        Ok(QueryAst::DropUser { id: id.to_string() })
     }
 
     fn parse_alter_user_password(input: &str) -> Result<QueryAst> {
-        let (id, rest) =
-            Self::split_word(input["ALTER USER".len()..].trim()).ok_or_else(|| {
-                CoreError::InvalidArgument("usage: ALTER USER <id> PASSWORD '<pw>'".to_string())
-            })?;
+        let (id, rest) = Self::split_word(input["ALTER USER".len()..].trim()).ok_or_else(|| {
+            CoreError::InvalidArgument("usage: ALTER USER <id> PASSWORD '<pw>'".to_string())
+        })?;
         let r = rest.strip_prefix("PASSWORD").ok_or_else(|| {
             CoreError::InvalidArgument("usage: ALTER USER <id> PASSWORD '<pw>'".to_string())
         })?;
@@ -1677,9 +1700,10 @@ impl QueryParser {
 
     /// Parses: ROTATE TOKEN <principal>
     fn parse_rotate_token(input: &str) -> Result<QueryAst> {
-        let (id, rest) = Self::split_word(input["ROTATE TOKEN".len()..].trim()).ok_or_else(|| {
-            CoreError::InvalidArgument("usage: ROTATE TOKEN <principal>".to_string())
-        })?;
+        let (id, rest) =
+            Self::split_word(input["ROTATE TOKEN".len()..].trim()).ok_or_else(|| {
+                CoreError::InvalidArgument("usage: ROTATE TOKEN <principal>".to_string())
+            })?;
         if !rest.is_empty() {
             return Err(CoreError::InvalidArgument(format!(
                 "trailing input in ROTATE TOKEN: {rest}"
@@ -1689,9 +1713,8 @@ impl QueryParser {
     }
 
     fn parse_create_role(input: &str) -> Result<QueryAst> {
-        let (name, rest) = Self::split_word(input["CREATE ROLE".len()..].trim()).ok_or_else(|| {
-            CoreError::InvalidArgument("usage: CREATE ROLE <name>".to_string())
-        })?;
+        let (name, rest) = Self::split_word(input["CREATE ROLE".len()..].trim())
+            .ok_or_else(|| CoreError::InvalidArgument("usage: CREATE ROLE <name>".to_string()))?;
         if !rest.is_empty() {
             return Err(CoreError::InvalidArgument(format!(
                 "trailing input in CREATE ROLE: {rest}"
@@ -1703,9 +1726,8 @@ impl QueryParser {
     }
 
     fn parse_drop_role(input: &str) -> Result<QueryAst> {
-        let (name, rest) = Self::split_word(input["DROP ROLE".len()..].trim()).ok_or_else(|| {
-            CoreError::InvalidArgument("usage: DROP ROLE <name>".to_string())
-        })?;
+        let (name, rest) = Self::split_word(input["DROP ROLE".len()..].trim())
+            .ok_or_else(|| CoreError::InvalidArgument("usage: DROP ROLE <name>".to_string()))?;
         if !rest.is_empty() {
             return Err(CoreError::InvalidArgument(format!(
                 "trailing input in DROP ROLE: {rest}"
@@ -1750,10 +1772,13 @@ impl QueryParser {
             CoreError::InvalidArgument("expected ON NAMESPACE|CLASS|RULE".to_string())
         })?;
         if !on.eq_ignore_ascii_case("ON") {
-            return Err(CoreError::InvalidArgument(format!("expected ON, got {on:?}")));
+            return Err(CoreError::InvalidArgument(format!(
+                "expected ON, got {on:?}"
+            )));
         }
-        let (kind, r) = Self::split_word(r)
-            .ok_or_else(|| CoreError::InvalidArgument("expected NAMESPACE|CLASS|RULE".to_string()))?;
+        let (kind, r) = Self::split_word(r).ok_or_else(|| {
+            CoreError::InvalidArgument("expected NAMESPACE|CLASS|RULE".to_string())
+        })?;
         let (target, props, r) = Self::parse_target_with_props(r)?;
         let object = match kind.to_ascii_uppercase().as_str() {
             "NAMESPACE" => {
@@ -1782,15 +1807,15 @@ impl QueryParser {
         // Optional `ONLY` — stops `is_a` subclass expansion (design §7.1).
         // Only meaningful on CLASS grants.
         let (r, only) = Self::parse_only(r, &object)?;
-        let (kw, r) = Self::split_word(r).ok_or_else(|| {
-            CoreError::InvalidArgument("usage: … TO <role>".to_string())
-        })?;
+        let (kw, r) = Self::split_word(r)
+            .ok_or_else(|| CoreError::InvalidArgument("usage: … TO <role>".to_string()))?;
         if !kw.eq_ignore_ascii_case("TO") {
-            return Err(CoreError::InvalidArgument(format!("expected TO, got {kw:?}")));
+            return Err(CoreError::InvalidArgument(format!(
+                "expected TO, got {kw:?}"
+            )));
         }
-        let (role, r) = Self::split_word(r).ok_or_else(|| {
-            CoreError::InvalidArgument("usage: … TO <role>".to_string())
-        })?;
+        let (role, r) = Self::split_word(r)
+            .ok_or_else(|| CoreError::InvalidArgument("usage: … TO <role>".to_string()))?;
         // Optional trailing `WITH GRANT OPTION` (design §5/§18.3, T4.5) —
         // the grantee may delegate this grant. Nothing else may follow.
         let with_grant_option = Self::parse_with_grant_option(r)?;
@@ -1936,10 +1961,13 @@ impl QueryParser {
             CoreError::InvalidArgument("expected ON NAMESPACE|CLASS|RULE".to_string())
         })?;
         if !on.eq_ignore_ascii_case("ON") {
-            return Err(CoreError::InvalidArgument(format!("expected ON, got {on:?}")));
+            return Err(CoreError::InvalidArgument(format!(
+                "expected ON, got {on:?}"
+            )));
         }
-        let (kind, r) = Self::split_word(r)
-            .ok_or_else(|| CoreError::InvalidArgument("expected NAMESPACE|CLASS|RULE".to_string()))?;
+        let (kind, r) = Self::split_word(r).ok_or_else(|| {
+            CoreError::InvalidArgument("expected NAMESPACE|CLASS|RULE".to_string())
+        })?;
         let (target, props, r) = Self::parse_target_with_props(r)?;
         let object = match kind.to_ascii_uppercase().as_str() {
             "NAMESPACE" => {
@@ -1967,17 +1995,15 @@ impl QueryParser {
         };
         // Optional `ONLY` — limits the carve-out to the class itself.
         let (r, only) = Self::parse_only(r, &object)?;
-        let (kw, r) = Self::split_word(r).ok_or_else(|| {
-            CoreError::InvalidArgument("usage: … FROM <role>".to_string())
-        })?;
+        let (kw, r) = Self::split_word(r)
+            .ok_or_else(|| CoreError::InvalidArgument("usage: … FROM <role>".to_string()))?;
         if !kw.eq_ignore_ascii_case("FROM") {
             return Err(CoreError::InvalidArgument(format!(
                 "expected FROM, got {kw:?}"
             )));
         }
-        let (role, r) = Self::split_word(r).ok_or_else(|| {
-            CoreError::InvalidArgument("usage: … FROM <role>".to_string())
-        })?;
+        let (role, r) = Self::split_word(r)
+            .ok_or_else(|| CoreError::InvalidArgument("usage: … FROM <role>".to_string()))?;
         // No delegation flag on REVOKE — `WITH GRANT OPTION` is a GRANT
         // tail (design §5). Anything trailing the role is a hard error.
         if !r.trim().is_empty() {
@@ -2805,7 +2831,9 @@ impl QueryParser {
             }
 
             if end == 0 {
-                return Err(CoreError::InvalidArgument("unmatched '(' in FROM subquery".to_string()));
+                return Err(CoreError::InvalidArgument(
+                    "unmatched '(' in FROM subquery".to_string(),
+                ));
             }
 
             let inner = trimmed[1..end].trim();
@@ -2813,8 +2841,9 @@ impl QueryParser {
 
             // Parse the subquery
             let subquery = Self::parse(inner)?;
-            let subquery_json = serde_json::to_string(&subquery)
-                .map_err(|e| CoreError::InvalidArgument(format!("failed to serialize subquery: {}", e)))?;
+            let subquery_json = serde_json::to_string(&subquery).map_err(|e| {
+                CoreError::InvalidArgument(format!("failed to serialize subquery: {}", e))
+            })?;
 
             // Check for alias
             let (alias, rest) = if starts_with_ignore_ascii_case(rest, "AS") {
@@ -3082,7 +3111,12 @@ impl QueryParser {
                     None
                 };
 
-                items.push(SelectItem::Aggregate(AggregateExpr { func, arg, alias, distinct }));
+                items.push(SelectItem::Aggregate(AggregateExpr {
+                    func,
+                    arg,
+                    alias,
+                    distinct,
+                }));
             } else {
                 // Regular column, possibly with alias
                 // Handle: `name`, `p.name`, `name as n`
@@ -4623,7 +4657,9 @@ impl QueryParser {
         // Optional readability marker; the bare keywords are accepted either way.
         let tail = tail.trim_start();
         let tail = if find_ignore_ascii_case(tail, "CHARACTERISTICS") == Some(0) {
-            safe_slice_from(tail, "CHARACTERISTICS".len()).trim_start().to_string()
+            safe_slice_from(tail, "CHARACTERISTICS".len())
+                .trim_start()
+                .to_string()
         } else {
             tail.to_string()
         };
@@ -4695,6 +4731,99 @@ impl QueryParser {
             ));
         }
         Ok((domain, Some(range), rest))
+    }
+
+    /// Parse ALTER ONTOLOGY <name> ADD CLASS <class> [SUBCLASS OF <parent>]
+    ///              | ALTER ONTOLOGY <name> ADD PROPERTY <prop> DOMAIN <class> RANGE <type>
+    fn parse_alter_ontology(input: &str) -> Result<QueryAst> {
+        let rest = input["ALTER ONTOLOGY".len()..].trim_start();
+        let (ontology, rest) = Self::extract_quoted_or_word(rest);
+        if ontology.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "missing ontology name in ALTER ONTOLOGY".to_string(),
+            ));
+        }
+        let rest = rest.trim_start();
+        if find_ignore_ascii_case(rest, "ADD") != Some(0) {
+            return Err(CoreError::InvalidArgument(
+                "expected ADD after ALTER ONTOLOGY <name>".to_string(),
+            ));
+        }
+        let rest = safe_slice_from(rest, "ADD".len()).trim_start();
+
+        if find_ignore_ascii_case(rest, "CLASS") == Some(0) {
+            let after = safe_slice_from(rest, "CLASS".len()).trim_start();
+            let (class, rest) = Self::extract_quoted_or_word(after);
+            if class.is_empty() {
+                return Err(CoreError::InvalidArgument(
+                    "missing class name after ADD CLASS".to_string(),
+                ));
+            }
+            let rest = rest.trim_start();
+            let parent = if find_ignore_ascii_case(rest, "SUBCLASS OF") == Some(0) {
+                let after = safe_slice_from(rest, "SUBCLASS OF".len()).trim_start();
+                let (p, _) = Self::extract_quoted_or_word(after);
+                if p.is_empty() {
+                    return Err(CoreError::InvalidArgument(
+                        "missing parent after SUBCLASS OF".to_string(),
+                    ));
+                }
+                Some(p)
+            } else {
+                None
+            };
+            return Ok(QueryAst::AlterOntologyAddClass {
+                ontology,
+                class,
+                parent,
+            });
+        }
+
+        if find_ignore_ascii_case(rest, "PROPERTY") == Some(0) {
+            let after = safe_slice_from(rest, "PROPERTY".len()).trim_start();
+            let (property, rest) = Self::extract_quoted_or_word(after);
+            if property.is_empty() {
+                return Err(CoreError::InvalidArgument(
+                    "missing property name after ADD PROPERTY".to_string(),
+                ));
+            }
+            let rest = rest.trim_start();
+            if find_ignore_ascii_case(rest, "DOMAIN") != Some(0) {
+                return Err(CoreError::InvalidArgument(
+                    "expected DOMAIN after ADD PROPERTY <name>".to_string(),
+                ));
+            }
+            let after = safe_slice_from(rest, "DOMAIN".len()).trim_start();
+            let (domain, rest) = Self::extract_quoted_or_word(after);
+            if domain.is_empty() {
+                return Err(CoreError::InvalidArgument(
+                    "missing domain class after DOMAIN".to_string(),
+                ));
+            }
+            let rest = rest.trim_start();
+            if find_ignore_ascii_case(rest, "RANGE") != Some(0) {
+                return Err(CoreError::InvalidArgument(
+                    "expected RANGE after DOMAIN <class>".to_string(),
+                ));
+            }
+            let after = safe_slice_from(rest, "RANGE".len()).trim_start();
+            let (range, _) = Self::extract_quoted_or_word(after);
+            if range.is_empty() {
+                return Err(CoreError::InvalidArgument(
+                    "missing range type after RANGE".to_string(),
+                ));
+            }
+            return Ok(QueryAst::AlterOntologyAddProperty {
+                ontology,
+                property,
+                domain,
+                range,
+            });
+        }
+
+        Err(CoreError::InvalidArgument(
+            "expected ADD CLASS or ADD PROPERTY after ALTER ONTOLOGY <name>".to_string(),
+        ))
     }
 
     /// Parse ALTER CLASS <name> EXTENDS <parent>
@@ -4781,102 +4910,109 @@ impl QueryParser {
     ///   | MAXCARDINALITY <prop> <n> | EXACTCARDINALITY <prop> <n>
     fn parse_restriction(input: &str) -> Result<Restriction> {
         let input = input.trim_start();
-        let (kw_len, parse_args): (usize, fn(&str) -> Result<Restriction>) = if find_ignore_ascii_case(input, "SOMEVALUESFROM") == Some(0) {
-            ("SOMEVALUESFROM".len(), |rest| {
-                let (prop, rest) = Self::extract_quoted_or_word(rest);
-                let (class, _) = Self::extract_quoted_or_word(&rest);
-                if prop.is_empty() || class.is_empty() {
-                    return Err(CoreError::InvalidArgument(
-                        "SOMEVALUESFROM needs <property> <class>".to_string(),
-                    ));
-                }
-                Ok(Restriction::SomeValuesFrom {
-                    property: prop,
-                    class,
-                })
-            })
-        } else if find_ignore_ascii_case(input, "ALLVALUESFROM") == Some(0) {
-            ("ALLVALUESFROM".len(), |rest| {
-                let (prop, rest) = Self::extract_quoted_or_word(rest);
-                let (class, _) = Self::extract_quoted_or_word(&rest);
-                if prop.is_empty() || class.is_empty() {
-                    return Err(CoreError::InvalidArgument(
-                        "ALLVALUESFROM needs <property> <class>".to_string(),
-                    ));
-                }
-                Ok(Restriction::AllValuesFrom {
-                    property: prop,
-                    class,
-                })
-            })
-        } else if find_ignore_ascii_case(input, "HASVALUE") == Some(0) {
-            ("HASVALUE".len(), |rest| {
-                let (prop, rest) = Self::extract_quoted_or_word(rest);
-                let (val, _) = Self::extract_quoted_or_word(&rest);
-                if prop.is_empty() || val.is_empty() {
-                    return Err(CoreError::InvalidArgument(
-                        "HASVALUE needs <property> <literal>".to_string(),
-                    ));
-                }
-                let literal = match Self::parse_literal(&val)? {
-                    LiteralValue::String(s) => OntoLiteral::String(s),
-                    LiteralValue::Int(i) => OntoLiteral::Int(i),
-                    LiteralValue::Float(f) => OntoLiteral::Float(f),
-                    LiteralValue::Bool(b) => OntoLiteral::Bool(b),
-                    other => {
-                        return Err(CoreError::InvalidArgument(format!(
-                            "unsupported HASVALUE literal: {:?}",
-                            other
-                        )))
+        let (kw_len, parse_args): (usize, fn(&str) -> Result<Restriction>) =
+            if find_ignore_ascii_case(input, "SOMEVALUESFROM") == Some(0) {
+                ("SOMEVALUESFROM".len(), |rest| {
+                    let (prop, rest) = Self::extract_quoted_or_word(rest);
+                    let (class, _) = Self::extract_quoted_or_word(&rest);
+                    if prop.is_empty() || class.is_empty() {
+                        return Err(CoreError::InvalidArgument(
+                            "SOMEVALUESFROM needs <property> <class>".to_string(),
+                        ));
                     }
-                };
-                Ok(Restriction::HasValue {
-                    property: prop,
-                    value: literal,
+                    Ok(Restriction::SomeValuesFrom {
+                        property: prop,
+                        class,
+                    })
                 })
-            })
-        } else if find_ignore_ascii_case(input, "MINCARDINALITY") == Some(0) {
-            ("MINCARDINALITY".len(), |rest| {
-                let (prop, rest) = Self::extract_quoted_or_word(rest);
-                let (n, _) = Self::extract_quoted_or_word(&rest);
-                let min = n.parse::<usize>().map_err(|_| {
-                    CoreError::InvalidArgument("MINCARDINALITY needs <property> <n>".to_string())
-                })?;
-                Ok(Restriction::MinCardinality {
-                    property: prop,
-                    min,
+            } else if find_ignore_ascii_case(input, "ALLVALUESFROM") == Some(0) {
+                ("ALLVALUESFROM".len(), |rest| {
+                    let (prop, rest) = Self::extract_quoted_or_word(rest);
+                    let (class, _) = Self::extract_quoted_or_word(&rest);
+                    if prop.is_empty() || class.is_empty() {
+                        return Err(CoreError::InvalidArgument(
+                            "ALLVALUESFROM needs <property> <class>".to_string(),
+                        ));
+                    }
+                    Ok(Restriction::AllValuesFrom {
+                        property: prop,
+                        class,
+                    })
                 })
-            })
-        } else if find_ignore_ascii_case(input, "MAXCARDINALITY") == Some(0) {
-            ("MAXCARDINALITY".len(), |rest| {
-                let (prop, rest) = Self::extract_quoted_or_word(rest);
-                let (n, _) = Self::extract_quoted_or_word(&rest);
-                let max = n.parse::<usize>().map_err(|_| {
-                    CoreError::InvalidArgument("MAXCARDINALITY needs <property> <n>".to_string())
-                })?;
-                Ok(Restriction::MaxCardinality {
-                    property: prop,
-                    max,
+            } else if find_ignore_ascii_case(input, "HASVALUE") == Some(0) {
+                ("HASVALUE".len(), |rest| {
+                    let (prop, rest) = Self::extract_quoted_or_word(rest);
+                    let (val, _) = Self::extract_quoted_or_word(&rest);
+                    if prop.is_empty() || val.is_empty() {
+                        return Err(CoreError::InvalidArgument(
+                            "HASVALUE needs <property> <literal>".to_string(),
+                        ));
+                    }
+                    let literal = match Self::parse_literal(&val)? {
+                        LiteralValue::String(s) => OntoLiteral::String(s),
+                        LiteralValue::Int(i) => OntoLiteral::Int(i),
+                        LiteralValue::Float(f) => OntoLiteral::Float(f),
+                        LiteralValue::Bool(b) => OntoLiteral::Bool(b),
+                        other => {
+                            return Err(CoreError::InvalidArgument(format!(
+                                "unsupported HASVALUE literal: {:?}",
+                                other
+                            )))
+                        }
+                    };
+                    Ok(Restriction::HasValue {
+                        property: prop,
+                        value: literal,
+                    })
                 })
-            })
-        } else if find_ignore_ascii_case(input, "EXACTCARDINALITY") == Some(0) {
-            ("EXACTCARDINALITY".len(), |rest| {
-                let (prop, rest) = Self::extract_quoted_or_word(rest);
-                let (n, _) = Self::extract_quoted_or_word(&rest);
-                let count = n.parse::<usize>().map_err(|_| {
-                    CoreError::InvalidArgument("EXACTCARDINALITY needs <property> <n>".to_string())
-                })?;
-                Ok(Restriction::ExactCardinality {
-                    property: prop,
-                    count,
+            } else if find_ignore_ascii_case(input, "MINCARDINALITY") == Some(0) {
+                ("MINCARDINALITY".len(), |rest| {
+                    let (prop, rest) = Self::extract_quoted_or_word(rest);
+                    let (n, _) = Self::extract_quoted_or_word(&rest);
+                    let min = n.parse::<usize>().map_err(|_| {
+                        CoreError::InvalidArgument(
+                            "MINCARDINALITY needs <property> <n>".to_string(),
+                        )
+                    })?;
+                    Ok(Restriction::MinCardinality {
+                        property: prop,
+                        min,
+                    })
                 })
-            })
-        } else {
-            return Err(CoreError::InvalidArgument(format!(
-                "unknown restriction axiom: {}",
-                input
-            )));
-        };
+            } else if find_ignore_ascii_case(input, "MAXCARDINALITY") == Some(0) {
+                ("MAXCARDINALITY".len(), |rest| {
+                    let (prop, rest) = Self::extract_quoted_or_word(rest);
+                    let (n, _) = Self::extract_quoted_or_word(&rest);
+                    let max = n.parse::<usize>().map_err(|_| {
+                        CoreError::InvalidArgument(
+                            "MAXCARDINALITY needs <property> <n>".to_string(),
+                        )
+                    })?;
+                    Ok(Restriction::MaxCardinality {
+                        property: prop,
+                        max,
+                    })
+                })
+            } else if find_ignore_ascii_case(input, "EXACTCARDINALITY") == Some(0) {
+                ("EXACTCARDINALITY".len(), |rest| {
+                    let (prop, rest) = Self::extract_quoted_or_word(rest);
+                    let (n, _) = Self::extract_quoted_or_word(&rest);
+                    let count = n.parse::<usize>().map_err(|_| {
+                        CoreError::InvalidArgument(
+                            "EXACTCARDINALITY needs <property> <n>".to_string(),
+                        )
+                    })?;
+                    Ok(Restriction::ExactCardinality {
+                        property: prop,
+                        count,
+                    })
+                })
+            } else {
+                return Err(CoreError::InvalidArgument(format!(
+                    "unknown restriction axiom: {}",
+                    input
+                )));
+            };
         parse_args(safe_slice_from(input, kw_len).trim_start())
     }
 
@@ -5765,11 +5901,14 @@ impl QueryParser {
             } else if starts_with_ignore_ascii_case(&remaining, "LABELS") {
                 remaining = remaining[6..].trim().to_string();
                 // Parse comma-separated labels until end of input or next keyword
-                let labels_str: String = remaining.split_whitespace()
-                    .take_while(|w| !w.eq_ignore_ascii_case("DAMPING") 
-                        && !w.eq_ignore_ascii_case("ITERATIONS")
-                        && !w.eq_ignore_ascii_case("TOLERANCE")
-                        && !w.eq_ignore_ascii_case("DEPTH"))
+                let labels_str: String = remaining
+                    .split_whitespace()
+                    .take_while(|w| {
+                        !w.eq_ignore_ascii_case("DAMPING")
+                            && !w.eq_ignore_ascii_case("ITERATIONS")
+                            && !w.eq_ignore_ascii_case("TOLERANCE")
+                            && !w.eq_ignore_ascii_case("DEPTH")
+                    })
                     .collect::<Vec<_>>()
                     .join(" ");
                 let labels: Vec<String> = labels_str
@@ -6128,10 +6267,11 @@ mod tests {
         }
 
         // REQUIRED-only change is valid.
-        let ast =
-            QueryParser::parse("ALTER PROPERTY name DOMAIN Drug REQUIRED").unwrap();
+        let ast = QueryParser::parse("ALTER PROPERTY name DOMAIN Drug REQUIRED").unwrap();
         match ast {
-            QueryAst::AlterOntologyProperty { required, range, .. } => {
+            QueryAst::AlterOntologyProperty {
+                required, range, ..
+            } => {
                 assert!(required);
                 assert!(range.is_none());
             }
@@ -6165,8 +6305,8 @@ mod tests {
             other => panic!("expected AlterClassUnique, got {:?}", other),
         }
 
-        let ast =
-            QueryParser::parse("ALTER CLASS Protein RESTRICT MINCARDINALITY has_structure 1").unwrap();
+        let ast = QueryParser::parse("ALTER CLASS Protein RESTRICT MINCARDINALITY has_structure 1")
+            .unwrap();
         match ast {
             QueryAst::AlterClassRestriction {
                 class_name,
@@ -6372,8 +6512,7 @@ mod tests {
 
     #[test]
     fn test_where_multibyte_string_literal() {
-        let ast =
-            QueryParser::parse("SELECT * FROM T WHERE name = '柴辛注射液'").unwrap();
+        let ast = QueryParser::parse("SELECT * FROM T WHERE name = '柴辛注射液'").unwrap();
         match &ast {
             QueryAst::Select { filter, .. } => {
                 let f = filter.as_ref().unwrap();
@@ -6529,8 +6668,8 @@ mod tests {
     /// Bare identifiers on SET RHS are column refs; quoted strings stay literals.
     #[test]
     fn test_update_set_column_copy() {
-        let ast = QueryParser::parse("UPDATE T SET synonym = synonyms WHERE synonym IS NULL")
-            .unwrap();
+        let ast =
+            QueryParser::parse("UPDATE T SET synonym = synonyms WHERE synonym IS NULL").unwrap();
         match ast {
             QueryAst::Update {
                 class, assignments, ..
@@ -6577,7 +6716,8 @@ mod tests {
     fn test_where_rhs_dotted_identifier_is_column_ref() {
         // Cross-table predicate: rhs must become a column reference, not the
         // literal string "a.y".
-        let ast = QueryParser::parse("SELECT * FROM a JOIN b ON b.id = a.id WHERE b.x = a.y").unwrap();
+        let ast =
+            QueryParser::parse("SELECT * FROM a JOIN b ON b.id = a.id WHERE b.x = a.y").unwrap();
         match &ast {
             QueryAst::Select { filter, .. } => match filter.as_ref().unwrap() {
                 FilterExpr::Eq(col, LiteralValue::Column(name)) => {
@@ -6702,8 +6842,8 @@ mod tests {
     /// name (which, for IS NULL, matches every row).
     #[test]
     fn test_and_is_null_second_conjunct_not_swallowed() {
-        let ast =
-            QueryParser::parse("SELECT * FROM T WHERE smiles NOT LIKE '%.%' AND fp IS NULL").unwrap();
+        let ast = QueryParser::parse("SELECT * FROM T WHERE smiles NOT LIKE '%.%' AND fp IS NULL")
+            .unwrap();
         match &ast {
             QueryAst::Select { filter, .. } => match filter.as_ref().unwrap() {
                 FilterExpr::And(left, right) => {
@@ -6727,10 +6867,9 @@ mod tests {
 
     #[test]
     fn test_and_is_not_null_second_conjunct() {
-        let ast = QueryParser::parse(
-            "SELECT * FROM T WHERE smiles NOT LIKE '%.%' AND fp IS NOT NULL",
-        )
-        .unwrap();
+        let ast =
+            QueryParser::parse("SELECT * FROM T WHERE smiles NOT LIKE '%.%' AND fp IS NOT NULL")
+                .unwrap();
         match &ast {
             QueryAst::Select { filter, .. } => match filter.as_ref().unwrap() {
                 FilterExpr::And(_, right) => match right.as_ref() {
@@ -6745,8 +6884,7 @@ mod tests {
 
     #[test]
     fn test_and_comparison_second_conjunct_not_swallowed() {
-        let ast =
-            QueryParser::parse("SELECT * FROM T WHERE a > 900 AND name = 'iPhone'").unwrap();
+        let ast = QueryParser::parse("SELECT * FROM T WHERE a > 900 AND name = 'iPhone'").unwrap();
         match &ast {
             QueryAst::Select { filter, .. } => match filter.as_ref().unwrap() {
                 FilterExpr::And(left, right) => {
@@ -6779,10 +6917,8 @@ mod tests {
 
     #[test]
     fn test_not_like_with_and_chain() {
-        let ast = QueryParser::parse(
-            "SELECT * FROM T WHERE fp IS NULL AND smiles NOT LIKE '%.%'",
-        )
-        .unwrap();
+        let ast = QueryParser::parse("SELECT * FROM T WHERE fp IS NULL AND smiles NOT LIKE '%.%'")
+            .unwrap();
         match &ast {
             QueryAst::Select { filter, .. } => match filter.as_ref().unwrap() {
                 FilterExpr::And(_, right) => match right.as_ref() {
@@ -6804,7 +6940,11 @@ mod tests {
     fn test_parse_graph_analyze_pagerank() {
         let ast = QueryParser::parse("GRAPH ANALYZE pagerank FROM treats").unwrap();
         match ast {
-            QueryAst::GraphAnalyze { algorithm, relation_type, params } => {
+            QueryAst::GraphAnalyze {
+                algorithm,
+                relation_type,
+                params,
+            } => {
                 assert_eq!(algorithm, "pagerank");
                 assert_eq!(relation_type, "treats");
                 assert!(params.damping_factor.is_none()); // default
@@ -6815,9 +6955,16 @@ mod tests {
 
     #[test]
     fn test_parse_graph_analyze_pagerank_with_params() {
-        let ast = QueryParser::parse("GRAPH ANALYZE pagerank FROM treats DAMPING 0.9 ITERATIONS 200 TOLERANCE 1e-8").unwrap();
+        let ast = QueryParser::parse(
+            "GRAPH ANALYZE pagerank FROM treats DAMPING 0.9 ITERATIONS 200 TOLERANCE 1e-8",
+        )
+        .unwrap();
         match ast {
-            QueryAst::GraphAnalyze { algorithm, relation_type, params } => {
+            QueryAst::GraphAnalyze {
+                algorithm,
+                relation_type,
+                params,
+            } => {
                 assert_eq!(algorithm, "pagerank");
                 assert_eq!(relation_type, "treats");
                 assert_eq!(params.damping_factor, Some(0.9));
@@ -6832,7 +6979,11 @@ mod tests {
     fn test_parse_graph_analyze_connected_components() {
         let ast = QueryParser::parse("GRAPH ANALYZE connected_components FROM causes").unwrap();
         match ast {
-            QueryAst::GraphAnalyze { algorithm, relation_type, .. } => {
+            QueryAst::GraphAnalyze {
+                algorithm,
+                relation_type,
+                ..
+            } => {
                 assert_eq!(algorithm, "connected_components");
                 assert_eq!(relation_type, "causes");
             }
@@ -6844,7 +6995,11 @@ mod tests {
     fn test_parse_graph_analyze_betweenness() {
         let ast = QueryParser::parse("GRAPH ANALYZE betweenness_centrality FROM treats").unwrap();
         match ast {
-            QueryAst::GraphAnalyze { algorithm, relation_type, .. } => {
+            QueryAst::GraphAnalyze {
+                algorithm,
+                relation_type,
+                ..
+            } => {
                 assert_eq!(algorithm, "betweenness_centrality");
                 assert_eq!(relation_type, "treats");
             }
@@ -6854,12 +7009,21 @@ mod tests {
 
     #[test]
     fn test_parse_graph_analyze_subgraph_with_labels() {
-        let ast = QueryParser::parse("GRAPH ANALYZE subgraph_extraction FROM treats LABELS Drug,Disease").unwrap();
+        let ast =
+            QueryParser::parse("GRAPH ANALYZE subgraph_extraction FROM treats LABELS Drug,Disease")
+                .unwrap();
         match ast {
-            QueryAst::GraphAnalyze { algorithm, relation_type, params } => {
+            QueryAst::GraphAnalyze {
+                algorithm,
+                relation_type,
+                params,
+            } => {
                 assert_eq!(algorithm, "subgraph_extraction");
                 assert_eq!(relation_type, "treats");
-                assert_eq!(params.vertex_labels, Some(vec!["Drug".to_string(), "Disease".to_string()]));
+                assert_eq!(
+                    params.vertex_labels,
+                    Some(vec!["Drug".to_string(), "Disease".to_string()])
+                );
             }
             _ => panic!("expected GraphAnalyze"),
         }
@@ -6892,10 +7056,9 @@ mod tests {
             other => panic!("expected GraphMatch, got {:?}", other),
         }
         // Canonical var:label form is unchanged.
-        let ast = QueryParser::parse(
-            "GRAPH MATCH (e:Event) -[r:triggers]-> (w:WorkOrder) RETURN e.id",
-        )
-        .unwrap();
+        let ast =
+            QueryParser::parse("GRAPH MATCH (e:Event) -[r:triggers]-> (w:WorkOrder) RETURN e.id")
+                .unwrap();
         match &ast {
             QueryAst::GraphMatch { pattern, .. } => {
                 assert_eq!(pattern.edges[0].label.as_deref(), Some("triggers"));
@@ -6909,11 +7072,16 @@ mod tests {
     #[test]
     fn test_parse_hybrid_select_from_graph_match() {
         let ast = QueryParser::parse(
-            "SELECT * FROM (GRAPH MATCH (d:Drug) -[e:treats]-> (dis:Disease) RETURN d.id, dis.id)"
-        ).unwrap();
+            "SELECT * FROM (GRAPH MATCH (d:Drug) -[e:treats]-> (dis:Disease) RETURN d.id, dis.id)",
+        )
+        .unwrap();
         match ast {
             QueryAst::Select { from, .. } => {
-                assert!(from.starts_with("__subquery__:"), "FROM should be a subquery, got: {}", from);
+                assert!(
+                    from.starts_with("__subquery__:"),
+                    "FROM should be a subquery, got: {}",
+                    from
+                );
             }
             _ => panic!("expected Select, got {:?}", ast),
         }
@@ -6939,7 +7107,9 @@ mod tests {
             "SELECT * FROM (GRAPH MATCH (d:Drug) -[e:treats]-> (dis:Disease) RETURN d.id) AS results"
         ).unwrap();
         match ast {
-            QueryAst::Select { from, from_alias, .. } => {
+            QueryAst::Select {
+                from, from_alias, ..
+            } => {
                 assert!(from.starts_with("__subquery__:"));
                 assert_eq!(from_alias, Some("results".to_string()));
             }
@@ -6956,12 +7126,10 @@ mod tests {
         assert!(QueryParser::parse("ROTATE TOKEN").is_err());
         assert!(QueryParser::parse("ROTATE TOKEN a b").is_err());
         // Policy plane: no data object access (gated by the admin gate).
-        assert!(
-            QueryParser::parse("ROTATE TOKEN alice")
-                .unwrap()
-                .required_action()
-                .is_none()
-        );
+        assert!(QueryParser::parse("ROTATE TOKEN alice")
+            .unwrap()
+            .required_action()
+            .is_none());
     }
 
     /// M2 T4.1: `ONLY` parses onto CLASS targets only (design §7.1) —
@@ -6983,7 +7151,10 @@ mod tests {
                 assert_eq!(action, Action::Read);
                 assert_eq!(
                     object,
-                    ObjectRef::Class { ns: "ns".into(), class: "C".into() }
+                    ObjectRef::Class {
+                        ns: "ns".into(),
+                        class: "C".into()
+                    }
                 );
                 assert_eq!(role, "r");
                 assert!(only);
@@ -6996,7 +7167,10 @@ mod tests {
             QueryAst::GrantPrivilege { object, only, .. } => {
                 assert_eq!(
                     object,
-                    ObjectRef::Class { ns: "_default".into(), class: "C".into() }
+                    ObjectRef::Class {
+                        ns: "_default".into(),
+                        class: "C".into()
+                    }
                 );
                 assert!(only);
             }
@@ -7019,12 +7193,14 @@ mod tests {
         // NAMESPACE target + ONLY is a hard error (cascade ≠ is_a inheritance).
         let err = QueryParser::parse("GRANT READ ON NAMESPACE x ONLY TO r").unwrap_err();
         assert!(
-            err.to_string().contains("ONLY is only valid on CLASS grants"),
+            err.to_string()
+                .contains("ONLY is only valid on CLASS grants"),
             "err: {err}"
         );
         let err = QueryParser::parse("REVOKE READ ON NAMESPACE x ONLY FROM r").unwrap_err();
         assert!(
-            err.to_string().contains("ONLY is only valid on CLASS grants"),
+            err.to_string()
+                .contains("ONLY is only valid on CLASS grants"),
             "err: {err}"
         );
     }
@@ -7060,10 +7236,8 @@ mod tests {
             other => panic!("expected GrantPrivilege, got {other:?}"),
         }
         // Case-insensitive tail; composes with ONLY and property lists.
-        match QueryParser::parse(
-            "GRANT WRITE ON CLASS C(a, b) ONLY TO r with grant option",
-        )
-        .unwrap()
+        match QueryParser::parse("GRANT WRITE ON CLASS C(a, b) ONLY TO r with grant option")
+            .unwrap()
         {
             QueryAst::GrantPrivilege {
                 only,
@@ -7117,7 +7291,10 @@ mod tests {
                 assert_eq!(action, Action::Read);
                 assert_eq!(
                     object,
-                    ObjectRef::Class { ns: "ns".into(), class: "C".into() }
+                    ObjectRef::Class {
+                        ns: "ns".into(),
+                        class: "C".into()
+                    }
                 );
                 assert_eq!(role, "r");
                 assert!(!only);
@@ -7129,11 +7306,17 @@ mod tests {
         // Property list + ONLY compose; bare class names land in _default.
         match QueryParser::parse("GRANT WRITE ON CLASS C(x) ONLY TO r").unwrap() {
             QueryAst::GrantPrivilege {
-                object, only, props, ..
+                object,
+                only,
+                props,
+                ..
             } => {
                 assert_eq!(
                     object,
-                    ObjectRef::Class { ns: "_default".into(), class: "C".into() }
+                    ObjectRef::Class {
+                        ns: "_default".into(),
+                        class: "C".into()
+                    }
                 );
                 assert!(only);
                 assert_eq!(props, vec!["x".to_string()]);
@@ -7155,12 +7338,14 @@ mod tests {
         // NAMESPACE cascade is not is_a inheritance: property lists rejected.
         let err = QueryParser::parse("GRANT READ ON NAMESPACE x(a) TO r").unwrap_err();
         assert!(
-            err.to_string().contains("property lists are only valid on CLASS grants"),
+            err.to_string()
+                .contains("property lists are only valid on CLASS grants"),
             "err: {err}"
         );
         let err = QueryParser::parse("REVOKE READ ON NAMESPACE x(a) FROM r").unwrap_err();
         assert!(
-            err.to_string().contains("property lists are only valid on CLASS grants"),
+            err.to_string()
+                .contains("property lists are only valid on CLASS grants"),
             "err: {err}"
         );
         // Malformed lists are hard errors.
@@ -7199,7 +7384,10 @@ mod tests {
                 assert_eq!(action, Action::Infer);
                 assert_eq!(
                     object,
-                    ObjectRef::Class { ns: "bio".into(), class: "Disease".into() }
+                    ObjectRef::Class {
+                        ns: "bio".into(),
+                        class: "Disease".into()
+                    }
                 );
             }
             other => panic!("expected GrantPrivilege, got {other:?}"),
@@ -7226,20 +7414,23 @@ mod tests {
             other => panic!("expected RevokePrivilege, got {other:?}"),
         }
         // RULE target: property lists and ONLY are hard errors.
-        let err =
-            QueryParser::parse("GRANT INFER ON RULE r(a) TO analyst").unwrap_err();
+        let err = QueryParser::parse("GRANT INFER ON RULE r(a) TO analyst").unwrap_err();
         assert!(
-            err.to_string().contains("property lists are only valid on CLASS grants"),
+            err.to_string()
+                .contains("property lists are only valid on CLASS grants"),
             "err: {err}"
         );
-        let err =
-            QueryParser::parse("GRANT INFER ON RULE r ONLY TO analyst").unwrap_err();
+        let err = QueryParser::parse("GRANT INFER ON RULE r ONLY TO analyst").unwrap_err();
         assert!(
-            err.to_string().contains("ONLY is only valid on CLASS grants"),
+            err.to_string()
+                .contains("ONLY is only valid on CLASS grants"),
             "err: {err}"
         );
         // INFER is a known action (READ|WRITE|DDL|INFER error string).
         let err = QueryParser::parse("GRANT FOO ON RULE r TO analyst").unwrap_err();
-        assert!(err.to_string().contains("READ|WRITE|DDL|INFER"), "err: {err}");
+        assert!(
+            err.to_string().contains("READ|WRITE|DDL|INFER"),
+            "err: {err}"
+        );
     }
 }

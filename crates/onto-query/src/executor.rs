@@ -15,8 +15,8 @@ use onto_core::{CoreError, Result};
 use onto_ontology::{DataType, Ontology, OntologyStore, Reasoner};
 #[cfg(feature = "sharding")]
 use onto_sharding::{ShardManager, ShardMap, ShardRouter};
-use onto_storage::LsmEngine;
 use onto_storage::IndexManager;
+use onto_storage::LsmEngine;
 use serde_json::{json, Map, Value};
 
 /// Parse a storage row from bytes. Tries binary format first (fast), then falls back to JSON.
@@ -840,13 +840,16 @@ impl AggState {
             // Unconditionally inserting every value into a HashSet is the OOM path
             // on multi-million-row aggregates.
             if track_distinct {
-                self.count_distinct.entry(col.to_string()).or_default().insert(val.clone());
+                self.count_distinct
+                    .entry(col.to_string())
+                    .or_default()
+                    .insert(val.clone());
             }
             if let Ok(n) = val.parse::<f64>() {
-                let entry = self
-                    .numeric
-                    .entry(col.to_string())
-                    .or_insert((0, 0.0, f64::MAX, f64::MIN));
+                let entry =
+                    self.numeric
+                        .entry(col.to_string())
+                        .or_insert((0, 0.0, f64::MAX, f64::MIN));
                 entry.0 += 1;
                 entry.1 += n;
                 if n < entry.2 {
@@ -889,7 +892,9 @@ impl AggState {
                 if agg.arg == "*" {
                     Value::Number(serde_json::Number::from(self.count_star))
                 } else if agg.distinct {
-                    let cnt = self.count_distinct.get(&agg.arg)
+                    let cnt = self
+                        .count_distinct
+                        .get(&agg.arg)
                         .map(|s| s.len())
                         .unwrap_or(0);
                     Value::Number(serde_json::Number::from(cnt))
@@ -1015,12 +1020,18 @@ impl QueryExecutor {
     // ---- Cache never expiresupdated incrementally on INSERTinvalidated on DELETE ----
     /// Warmup populates on startup.
     fn get_cached_row_count(&self, _engine: &LsmEngine, table: &str) -> Option<u64> {
-        let cache = self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = self
+            .row_count_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         cache.get(table).map(|&(count, _)| count)
     }
 
     fn set_cached_row_count(&self, table: &str, count: u64) {
-        let mut cache = self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self
+            .row_count_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         cache.insert(table.to_string(), (count, std::time::Instant::now()));
     }
 
@@ -1031,15 +1042,18 @@ impl QueryExecutor {
     /// that the in-memory increments never saw).
     pub fn save_row_counts_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         let counts: std::collections::BTreeMap<String, u64> = {
-            let cache = self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .iter()
-                .map(|(k, &(v, _))| (k.clone(), v))
-                .collect()
+            let cache = self
+                .row_count_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.iter().map(|(k, &(v, _))| (k.clone(), v)).collect()
         };
         let doc = serde_json::json!({ "version": 1, "counts": counts });
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&doc).map_err(std::io::Error::other)?)?;
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec(&doc).map_err(std::io::Error::other)?,
+        )?;
         std::fs::rename(&tmp, path)
     }
 
@@ -1061,7 +1075,10 @@ impl QueryExecutor {
             consume(path);
             return 0;
         };
-        let mut cache = self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self
+            .row_count_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut n = 0usize;
         for (table, count) in &counts {
             if let Some(c) = count.as_u64() {
@@ -1203,7 +1220,10 @@ impl QueryExecutor {
 
     /// True when the session namespace needs no class-name stamping.
     fn namespace_is_default(&self) -> bool {
-        let ns = self.current_namespace.lock().unwrap_or_else(|e| e.into_inner());
+        let ns = self
+            .current_namespace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         matches!(ns.as_str(), "" | "default" | "_default")
     }
 
@@ -1271,7 +1291,10 @@ impl QueryExecutor {
     /// `prepare_as` and policy-DDL handling in `run_as` light up when set.
     /// Also installs the materialized `is_a` closure so the PDP can expand
     /// grants down the subclass line (M2).
-    pub fn with_policy_service(mut self, svc: Arc<onto_ontology::policy_store::PolicyService>) -> Self {
+    pub fn with_policy_service(
+        mut self,
+        svc: Arc<onto_ontology::policy_store::PolicyService>,
+    ) -> Self {
         self.policy = Some(svc);
         self.refresh_policy_hierarchy();
         self
@@ -1442,12 +1465,7 @@ impl QueryExecutor {
     fn filter_columns(f: &FilterExpr, out: &mut Vec<String>) {
         use FilterExpr as F;
         match f {
-            F::Eq(c, v)
-            | F::Ne(c, v)
-            | F::Gt(c, v)
-            | F::Lt(c, v)
-            | F::Gte(c, v)
-            | F::Lte(c, v) => {
+            F::Eq(c, v) | F::Ne(c, v) | F::Gt(c, v) | F::Lt(c, v) | F::Gte(c, v) | F::Lte(c, v) => {
                 out.push(c.clone());
                 Self::literal_columns(v, out);
             }
@@ -1555,7 +1573,9 @@ impl QueryExecutor {
         let mut idx: std::collections::HashMap<String, Vec<String>> = Default::default();
         for f in facts {
             if f.predicate == "rdf:type" {
-                idx.entry(f.subject.clone()).or_default().push(f.object.clone());
+                idx.entry(f.subject.clone())
+                    .or_default()
+                    .push(f.object.clone());
             }
         }
         idx
@@ -1635,9 +1655,13 @@ impl QueryExecutor {
         self.derived_gate_from(
             actor,
             facts,
-            inferred
-                .iter()
-                .map(|f| (f.triple.clone(), format!("{:?}", f.rule), f.premises.clone())),
+            inferred.iter().map(|f| {
+                (
+                    f.triple.clone(),
+                    format!("{:?}", f.rule),
+                    f.premises.clone(),
+                )
+            }),
             ontology,
         )
     }
@@ -1656,15 +1680,7 @@ impl QueryExecutor {
         let svc = self.policy.clone()?;
         let derived = derived
             .into_iter()
-            .map(|(triple, rule, premises)| {
-                (
-                    triple,
-                    DerivedNode {
-                        rule,
-                        premises,
-                    },
-                )
-            })
+            .map(|(triple, rule, premises)| (triple, DerivedNode { rule, premises }))
             .collect();
         Some(DerivedGate {
             svc,
@@ -1678,7 +1694,12 @@ impl QueryExecutor {
 
     /// Per-fact adjudication; audits `RBAC deny: INFER on …` on denial.
     fn gate_allows(&self, gate: Option<&DerivedGate>, fact: &onto_ontology::InferredFact) -> bool {
-        self.gate_allows_parts(gate, &fact.triple, &format!("{:?}", fact.rule), &fact.premises)
+        self.gate_allows_parts(
+            gate,
+            &fact.triple,
+            &format!("{:?}", fact.rule),
+            &fact.premises,
+        )
     }
 
     /// [`Self::gate_allows`] with a string rule name (non-`RuleId` sources).
@@ -1784,16 +1805,15 @@ impl QueryExecutor {
         // references of a statement are checked against the statement's own
         // action — the model is per-statement (M1), so a WRITE statement's
         // filters/sources need WRITE, not READ.
-        let check_hard =
-            |set: &HashSet<String>, mode: bool, a: Action, base: &str| -> Result<()> {
-                if set.contains(base) {
-                    return Ok(());
-                }
-                if mode && !declared_set.contains(base) {
-                    return Ok(());
-                }
-                Err(self.prop_deny_error(actor, a, ns, class, base))
-            };
+        let check_hard = |set: &HashSet<String>, mode: bool, a: Action, base: &str| -> Result<()> {
+            if set.contains(base) {
+                return Ok(());
+            }
+            if mode && !declared_set.contains(base) {
+                return Ok(());
+            }
+            Err(self.prop_deny_error(actor, a, ns, class, base))
+        };
         // SOFT ref (ORDER BY / GROUP BY may name aliases or ordinals):
         // only declared-but-denied names are rejected.
         let check_soft = |set: &HashSet<String>, a: Action, base: &str| -> Result<()> {
@@ -1862,9 +1882,7 @@ impl QueryExecutor {
                                     hard.extend(w.over.partition_by.iter().cloned());
                                     soft.extend(w.over.order_by.iter().map(|o| o.column.clone()));
                                 }
-                                SelectItem::Expression(e) => {
-                                    Self::value_expr_columns(e, &mut hard)
-                                }
+                                SelectItem::Expression(e) => Self::value_expr_columns(e, &mut hard),
                             }
                         }
                     }
@@ -1937,9 +1955,11 @@ impl QueryExecutor {
                 conflict_column,
                 ..
             } => {
-                for raw in cols.iter().map(String::as_str).chain(std::iter::once(
-                    conflict_column.as_str(),
-                )) {
+                for raw in cols
+                    .iter()
+                    .map(String::as_str)
+                    .chain(std::iter::once(conflict_column.as_str()))
+                {
                     let base = Self::column_base_name(raw);
                     check_hard(&allowed, class_mode, action, base)?;
                 }
@@ -1950,7 +1970,9 @@ impl QueryExecutor {
                 Ok((true, None))
             }
             QueryAst::Update {
-                assignments, filter, ..
+                assignments,
+                filter,
+                ..
             } => {
                 for (col, val) in assignments {
                     let base = Self::column_base_name(col);
@@ -2062,7 +2084,10 @@ impl QueryExecutor {
         if scope.is_some() && !ast.is_read_only() {
             let catalog_writes: Vec<String> = names
                 .iter()
-                .filter(|n| n.split_once('.').is_some_and(|(p, _)| !registered.contains(p)))
+                .filter(|n| {
+                    n.split_once('.')
+                        .is_some_and(|(p, _)| !registered.contains(p))
+                })
                 .cloned()
                 .collect();
             if !catalog_writes.is_empty() {
@@ -2166,9 +2191,8 @@ impl QueryExecutor {
         let mut changed = false;
         if let Some(cols) = star_rewrite {
             if let A::Select { columns, .. } = &mut a {
-                *columns = SelectColumns::Columns(
-                    cols.into_iter().map(SelectItem::Column).collect(),
-                );
+                *columns =
+                    SelectColumns::Columns(cols.into_iter().map(SelectItem::Column).collect());
                 changed = true;
             }
         }
@@ -2262,10 +2286,7 @@ impl QueryExecutor {
         // types); the rest of the policy plane is `grant_change`. Every
         // statement — success or failure — leaves exactly one record
         // (design §17.5: GRANT/REVOKE/拒绝 各产生一条合规事件).
-        let event = if matches!(
-            ast,
-            A::AlterUserPassword { .. } | A::RotateToken { .. }
-        ) {
+        let event = if matches!(ast, A::AlterUserPassword { .. } | A::RotateToken { .. }) {
             "token_rotate"
         } else {
             "grant_change"
@@ -2485,9 +2506,10 @@ impl QueryExecutor {
                 format!("user '{id}' dropped")
             }
             A::AlterUserPassword { id, password } => {
-                let mut p = svc.engine.principal(id).ok_or_else(|| {
-                    CoreError::InvalidArgument(format!("no such user '{id}'"))
-                })?;
+                let mut p = svc
+                    .engine
+                    .principal(id)
+                    .ok_or_else(|| CoreError::InvalidArgument(format!("no such user '{id}'")))?;
                 // Epoch bump retires every token minted under the old password.
                 p.token_epoch += 1;
                 svc.upsert_principal(p)?;
@@ -2903,8 +2925,15 @@ impl QueryExecutor {
         edge_label: Option<&str>,
         _max_depth: usize,
     ) -> Result<Vec<Map<String, Value>>> {
-        let results =
-            self.plan_vector_search(&self.engine.engine_for_class(class), class, column, query_vector, top_k, None, &None)?;
+        let results = self.plan_vector_search(
+            &self.engine.engine_for_class(class),
+            class,
+            column,
+            query_vector,
+            top_k,
+            None,
+            &None,
+        )?;
 
         let Some(ref graph) = self.graph else {
             return Ok(results);
@@ -3422,7 +3451,11 @@ impl QueryExecutor {
         let engine = &self.engine;
 
         let mut ontologies = Vec::new();
-        let entries = self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default();
+        let entries = self
+            .engine
+            .default_engine()
+            .scan_prefix(b"__ontology__")
+            .unwrap_or_default();
         for (_key, val_bytes) in entries {
             if let Ok(ontology) = onto_ontology::Ontology::from_json_slice(&val_bytes) {
                 let mut classes = serde_json::Map::new();
@@ -3534,8 +3567,16 @@ impl QueryExecutor {
         for (key, val_bytes) in index_entries {
             let key_str = String::from_utf8_lossy(&key);
             if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&val_bytes) {
-                let class = meta.get("class").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let column = meta.get("column").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let class = meta
+                    .get("class")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let column = meta
+                    .get("column")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 if seen.contains(&(class.clone(), column.clone())) {
                     // Enrich the entry we already pushed from the index manager.
                     if let Some(slot) = indexes.iter_mut().find(|e| {
@@ -3567,7 +3608,10 @@ impl QueryExecutor {
         let mut seen_vec: std::collections::HashSet<String> = std::collections::HashSet::new();
         {
             for idx_engine in self.engine.all_engines() {
-                let mgr = idx_engine.vector_index_manager().read().unwrap_or_else(|e| e.into_inner());
+                let mgr = idx_engine
+                    .vector_index_manager()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
                 for meta in mgr.list_indexes() {
                     let key = format!("__vec_meta__{}__{}", meta.class, meta.column);
                     seen_vec.insert(key.clone());
@@ -3697,6 +3741,135 @@ impl QueryExecutor {
 
     /// Adds a superclass to an existing class in its ontology.
     /// Uses delete+put to ensure scan_prefix sees the update.
+    /// Find an ontology by name (exact or namespaced match).
+    fn load_ontology_by_name(
+        &self,
+        engine: &LsmEngine,
+        name: &str,
+    ) -> Result<onto_ontology::Ontology> {
+        let entries = engine.scan_prefix(b"__ontology__").unwrap_or_default();
+        for (k, val_bytes) in &entries {
+            let key_str = String::from_utf8_lossy(k);
+            if key_str == format!("__ontology__{}", name)
+                || key_str.ends_with(&format!("::{}", name))
+            {
+                return onto_ontology::Ontology::from_json_slice(val_bytes).map_err(|e| {
+                    onto_core::CoreError::corruption(format!("corrupt ontology '{}': {}", name, e))
+                });
+            }
+        }
+        Err(onto_core::CoreError::InvalidArgument(format!(
+            "Ontology '{}' not found",
+            name
+        )))
+    }
+
+    /// Adds a new class to an existing ontology (ALTER ONTOLOGY <name> ADD CLASS).
+    pub fn alter_ontology_add_class(
+        &self,
+        ontology_name: &str,
+        class_name: &str,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        let engine = &self.engine.default_engine();
+        let mut ontology = self.load_ontology_by_name(engine, ontology_name)?;
+
+        if ontology.classes.contains_key(class_name) {
+            return Err(onto_core::CoreError::InvalidArgument(format!(
+                "Class '{}' already exists in ontology '{}'",
+                class_name, ontology_name
+            )));
+        }
+
+        // Validate parent exists (in this ontology or merged namespace)
+        if let Some(p) = parent {
+            let ns = ontology
+                .namespace
+                .clone()
+                .unwrap_or_else(|| onto_ontology::DEFAULT_NAMESPACE.to_string());
+            let merged = self.ontology_store.merge_namespace_ontologies(engine, &ns)?;
+            if !merged.classes.contains_key(p) && !ontology.classes.contains_key(p) {
+                return Err(onto_core::CoreError::InvalidArgument(format!(
+                    "Parent class '{}' not found in ontology '{}' or namespace '{}'",
+                    p, ontology_name, ns
+                )));
+            }
+        }
+
+        let class = onto_ontology::Class {
+            name: class_name.to_string(),
+            description: None,
+            superclasses: parent.map(|p| vec![p.to_string()]).unwrap_or_default(),
+            properties: vec![],
+            equivalent_classes: vec![],
+            disjoint_with: vec![],
+            class_type: Default::default(),
+            restrictions: vec![],
+            unique_columns: vec![],
+        };
+        ontology.classes.insert(class_name.to_string(), class);
+        ontology.rebuild_indexes();
+
+        self.persist_ontology(engine, &ontology)
+    }
+
+    /// Adds a new property to an existing ontology (ALTER ONTOLOGY <name> ADD PROPERTY).
+    pub fn alter_ontology_add_property(
+        &self,
+        ontology_name: &str,
+        property_name: &str,
+        domain: &str,
+        range: &str,
+    ) -> Result<()> {
+        let engine = &self.engine.default_engine();
+        let mut ontology = self.load_ontology_by_name(engine, ontology_name)?;
+
+        // Validate domain class exists in this ontology or namespace
+        if !ontology.classes.contains_key(domain) {
+            let ns = ontology
+                .namespace
+                .clone()
+                .unwrap_or_else(|| onto_ontology::DEFAULT_NAMESPACE.to_string());
+            let merged = self.ontology_store.merge_namespace_ontologies(engine, &ns)?;
+            if !merged.classes.contains_key(domain) {
+                return Err(onto_core::CoreError::InvalidArgument(format!(
+                    "Domain class '{}' not found in ontology '{}'",
+                    domain, ontology_name
+                )));
+            }
+        }
+
+        let (data_type, range_class) = match onto_ontology::DataType::from_str(range) {
+            Some(dt) => (dt, None),
+            None => (onto_ontology::DataType::String, Some(range.to_string())),
+        };
+
+        let property = onto_ontology::Property {
+            name: property_name.to_string(),
+            description: None,
+            domain: domain.to_string(),
+            range: data_type,
+            range_class,
+            required: false,
+            multi_valued: false,
+            equivalent_properties: vec![],
+            inverse_of: None,
+            is_transitive: false,
+            is_symmetric: false,
+            is_functional: false,
+            subproperty_of: vec![],
+        };
+        ontology.properties.insert(property_name.to_string(), property);
+        if let Some(cls) = ontology.classes.get_mut(domain) {
+            if !cls.properties.contains(&property_name.to_string()) {
+                cls.properties.push(property_name.to_string());
+            }
+        }
+        ontology.rebuild_indexes();
+
+        self.persist_ontology(engine, &ontology)
+    }
+
     pub fn add_class_extends(&self, class_name: &str, parent_name: &str) -> Result<()> {
         let engine = &self.engine.default_engine();
         // Resolve the ontology that OWNS the class — the class may live in a
@@ -3780,9 +3953,7 @@ impl QueryExecutor {
             subproperty_of: vec![],
         };
 
-        ontology
-            .properties
-            .insert(name.to_string(), property);
+        ontology.properties.insert(name.to_string(), property);
         // Also add to class's property list
         if let Some(class) = ontology.classes.get_mut(domain) {
             if !class.properties.contains(&name.to_string()) {
@@ -4142,16 +4313,20 @@ impl QueryExecutor {
                 // Register/refresh class in row-count cache (SHOW CLASSES discovery)
                 match ast {
                     QueryAst::Insert { class, .. } => {
-                        let mut cache =
-                            self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut cache = self
+                            .row_count_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let entry = cache
                             .entry(class.clone())
                             .or_insert((0, std::time::Instant::now()));
                         entry.0 += 1;
                     }
                     QueryAst::BatchInsert { class, rows, .. } => {
-                        let mut cache =
-                            self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut cache = self
+                            .row_count_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let entry = cache
                             .entry(class.clone())
                             .or_insert((0, std::time::Instant::now()));
@@ -4261,7 +4436,10 @@ impl QueryExecutor {
             let table = match ast {
                 QueryAst::Insert { class, .. } => {
                     // Increment cached count by 1 (register class if new)
-                    let mut cache = self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cache = self
+                        .row_count_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let entry = cache
                         .entry(class.clone())
                         .or_insert((0, std::time::Instant::now()));
@@ -4270,7 +4448,10 @@ impl QueryExecutor {
                 }
                 QueryAst::BatchInsert { class, rows, .. } => {
                     // Increment cached count by batch size (register class if new)
-                    let mut cache = self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cache = self
+                        .row_count_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let entry = cache
                         .entry(class.clone())
                         .or_insert((0, std::time::Instant::now()));
@@ -4335,8 +4516,7 @@ impl QueryExecutor {
                         .unwrap_or_else(|e| e.into_inner())
                         .get(ast_hash);
                     if cached.is_some() {
-                        self.stat_plan_cache_hits
-                            .fetch_add(1, Ordering::Relaxed);
+                        self.stat_plan_cache_hits.fetch_add(1, Ordering::Relaxed);
                         cached
                     } else {
                         let plan = self
@@ -4350,13 +4530,11 @@ impl QueryExecutor {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .insert(ast_hash, p.clone());
-                                self.stat_plan_cache_misses
-                                    .fetch_add(1, Ordering::Relaxed);
+                                self.stat_plan_cache_misses.fetch_add(1, Ordering::Relaxed);
                                 Some(std::sync::Arc::new(p))
                             }
                             Err(e) => {
-                                self.stat_plan_cache_misses
-                                    .fetch_add(1, Ordering::Relaxed);
+                                self.stat_plan_cache_misses.fetch_add(1, Ordering::Relaxed);
                                 return Err(e);
                             }
                         }
@@ -4405,22 +4583,38 @@ impl QueryExecutor {
 
                         // COUNT(*) fast path: use cached row count for unfiltered queries
                         if Self::is_pure_count_star(columns) {
-                            if let Some((scan_table, scan_filter)) = Self::extract_simple_seqscan(&plan.root) {
+                            if let Some((scan_table, scan_filter)) =
+                                Self::extract_simple_seqscan(&plan.root)
+                            {
                                 if scan_filter.is_none() {
-                                    if let Some(cached) = self.get_cached_row_count(engine, &scan_table) {
-                                        tracing::info!("COUNT(*) cache hit (select_read): table={}, count={}", scan_table, cached);
+                                    if let Some(cached) =
+                                        self.get_cached_row_count(engine, &scan_table)
+                                    {
+                                        tracing::info!(
+                                            "COUNT(*) cache hit (select_read): table={}, count={}",
+                                            scan_table,
+                                            cached
+                                        );
                                         let mut row = serde_json::Map::new();
                                         let alias_name = match columns {
-                                            SelectColumns::Columns(items) => {
-                                                items.first().and_then(|item| {
+                                            SelectColumns::Columns(items) => items
+                                                .first()
+                                                .and_then(|item| {
                                                     if let SelectItem::Aggregate(a) = item {
-                                                        Some(a.alias.clone().unwrap_or_else(|| "COUNT(*)".to_string()))
-                                                    } else { None }
-                                                }).unwrap_or_else(|| "COUNT(*)".to_string())
-                                            }
+                                                        Some(a.alias.clone().unwrap_or_else(|| {
+                                                            "COUNT(*)".to_string()
+                                                        }))
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                                .unwrap_or_else(|| "COUNT(*)".to_string()),
                                             _ => "COUNT(*)".to_string(),
                                         };
-                                        row.insert(alias_name, serde_json::Value::Number(cached.into()));
+                                        row.insert(
+                                            alias_name,
+                                            serde_json::Value::Number(cached.into()),
+                                        );
                                         return Ok(QueryResult::Rows(vec![row]));
                                     }
                                 }
@@ -4471,7 +4665,10 @@ impl QueryExecutor {
                                 return Ok(result);
                             }
                             // Fallback: materialize all rows then aggregate
-                            tracing::info!("fallback_aggregation: materializing {} rows", rows.len());
+                            tracing::info!(
+                                "fallback_aggregation: materializing {} rows",
+                                rows.len()
+                            );
                             let result = self.execute_aggregation_read(
                                 engine,
                                 columns,
@@ -4707,7 +4904,11 @@ impl QueryExecutor {
                 // seconds) that the old background-thread version only bought
                 // latency while racing concurrent INSERT/SELECT against a
                 // half-built index.
-                tracing::info!(table = class.as_str(), column = column.as_str(), "Index creation started");
+                tracing::info!(
+                    table = class.as_str(),
+                    column = column.as_str(),
+                    "Index creation started"
+                );
                 {
                     let mut stats = self.runtime_stats.lock().unwrap_or_else(|e| e.into_inner());
                     stats.table_row_counts.remove(class);
@@ -4732,7 +4933,11 @@ impl QueryExecutor {
                 )))
             }
             QueryAst::CreateNgramIndex { class, column } => {
-                tracing::info!(table = class.as_str(), column = column.as_str(), "Ngram index creation started");
+                tracing::info!(
+                    table = class.as_str(),
+                    column = column.as_str(),
+                    "Ngram index creation started"
+                );
                 self.plan_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -4828,10 +5033,7 @@ impl QueryExecutor {
                 loop {
                     // Scan a batch of entries
                     let prefix = format!("{}::", class_owned);
-                    let entries = engine_clone.scan_prefix_limit(
-                        prefix.as_bytes(),
-                        batch_size,
-                    )?;
+                    let entries = engine_clone.scan_prefix_limit(prefix.as_bytes(), batch_size)?;
 
                     if entries.is_empty() {
                         break;
@@ -4847,7 +5049,10 @@ impl QueryExecutor {
 
                 // Stale COUNT(*) cache must not survive a truncate.
                 {
-                    let mut cache = self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cache = self
+                        .row_count_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     cache.remove(class);
                 }
                 if let Some(ref graph) = self.graph {
@@ -4857,7 +5062,9 @@ impl QueryExecutor {
                 let elapsed_ms = start.elapsed().as_millis();
                 Ok(QueryResult::Success(format!(
                     "TRUNCATE {}: {} row(s) deleted in {:.1}s",
-                    class, total_deleted, elapsed_ms as f64 / 1000.0
+                    class,
+                    total_deleted,
+                    elapsed_ms as f64 / 1000.0
                 )))
             }
             QueryAst::ShowTableStats { class } => {
@@ -4867,16 +5074,45 @@ impl QueryExecutor {
                 let elapsed_ms = start.elapsed().as_millis();
 
                 let mut stats = serde_json::Map::new();
-                stats.insert("table".to_string(), serde_json::Value::String(class.clone()));
-                stats.insert("live_entries".to_string(), serde_json::Value::Number(serde_json::Number::from(live)));
-                stats.insert("tombstones".to_string(), serde_json::Value::Number(serde_json::Number::from(tombstones)));
-                stats.insert("total_scanned".to_string(), serde_json::Value::Number(serde_json::Number::from(live + tombstones)));
-                stats.insert("tombstone_ratio".to_string(), serde_json::Value::String(
-                    if live + tombstones > 0 { format!("{:.1}%", tombstones as f64 / (live + tombstones) as f64 * 100.0) } else { "0%".to_string() }
-                ));
-                stats.insert("scan_time_ms".to_string(), serde_json::Value::Number(serde_json::Number::from(elapsed_ms as u64)));
-                stats.insert("has_index_source".to_string(), serde_json::Value::Bool(engine.has_index(class, "source")));
-                stats.insert("has_index_target".to_string(), serde_json::Value::Bool(engine.has_index(class, "target")));
+                stats.insert(
+                    "table".to_string(),
+                    serde_json::Value::String(class.clone()),
+                );
+                stats.insert(
+                    "live_entries".to_string(),
+                    serde_json::Value::Number(serde_json::Number::from(live)),
+                );
+                stats.insert(
+                    "tombstones".to_string(),
+                    serde_json::Value::Number(serde_json::Number::from(tombstones)),
+                );
+                stats.insert(
+                    "total_scanned".to_string(),
+                    serde_json::Value::Number(serde_json::Number::from(live + tombstones)),
+                );
+                stats.insert(
+                    "tombstone_ratio".to_string(),
+                    serde_json::Value::String(if live + tombstones > 0 {
+                        format!(
+                            "{:.1}%",
+                            tombstones as f64 / (live + tombstones) as f64 * 100.0
+                        )
+                    } else {
+                        "0%".to_string()
+                    }),
+                );
+                stats.insert(
+                    "scan_time_ms".to_string(),
+                    serde_json::Value::Number(serde_json::Number::from(elapsed_ms as u64)),
+                );
+                stats.insert(
+                    "has_index_source".to_string(),
+                    serde_json::Value::Bool(engine.has_index(class, "source")),
+                );
+                stats.insert(
+                    "has_index_target".to_string(),
+                    serde_json::Value::Bool(engine.has_index(class, "target")),
+                );
                 if tombstones > live / 2 {
                     stats.insert("recommendation".to_string(), serde_json::Value::String(
                         format!("High tombstone ratio ({}%). Consider running VACUUM TABLE {} to reclaim space.",
@@ -5297,7 +5533,11 @@ impl QueryExecutor {
             }
             QueryAst::DropOntology { name } => {
                 // Search for the ontology across all namespaces
-                let entries = self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default();
+                let entries = self
+                    .engine
+                    .default_engine()
+                    .scan_prefix(b"__ontology__")
+                    .unwrap_or_default();
                 let mut found = false;
                 for (key, val_bytes) in &entries {
                     if let Ok(ontology) = onto_ontology::Ontology::from_json_slice(val_bytes) {
@@ -5384,6 +5624,29 @@ impl QueryExecutor {
                     name, domain
                 )))
             }
+            QueryAst::AlterOntologyAddClass {
+                ontology,
+                class,
+                parent,
+            } => {
+                self.alter_ontology_add_class(ontology, class, parent.as_deref())?;
+                Ok(QueryResult::Success(format!(
+                    "Class '{}' added to ontology '{}'",
+                    class, ontology
+                )))
+            }
+            QueryAst::AlterOntologyAddProperty {
+                ontology,
+                property,
+                domain,
+                range,
+            } => {
+                self.alter_ontology_add_property(ontology, property, domain, range)?;
+                Ok(QueryResult::Success(format!(
+                    "Property '{}' added to ontology '{}' (domain={}, range={})",
+                    property, ontology, domain, range
+                )))
+            }
             QueryAst::AlterClassExtends {
                 class_name,
                 parent_name,
@@ -5404,7 +5667,10 @@ impl QueryExecutor {
                     class_name, disjoint_with
                 )))
             }
-            QueryAst::AlterClassUnique { class_name, columns } => {
+            QueryAst::AlterClassUnique {
+                class_name,
+                columns,
+            } => {
                 self.add_class_unique(class_name, columns)?;
                 Ok(QueryResult::Success(format!(
                     "Class '{}' now unique on ({})",
@@ -5469,8 +5735,7 @@ impl QueryExecutor {
                             .unwrap_or_else(|e| e.into_inner())
                             .get(ast_hash);
                         if cached.is_some() {
-                            self.stat_plan_cache_hits
-                                .fetch_add(1, Ordering::Relaxed);
+                            self.stat_plan_cache_hits.fetch_add(1, Ordering::Relaxed);
                             cached
                         } else {
                             // Plan cache miss - generate and cache plan
@@ -5485,13 +5750,11 @@ impl QueryExecutor {
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .insert(ast_hash, p.clone());
-                                    self.stat_plan_cache_misses
-                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.stat_plan_cache_misses.fetch_add(1, Ordering::Relaxed);
                                     Some(std::sync::Arc::new(p))
                                 }
                                 Err(e) => {
-                                    self.stat_plan_cache_misses
-                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.stat_plan_cache_misses.fetch_add(1, Ordering::Relaxed);
                                     return Err(e);
                                 }
                             }
@@ -5682,7 +5945,13 @@ impl QueryExecutor {
                 alias,
                 filter,
                 ..
-            } => self.plan_seq_scan(&self.engine.engine_for_class(table), table, alias.as_deref(), filter, None),
+            } => self.plan_seq_scan(
+                &self.engine.engine_for_class(table),
+                table,
+                alias.as_deref(),
+                filter,
+                None,
+            ),
             PlanNode::IndexScan {
                 table,
                 alias,
@@ -5705,7 +5974,15 @@ impl QueryExecutor {
                 ef_search,
                 filter,
                 ..
-            } => self.plan_vector_search(engine, table, column, query_vector, *top_k, *ef_search, filter),
+            } => self.plan_vector_search(
+                engine,
+                table,
+                column,
+                query_vector,
+                *top_k,
+                *ef_search,
+                filter,
+            ),
             PlanNode::Filter {
                 input, predicate, ..
             } => {
@@ -5724,7 +6001,9 @@ impl QueryExecutor {
                 } = input.as_ref()
                 {
                     let merged = match filter {
-                        Some(f) => FilterExpr::And(Box::new(f.clone()), Box::new(predicate.clone())),
+                        Some(f) => {
+                            FilterExpr::And(Box::new(f.clone()), Box::new(predicate.clone()))
+                        }
                         None => predicate.clone(),
                     };
                     let merged = Some(merged);
@@ -5780,13 +6059,20 @@ impl QueryExecutor {
                             if let Some(cached) = self.get_cached_row_count(engine, table) {
                                 let mut row = serde_json::Map::new();
                                 let alias_name = match columns {
-                                    SelectColumns::Columns(items) => {
-                                        items.first().and_then(|item| {
+                                    SelectColumns::Columns(items) => items
+                                        .first()
+                                        .and_then(|item| {
                                             if let SelectItem::Aggregate(a) = item {
-                                                Some(a.alias.clone().unwrap_or_else(|| "COUNT(*)".to_string()))
-                                            } else { None }
-                                        }).unwrap_or_else(|| "COUNT(*)".to_string())
-                                    }
+                                                Some(
+                                                    a.alias
+                                                        .clone()
+                                                        .unwrap_or_else(|| "COUNT(*)".to_string()),
+                                                )
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or_else(|| "COUNT(*)".to_string()),
                                     _ => "COUNT(*)".to_string(),
                                 };
                                 row.insert(alias_name, Value::Number(cached.into()));
@@ -5795,9 +6081,20 @@ impl QueryExecutor {
                         }
                         // Count-only scan (with or without filter): never materializes Maps.
                         if Self::is_pure_count_star(columns) {
-                            return self.plan_seq_scan_count_only(&self.engine.engine_for_class(table), table, filter, columns);
+                            return self.plan_seq_scan_count_only(
+                                &self.engine.engine_for_class(table),
+                                table,
+                                filter,
+                                columns,
+                            );
                         }
-                        self.plan_seq_scan(&self.engine.engine_for_class(table), table, alias.as_deref(), filter, Some(columns))?
+                        self.plan_seq_scan(
+                            &self.engine.engine_for_class(table),
+                            table,
+                            alias.as_deref(),
+                            filter,
+                            Some(columns),
+                        )?
                     } else {
                         self.execute_plan_node(input, engine)?
                     }
@@ -5900,8 +6197,12 @@ impl QueryExecutor {
             } => {
                 let left_rows = self.execute_plan_node(left, engine)?;
                 self.execute_index_nested_loop_join(
-                    engine, left_rows, right_table, right_alias.as_deref(),
-                    join_clause, index_column,
+                    engine,
+                    left_rows,
+                    right_table,
+                    right_alias.as_deref(),
+                    join_clause,
+                    index_column,
                 )
             }
             PlanNode::Sort {
@@ -6306,10 +6607,7 @@ impl QueryExecutor {
                 if let Ok(serde_json::Value::Object(mut doc)) =
                     serde_json::from_slice::<serde_json::Value>(val_bytes)
                 {
-                    let cls = doc
-                        .get("__class__")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                    let cls = doc.get("__class__").and_then(|v| v.as_str()).unwrap_or("");
                     if !scan_classes.contains(cls) {
                         return Ok(true);
                     }
@@ -6335,10 +6633,11 @@ impl QueryExecutor {
             // Key-ordered streaming merge over memtable + SSTs: no O(table)
             // key/value materialization.
             if let Some(txn_id) = active_txn_id {
-                self.engine.txn_for_each_live_prefix(txn_id, prefix.as_bytes(), |k, v| {
-                    on_row(k, v)?;
-                    Ok(())
-                })?;
+                self.engine
+                    .txn_for_each_live_prefix(txn_id, prefix.as_bytes(), |k, v| {
+                        on_row(k, v)?;
+                        Ok(())
+                    })?;
             } else {
                 engine.for_each_live_prefix_until(prefix.as_bytes(), None, None, &mut on_row)?;
             }
@@ -6361,10 +6660,7 @@ impl QueryExecutor {
         let Some(FilterExpr::Like(col, pattern)) = filter.as_ref() else {
             return Ok(None);
         };
-        let Some(needle) = pattern
-            .strip_prefix('%')
-            .and_then(|p| p.strip_suffix('%'))
-        else {
+        let Some(needle) = pattern.strip_prefix('%').and_then(|p| p.strip_suffix('%')) else {
             return Ok(None);
         };
         if needle.is_empty() || needle.contains('%') || needle.contains('_') {
@@ -6490,8 +6786,7 @@ impl QueryExecutor {
         }
         match columns {
             SelectColumns::Columns(items) => items.iter().all(|item| {
-                matches!(item, SelectItem::Column(_))
-                    && !Self::columns_have_aggregates(columns)
+                matches!(item, SelectItem::Column(_)) && !Self::columns_have_aggregates(columns)
             }),
             _ => false,
         }
@@ -6526,15 +6821,17 @@ impl QueryExecutor {
         let mut columns: Option<&SelectColumns> = None;
         loop {
             match node {
-                PlanNode::Projection { input, columns: cols, .. } => {
+                PlanNode::Projection {
+                    input,
+                    columns: cols,
+                    ..
+                } => {
                     if Self::columns_have_aggregates(cols) {
                         return Ok(None);
                     }
                     match cols {
                         SelectColumns::Columns(items)
-                            if items
-                                .iter()
-                                .all(|i| matches!(i, SelectItem::Column(_))) =>
+                            if items.iter().all(|i| matches!(i, SelectItem::Column(_))) =>
                         {
                             columns = Some(cols);
                             node = input;
@@ -6566,9 +6863,10 @@ impl QueryExecutor {
                 {
                     // Fuse parent predicate with the scan's own filter.
                     let fused = match inner.clone() {
-                        Some(existing) => {
-                            Some(FilterExpr::And(Box::new(existing), Box::new(predicate.clone())))
-                        }
+                        Some(existing) => Some(FilterExpr::And(
+                            Box::new(existing),
+                            Box::new(predicate.clone()),
+                        )),
                         None => Some(predicate.clone()),
                     };
                     (table, alias, fused)
@@ -6579,8 +6877,15 @@ impl QueryExecutor {
             _ => return Ok(None),
         };
 
-        let mut rows =
-            self.plan_seq_scan_windowed(&self.engine.engine_for_class(table), table, alias.as_deref(), &filter, columns, skip, take)?;
+        let mut rows = self.plan_seq_scan_windowed(
+            &self.engine.engine_for_class(table),
+            table,
+            alias.as_deref(),
+            &filter,
+            columns,
+            skip,
+            take,
+        )?;
         if let Some(cols) = columns {
             rows = rows
                 .iter()
@@ -6677,9 +6982,7 @@ impl QueryExecutor {
                                     }
                                     d.insert(
                                         "__pk__".to_string(),
-                                        Value::String(
-                                            String::from_utf8_lossy(key).to_string(),
-                                        ),
+                                        Value::String(String::from_utf8_lossy(key).to_string()),
                                     );
                                     doc = Some(d);
                                 }
@@ -6754,17 +7057,15 @@ impl QueryExecutor {
                 }
                 let prefix = format!("{}::", scan_class);
                 if let Some(txn_id) = active_txn_id {
-                    self.engine.txn_for_each_live_prefix(txn_id, prefix.as_bytes(), |k, v| {
-                        handle(k, v)?;
-                        Ok(())
-                    })?;
+                    self.engine
+                        .txn_for_each_live_prefix(txn_id, prefix.as_bytes(), |k, v| {
+                            handle(k, v)?;
+                            Ok(())
+                        })?;
                 } else {
-                    engine.for_each_live_prefix_until(
-                        prefix.as_bytes(),
-                        None,
-                        None,
-                        |k, v| handle(k, v),
-                    )?;
+                    engine.for_each_live_prefix_until(prefix.as_bytes(), None, None, |k, v| {
+                        handle(k, v)
+                    })?;
                 }
             }
         }
@@ -6837,9 +7138,7 @@ impl QueryExecutor {
                                     if let Some(mut doc) = brow.to_map() {
                                         doc.insert(
                                             "__pk__".to_string(),
-                                            Value::String(
-                                                String::from_utf8_lossy(pk).to_string(),
-                                            ),
+                                            Value::String(String::from_utf8_lossy(pk).to_string()),
                                         );
                                         rows.push(doc);
                                     }
@@ -6877,7 +7176,13 @@ impl QueryExecutor {
         }
 
         // ---- No index on any hierarchy classfull scan is the only option -----
-        self.plan_seq_scan(&self.engine.engine_for_class(table), table, alias, filter, None)
+        self.plan_seq_scan(
+            &self.engine.engine_for_class(table),
+            table,
+            alias,
+            filter,
+            None,
+        )
     }
 
     /// Plan-driven index lookup (point query).
@@ -7180,7 +7485,8 @@ impl QueryExecutor {
     ) -> Result<Vec<Map<String, Value>>> {
         let right_alias = join.alias.as_deref().unwrap_or(&join.table);
         let (left_col_raw, right_col_raw) = Self::resolve_join_columns(&join.on)?;
-        let (left_col, right_col) = Self::fix_join_columns(&left_rows, &right_rows, &left_col_raw, &right_col_raw);
+        let (left_col, right_col) =
+            Self::fix_join_columns(&left_rows, &right_rows, &left_col_raw, &right_col_raw);
         let join_type = join.join_type;
 
         let mut result = Vec::new();
@@ -7197,13 +7503,25 @@ impl QueryExecutor {
             }
 
             // For LEFT/FULL JOIN: emit left row with NULLs for right columns if no match
-            if !matched && matches!(join_type, crate::parser::JoinType::Left | crate::parser::JoinType::Full) {
-                result.push(Self::merge_join_row_null_right(left_row, right_rows.first(), right_alias));
+            if !matched
+                && matches!(
+                    join_type,
+                    crate::parser::JoinType::Left | crate::parser::JoinType::Full
+                )
+            {
+                result.push(Self::merge_join_row_null_right(
+                    left_row,
+                    right_rows.first(),
+                    right_alias,
+                ));
             }
         }
 
         // For RIGHT/FULL JOIN: emit right rows with NULLs for left columns if no match
-        if matches!(join_type, crate::parser::JoinType::Right | crate::parser::JoinType::Full) {
+        if matches!(
+            join_type,
+            crate::parser::JoinType::Right | crate::parser::JoinType::Full
+        ) {
             for right_row in &right_rows {
                 let right_val = Self::resolve_column_value(right_row, &right_col);
                 let mut matched = false;
@@ -7215,7 +7533,11 @@ impl QueryExecutor {
                     }
                 }
                 if !matched {
-                    result.push(Self::merge_join_row_null_left(right_row, left_rows.first(), right_alias));
+                    result.push(Self::merge_join_row_null_left(
+                        right_row,
+                        left_rows.first(),
+                        right_alias,
+                    ));
                 }
             }
         }
@@ -7231,10 +7553,13 @@ impl QueryExecutor {
     ) -> Result<Vec<Map<String, Value>>> {
         let right_alias = join.alias.as_deref().unwrap_or(&join.table);
         let (left_col_raw, right_col_raw) = Self::resolve_join_columns(&join.on)?;
-        let (left_col, right_col) = Self::fix_join_columns(&left_rows, &right_rows, &left_col_raw, &right_col_raw);
+        let (left_col, right_col) =
+            Self::fix_join_columns(&left_rows, &right_rows, &left_col_raw, &right_col_raw);
         let join_type = join.join_type;
-        let track_right_unmatched =
-            matches!(join_type, crate::parser::JoinType::Right | crate::parser::JoinType::Full);
+        let track_right_unmatched = matches!(
+            join_type,
+            crate::parser::JoinType::Right | crate::parser::JoinType::Full
+        );
 
         // Build hash table on right side, carrying each row's position so
         // RIGHT/FULL match marking is O(1) per pair. (Looking the position up
@@ -7271,8 +7596,17 @@ impl QueryExecutor {
             }
 
             // For LEFT/FULL JOIN: emit left row with NULLs if no match
-            if !matched && matches!(join_type, crate::parser::JoinType::Left | crate::parser::JoinType::Full) {
-                result.push(Self::merge_join_row_null_right(left_row, right_rows.first(), right_alias));
+            if !matched
+                && matches!(
+                    join_type,
+                    crate::parser::JoinType::Left | crate::parser::JoinType::Full
+                )
+            {
+                result.push(Self::merge_join_row_null_right(
+                    left_row,
+                    right_rows.first(),
+                    right_alias,
+                ));
             }
         }
 
@@ -7280,7 +7614,11 @@ impl QueryExecutor {
         if track_right_unmatched {
             for (idx, right_row) in right_rows.iter().enumerate() {
                 if !matched_right[idx] {
-                    result.push(Self::merge_join_row_null_left(right_row, left_rows.first(), right_alias));
+                    result.push(Self::merge_join_row_null_left(
+                        right_row,
+                        left_rows.first(),
+                        right_alias,
+                    ));
                 }
             }
         }
@@ -7475,14 +7813,7 @@ impl QueryExecutor {
                     Self::SWAP_MAX_BUILD_ROWS,
                 )? {
                     return self.execute_hash_join_swapped(
-                        build_rows,
-                        left,
-                        join,
-                        engine,
-                        read_mode,
-                        needed,
-                        &build_col,
-                        &probe_col,
+                        build_rows, left, join, engine, read_mode, needed, &build_col, &probe_col,
                         sink,
                     );
                 }
@@ -7496,10 +7827,14 @@ impl QueryExecutor {
         };
         let right_alias = join.alias.as_deref().unwrap_or(&join.table);
         let join_type = join.join_type;
-        let track_left_unmatched =
-            matches!(join_type, crate::parser::JoinType::Left | crate::parser::JoinType::Full);
-        let track_right_unmatched =
-            matches!(join_type, crate::parser::JoinType::Right | crate::parser::JoinType::Full);
+        let track_left_unmatched = matches!(
+            join_type,
+            crate::parser::JoinType::Left | crate::parser::JoinType::Full
+        );
+        let track_right_unmatched = matches!(
+            join_type,
+            crate::parser::JoinType::Right | crate::parser::JoinType::Full
+        );
 
         // Which ON operand resolves against the fully-scanned build side.
         let build_has_left = left_rows
@@ -7598,8 +7933,11 @@ impl QueryExecutor {
         if track_left_unmatched {
             for (idx, left_row) in left_rows.iter().enumerate() {
                 if !matched_left[idx] {
-                    let row =
-                        Self::merge_join_row_null_right(left_row, right_sample.as_ref(), right_alias);
+                    let row = Self::merge_join_row_null_right(
+                        left_row,
+                        right_sample.as_ref(),
+                        right_alias,
+                    );
                     let row = match needed {
                         Some(n) => Self::slim_row(row, n),
                         None => row,
@@ -7622,7 +7960,8 @@ impl QueryExecutor {
     ) -> Result<Vec<Map<String, Value>>> {
         let right_alias = join.alias.as_deref().unwrap_or(&join.table);
         let (left_col_raw, right_col_raw) = Self::resolve_join_columns(&join.on)?;
-        let (left_col, right_col) = Self::fix_join_columns(&left_rows, &right_rows, &left_col_raw, &right_col_raw);
+        let (left_col, right_col) =
+            Self::fix_join_columns(&left_rows, &right_rows, &left_col_raw, &right_col_raw);
         let join_type = join.join_type;
 
         // Resolve each row's sort key ONCE. The previous comparator re-resolved
@@ -7676,7 +8015,11 @@ impl QueryExecutor {
                             }
                             matched_left.insert(li2);
                             matched_right.insert(ri);
-                            result.push(Self::merge_join_row(&left[li2].1, &right[ri].1, right_alias));
+                            result.push(Self::merge_join_row(
+                                &left[li2].1,
+                                &right[ri].1,
+                                right_alias,
+                            ));
                             li2 += 1;
                         }
                         ri += 1;
@@ -7694,7 +8037,10 @@ impl QueryExecutor {
         }
 
         // For LEFT/FULL JOIN: emit unmatched left rows with NULLs
-        if matches!(join_type, crate::parser::JoinType::Left | crate::parser::JoinType::Full) {
+        if matches!(
+            join_type,
+            crate::parser::JoinType::Left | crate::parser::JoinType::Full
+        ) {
             for (idx, (_, left_row)) in left.iter().enumerate() {
                 if !matched_left.contains(&idx) {
                     result.push(Self::merge_join_row_null_right(
@@ -7707,7 +8053,10 @@ impl QueryExecutor {
         }
 
         // For RIGHT/FULL JOIN: emit unmatched right rows with NULLs
-        if matches!(join_type, crate::parser::JoinType::Right | crate::parser::JoinType::Full) {
+        if matches!(
+            join_type,
+            crate::parser::JoinType::Right | crate::parser::JoinType::Full
+        ) {
             for (idx, (_, right_row)) in right.iter().enumerate() {
                 if !matched_right.contains(&idx) {
                     result.push(Self::merge_join_row_null_left(
@@ -7789,7 +8138,10 @@ impl QueryExecutor {
             // Debug-format key keeps probe types distinct ("1" vs 1).
             let cache_key = format!("{:?}", val);
             if !probe_cache.contains_key(&cache_key) && probe_cache.len() < 8192 {
-                probe_cache.insert(cache_key.clone(), self.inlj_lookup_rows(engine, right_table, index_column, val, &class_hierarchy));
+                probe_cache.insert(
+                    cache_key.clone(),
+                    self.inlj_lookup_rows(engine, right_table, index_column, val, &class_hierarchy),
+                );
             }
 
             if let Some(right_rows) = probe_cache.get(&cache_key) {
@@ -7798,7 +8150,9 @@ impl QueryExecutor {
                 }
             } else {
                 // Cache saturated: probe directly without caching.
-                for right_row in self.inlj_lookup_rows(engine, right_table, index_column, val, &class_hierarchy) {
+                for right_row in
+                    self.inlj_lookup_rows(engine, right_table, index_column, val, &class_hierarchy)
+                {
                     result.push(Self::merge_join_row(left_row, &right_row, alias));
                 }
             }
@@ -7818,8 +8172,13 @@ impl QueryExecutor {
     ) -> Vec<Map<String, Value>> {
         // Index lookup: find primary keys, then fetch rows
         let pkeys = {
-            let index_mgr = engine.index_manager().read().unwrap_or_else(|e| e.into_inner());
-            index_mgr.lookup_eq_read(right_table, index_column, json_val).unwrap_or_default()
+            let index_mgr = engine
+                .index_manager()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            index_mgr
+                .lookup_eq_read(right_table, index_column, json_val)
+                .unwrap_or_default()
         };
         let mut rows = Vec::new();
         for pk in &pkeys {
@@ -7827,7 +8186,10 @@ impl QueryExecutor {
                 if let Some(brow) = onto_core::binary_row::BinaryRow::parse(&val_bytes) {
                     if brow.class_in_hierarchy(class_hierarchy) {
                         if let Some(mut doc) = brow.to_map() {
-                            doc.insert("__pk__".to_string(), Value::String(String::from_utf8_lossy(pk).to_string()));
+                            doc.insert(
+                                "__pk__".to_string(),
+                                Value::String(String::from_utf8_lossy(pk).to_string()),
+                            );
                             rows.push(doc);
                         }
                     }
@@ -7979,7 +8341,11 @@ impl QueryExecutor {
 
         // Cache miss: scan all ontologies and merge
         let mut merged = onto_ontology::Ontology::new("__merged__");
-        let entries = self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default();
+        let entries = self
+            .engine
+            .default_engine()
+            .scan_prefix(b"__ontology__")
+            .unwrap_or_default();
         for (_key, val_bytes) in entries {
             if let Ok(ontology) = onto_ontology::Ontology::from_json_slice(&val_bytes) {
                 for (name, class) in &ontology.classes {
@@ -8039,7 +8405,11 @@ impl QueryExecutor {
     /// Returns classes that are disjoint with the given class.
     fn get_disjoint_classes(&self, _engine: &LsmEngine, class: &str) -> HashSet<String> {
         let mut disjoint = HashSet::new();
-        let entries = self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default();
+        let entries = self
+            .engine
+            .default_engine()
+            .scan_prefix(b"__ontology__")
+            .unwrap_or_default();
         for (_key, val_bytes) in entries {
             if let Ok(ontology) = onto_ontology::Ontology::from_json_slice(&val_bytes) {
                 if let Some(class_def) = ontology.classes.get(class) {
@@ -8157,17 +8527,41 @@ impl QueryExecutor {
     fn execute_explain(&self, query: &QueryAst, engine: &LsmEngine) -> Result<QueryResult> {
         // Handle graph queries with specialized explain
         match query {
-            QueryAst::GraphMatch { pattern, filter, returns } => {
+            QueryAst::GraphMatch {
+                pattern,
+                filter,
+                returns,
+            } => {
                 return self.explain_graph_match(pattern, filter, returns);
             }
-            QueryAst::GraphAnalyze { algorithm, relation_type, params } => {
+            QueryAst::GraphAnalyze {
+                algorithm,
+                relation_type,
+                params,
+            } => {
                 return self.explain_graph_analyze(algorithm, relation_type, params);
             }
-            QueryAst::GraphShortestPath { from_id, to_id, max_depth } => {
+            QueryAst::GraphShortestPath {
+                from_id,
+                to_id,
+                max_depth,
+            } => {
                 return self.explain_graph_shortest_path(from_id, to_id, *max_depth);
             }
-            QueryAst::GraphTraverse { start_id, direction, edge_label, max_depth, filter } => {
-                return self.explain_graph_traverse(start_id, *direction, edge_label.as_deref(), *max_depth, filter);
+            QueryAst::GraphTraverse {
+                start_id,
+                direction,
+                edge_label,
+                max_depth,
+                filter,
+            } => {
+                return self.explain_graph_traverse(
+                    start_id,
+                    *direction,
+                    edge_label.as_deref(),
+                    *max_depth,
+                    filter,
+                );
             }
             _ => {}
         }
@@ -8255,20 +8649,35 @@ impl QueryExecutor {
         };
 
         // Cache status for each relation type
-        let cache_status: Vec<serde_json::Value> = relation_types.iter().map(|rt| {
-            let status = self.graph.as_ref()
-                .map(|g| format!("{:?}", g.cache_status(rt).status))
-                .unwrap_or_else(|| "no_graph_store".to_string());
-            json!({
-                "relation": rt,
-                "status": status
+        let cache_status: Vec<serde_json::Value> = relation_types
+            .iter()
+            .map(|rt| {
+                let status = self
+                    .graph
+                    .as_ref()
+                    .map(|g| format!("{:?}", g.cache_status(rt).status))
+                    .unwrap_or_else(|| "no_graph_store".to_string());
+                json!({
+                    "relation": rt,
+                    "status": status
+                })
             })
-        }).collect();
+            .collect();
 
         // Pattern description
-        let pattern_desc = pattern.edges.iter().map(|e| {
-            format!("({}) -[{}]-> ({})", e.from, e.label.as_deref().unwrap_or("?"), e.to)
-        }).collect::<Vec<_>>().join(" ");
+        let pattern_desc = pattern
+            .edges
+            .iter()
+            .map(|e| {
+                format!(
+                    "({}) -[{}]-> ({})",
+                    e.from,
+                    e.label.as_deref().unwrap_or("?"),
+                    e.to
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
 
         let plan_json = json!({
             "type": "GRAPH MATCH",
@@ -8296,11 +8705,15 @@ impl QueryExecutor {
         relation_type: &str,
         params: &crate::parser::GraphAnalyzeParams,
     ) -> Result<QueryResult> {
-        let cache_status = self.graph.as_ref()
+        let cache_status = self
+            .graph
+            .as_ref()
             .map(|g| format!("{:?}", g.cache_status(relation_type).status))
             .unwrap_or_else(|| "no_graph_store".to_string());
 
-        let edge_count = self.graph.as_ref()
+        let edge_count = self
+            .graph
+            .as_ref()
             .and_then(|g| {
                 if g.is_relation_loaded(relation_type) {
                     Some(g.cache_status(relation_type).edge_count)
@@ -8370,7 +8783,8 @@ impl QueryExecutor {
         filter: &Option<FilterExpr>,
     ) -> Result<QueryResult> {
         let cache_status = edge_label.map(|label| {
-            self.graph.as_ref()
+            self.graph
+                .as_ref()
                 .map(|g| format!("{:?}", g.cache_status(label).status))
                 .unwrap_or_else(|| "no_graph_store".to_string())
         });
@@ -8497,7 +8911,10 @@ impl QueryExecutor {
                 "object".to_string(),
                 Value::String(fact.triple.object.clone()),
             );
-            row.insert("rule".to_string(), Value::String(format!("{:?}", fact.rule)));
+            row.insert(
+                "rule".to_string(),
+                Value::String(format!("{:?}", fact.rule)),
+            );
             let premises: Vec<Value> = fact
                 .premises
                 .iter()
@@ -8539,7 +8956,10 @@ impl QueryExecutor {
 
         let ontology = match class_name {
             Some("*") | None => self.get_merged_ontology(engine),
-            Some(c) => match self.ontology_store.find_ontology_for_class_global(engine, c)? {
+            Some(c) => match self
+                .ontology_store
+                .find_ontology_for_class_global(engine, c)?
+            {
                 Some(o) => o,
                 None => {
                     return Err(CoreError::InvalidArgument(format!(
@@ -8561,12 +8981,7 @@ impl QueryExecutor {
         let wanted: Option<std::collections::HashSet<String>> = if rules.is_empty() {
             None
         } else {
-            Some(
-                rules
-                    .iter()
-                    .map(|r| Self::normalize_rule_name(r))
-                    .collect(),
-            )
+            Some(rules.iter().map(|r| Self::normalize_rule_name(r)).collect())
         };
         let matches_rules = |fact: &onto_ontology::InferredFact| -> bool {
             match &wanted {
@@ -8597,7 +9012,10 @@ impl QueryExecutor {
                     "object".to_string(),
                     Value::String(fact.triple.object.clone()),
                 );
-                row.insert("rule".to_string(), Value::String(format!("{:?}", fact.rule)));
+                row.insert(
+                    "rule".to_string(),
+                    Value::String(format!("{:?}", fact.rule)),
+                );
                 rows.push(row);
             }
             return Ok(QueryResult::Rows(rows));
@@ -8678,7 +9096,10 @@ impl QueryExecutor {
 
         let ontology = match class_name {
             Some("*") | None => self.get_merged_ontology(engine),
-            Some(c) => match self.ontology_store.find_ontology_for_class_global(engine, c)? {
+            Some(c) => match self
+                .ontology_store
+                .find_ontology_for_class_global(engine, c)?
+            {
                 Some(o) => o,
                 None => {
                     return Err(CoreError::InvalidArgument(format!(
@@ -8696,12 +9117,7 @@ impl QueryExecutor {
         let wanted: Option<std::collections::HashSet<String>> = if rules.is_empty() {
             None
         } else {
-            Some(
-                rules
-                    .iter()
-                    .map(|r| Self::normalize_rule_name(r))
-                    .collect(),
-            )
+            Some(rules.iter().map(|r| Self::normalize_rule_name(r)).collect())
         };
 
         let mut batch: Vec<Map<String, Value>> = Vec::with_capacity(Self::STREAM_BATCH_ROWS);
@@ -8806,8 +9222,10 @@ impl QueryExecutor {
             names.sort();
             names
         } else {
-            let mut names: Vec<String> =
-                self.get_class_hierarchy(engine, class_name).into_iter().collect();
+            let mut names: Vec<String> = self
+                .get_class_hierarchy(engine, class_name)
+                .into_iter()
+                .collect();
             names.sort();
             names
         };
@@ -8856,8 +9274,7 @@ impl QueryExecutor {
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.is_empty());
                         if let (Some(src), Some(tgt)) = (src, tgt) {
-                            let rel =
-                                scan_class.rsplit('.').next().unwrap_or(scan_class.as_str());
+                            let rel = scan_class.rsplit('.').next().unwrap_or(scan_class.as_str());
                             facts.push(onto_ontology::Triple::new(src, rel, tgt));
                         }
                         for (prop_name, prop_def) in &onto.properties {
@@ -8869,9 +9286,8 @@ impl QueryExecutor {
                                         serde_json::Value::String(s) => s.clone(),
                                         other => other.to_string(),
                                     };
-                                    facts.push(onto_ontology::Triple::new(
-                                        &pk, prop_name, &val_str,
-                                    ));
+                                    facts
+                                        .push(onto_ontology::Triple::new(&pk, prop_name, &val_str));
                                 }
                             }
                         }
@@ -9339,7 +9755,12 @@ impl QueryExecutor {
         // Namespace per class: scan ontology entries (merged drops namespace info)
         let mut class_ns: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
-        for (_key, val_bytes) in self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default() {
+        for (_key, val_bytes) in self
+            .engine
+            .default_engine()
+            .scan_prefix(b"__ontology__")
+            .unwrap_or_default()
+        {
             if let Ok(onto) = onto_ontology::Ontology::from_json_slice(&val_bytes) {
                 let ns = onto
                     .namespace
@@ -9397,7 +9818,10 @@ impl QueryExecutor {
 
         // Observed-only classes (data present, no ontology entry)
         {
-            let cache = self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = self
+                .row_count_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut extras: Vec<String> = cache
                 .keys()
                 .filter(|k| !seen.contains(*k) && !k.starts_with('_') && !hide(k))
@@ -9453,7 +9877,12 @@ impl QueryExecutor {
             }
         }
 
-        for (_key, val_bytes) in self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default() {
+        for (_key, val_bytes) in self
+            .engine
+            .default_engine()
+            .scan_prefix(b"__ontology__")
+            .unwrap_or_default()
+        {
             if let Ok(onto) = onto_ontology::Ontology::from_json_slice(&val_bytes) {
                 names.insert(
                     onto.namespace
@@ -9552,9 +9981,7 @@ impl QueryExecutor {
                                 Value::Object(_) => "OBJECT",
                                 _ => "STRING",
                             };
-                            inferred
-                                .entry(col.clone())
-                                .or_insert_with(|| t.to_string());
+                            inferred.entry(col.clone()).or_insert_with(|| t.to_string());
                         }
                     }
                 }
@@ -9720,8 +10147,13 @@ impl QueryExecutor {
                 key,
                 ..
             } => {
-                let rows =
-                    self.plan_index_lookup_read(engine, table, alias.as_deref(), index_column, key)?;
+                let rows = self.plan_index_lookup_read(
+                    engine,
+                    table,
+                    alias.as_deref(),
+                    index_column,
+                    key,
+                )?;
                 Ok(Self::slim_rows(rows, needed))
             }
             PlanNode::VectorSearch {
@@ -9812,16 +10244,27 @@ impl QueryExecutor {
                     if let Some((scan_table, scan_filter)) = Self::extract_simple_seqscan(input) {
                         if scan_filter.is_none() {
                             if let Some(cached) = self.get_cached_row_count(engine, &scan_table) {
-                                tracing::info!("COUNT(*) cache hit: table={}, count={}", scan_table, cached);
+                                tracing::info!(
+                                    "COUNT(*) cache hit: table={}, count={}",
+                                    scan_table,
+                                    cached
+                                );
                                 let mut row = serde_json::Map::new();
                                 let alias_name = match columns {
-                                    SelectColumns::Columns(items) => {
-                                        items.first().and_then(|item| {
+                                    SelectColumns::Columns(items) => items
+                                        .first()
+                                        .and_then(|item| {
                                             if let SelectItem::Aggregate(a) = item {
-                                                Some(a.alias.clone().unwrap_or_else(|| "COUNT(*)".to_string()))
-                                            } else { None }
-                                        }).unwrap_or_else(|| "COUNT(*)".to_string())
-                                    }
+                                                Some(
+                                                    a.alias
+                                                        .clone()
+                                                        .unwrap_or_else(|| "COUNT(*)".to_string()),
+                                                )
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or_else(|| "COUNT(*)".to_string()),
                                     _ => "COUNT(*)".to_string(),
                                 };
                                 row.insert(alias_name, Value::Number(cached.into()));
@@ -9834,16 +10277,14 @@ impl QueryExecutor {
                 // Streaming aggregate fast path: aggregate during scan without materializing all rows.
                 // For GROUP BY / aggregates on a single table (no JOINs), stream directly.
                 if has_aggregates {
-                    if let Some((scan_table, scan_filter)) =
-                        Self::extract_simple_seqscan(input)
-                    {
-                        tracing::info!(
-                            "streaming_aggregation (node_read): table={}",
-                            scan_table
-                        );
+                    if let Some((scan_table, scan_filter)) = Self::extract_simple_seqscan(input) {
+                        tracing::info!("streaming_aggregation (node_read): table={}", scan_table);
                         // Extract group_by from the Aggregation node if present
-                        let gb_cols = if let PlanNode::Aggregation { group_by, .. } = input.as_ref() {
-                            Some(crate::parser::GroupByClause { columns: group_by.clone() })
+                        let gb_cols = if let PlanNode::Aggregation { group_by, .. } = input.as_ref()
+                        {
+                            Some(crate::parser::GroupByClause {
+                                columns: group_by.clone(),
+                            })
                         } else {
                             None
                         };
@@ -10028,8 +10469,12 @@ impl QueryExecutor {
             } => {
                 let left_rows = self.execute_plan_node_read(left, engine)?;
                 self.execute_index_nested_loop_join(
-                    engine, left_rows, right_table, right_alias.as_deref(),
-                    join_clause, index_column,
+                    engine,
+                    left_rows,
+                    right_table,
+                    right_alias.as_deref(),
+                    join_clause,
+                    index_column,
                 )
             }
             PlanNode::Sort {
@@ -10042,7 +10487,12 @@ impl QueryExecutor {
                 Ok(rows)
             }
             PlanNode::Aggregation { input, .. } => self.execute_plan_node_read(input, engine),
-            PlanNode::Limit { input, count, defer, .. } => {
+            PlanNode::Limit {
+                input,
+                count,
+                defer,
+                ..
+            } => {
                 // With GROUP BY / aggregates / SELECT DISTINCT, post-processing
                 // applies LIMIT after grouping — truncating raw rows here would
                 // aggregate only the first `count` rows (group keys lost).
@@ -10052,7 +10502,13 @@ impl QueryExecutor {
                 // Push the limit to SeqScan even with a filter: we only need
                 // `count` *matching* rows, not all matches. plan_seq_scan_read_limit
                 // keeps filtering until it has collected enough (or the scan ends).
-                if let PlanNode::SeqScan { table, alias, filter, .. } = input.as_ref() {
+                if let PlanNode::SeqScan {
+                    table,
+                    alias,
+                    filter,
+                    ..
+                } = input.as_ref()
+                {
                     return self.plan_seq_scan_read_limit(
                         &self.engine.engine_for_class(table),
                         table,
@@ -10129,7 +10585,14 @@ impl QueryExecutor {
         filter: &Option<FilterExpr>,
         projected_columns: Option<&SelectColumns>,
     ) -> Result<Vec<Map<String, Value>>> {
-        self.plan_seq_scan_read_limit(&self.engine.engine_for_class(table), table, alias, filter, projected_columns, None)
+        self.plan_seq_scan_read_limit(
+            &self.engine.engine_for_class(table),
+            table,
+            alias,
+            filter,
+            projected_columns,
+            None,
+        )
     }
 
     /// plan_seq_scan_read with optional row limit for early termination.
@@ -10283,64 +10746,66 @@ impl QueryExecutor {
         );
 
         // Row filter + projection for one raw storage value. Returns None if rejected.
-        let mut row_from_value =
-            |key: &[u8], val_bytes: &[u8], scan_count: &mut u64| -> Result<Option<Map<String, Value>>> {
-                *scan_count += 1;
-                if *scan_count & 0x3FF == 0 {
-                    self.check_timeout()?;
-                }
-                // Tier 1: fast byte-level rejection
-                if !fast_filter_cols.is_empty()
-                    && Self::fast_filter_reject(val_bytes, filter, &fast_filter_cols)
-                {
+        let mut row_from_value = |key: &[u8],
+                                  val_bytes: &[u8],
+                                  scan_count: &mut u64|
+         -> Result<Option<Map<String, Value>>> {
+            *scan_count += 1;
+            if *scan_count & 0x3FF == 0 {
+                self.check_timeout()?;
+            }
+            // Tier 1: fast byte-level rejection
+            if !fast_filter_cols.is_empty()
+                && Self::fast_filter_reject(val_bytes, filter, &fast_filter_cols)
+            {
+                return Ok(None);
+            }
+            // Tier 2: BinaryRow path
+            if let Some(brow) = BinaryRow::parse(val_bytes) {
+                if !brow.class_in_hierarchy(&class_hierarchy) {
                     return Ok(None);
                 }
-                // Tier 2: BinaryRow path
-                if let Some(brow) = BinaryRow::parse(val_bytes) {
-                    if !brow.class_in_hierarchy(&class_hierarchy) {
-                        return Ok(None);
-                    }
-                    if let Some(f) = filter {
-                        match eval_binary_filter(&brow, f) {
-                            Some(true) => {}
-                            Some(false) => return Ok(None),
-                            None => {
-                                if let Some(mut doc) = brow.to_map() {
-                                    if !self.eval_filter_read(engine, &doc, f) {
-                                        return Ok(None);
-                                    }
-                                    self.annotate_scanned_row(table, key, &mut doc);
-                                    return Ok(Some(doc));
+                if let Some(f) = filter {
+                    match eval_binary_filter(&brow, f) {
+                        Some(true) => {}
+                        Some(false) => return Ok(None),
+                        None => {
+                            if let Some(mut doc) = brow.to_map() {
+                                if !self.eval_filter_read(engine, &doc, f) {
+                                    return Ok(None);
                                 }
-                                return Ok(None);
+                                self.annotate_scanned_row(table, key, &mut doc);
+                                return Ok(Some(doc));
                             }
-                        }
-                    }
-                    if let Some(mut doc) = brow.to_map_projected(&proj_cols) {
-                        self.annotate_scanned_row(table, key, &mut doc);
-                        return Ok(Some(doc));
-                    }
-                    return Ok(None);
-                }
-                // Tier 3: JSON fallback (legacy data stored as JSON)
-                if let Ok(serde_json::Value::Object(mut doc)) =
-                    serde_json::from_slice::<serde_json::Value>(val_bytes)
-                {
-                    if !class_hierarchy
-                        .contains(doc.get("__class__").and_then(|v| v.as_str()).unwrap_or(""))
-                    {
-                        return Ok(None);
-                    }
-                    if let Some(f) = filter {
-                        if !self.eval_filter_read(engine, &doc, f) {
                             return Ok(None);
                         }
                     }
+                }
+                if let Some(mut doc) = brow.to_map_projected(&proj_cols) {
                     self.annotate_scanned_row(table, key, &mut doc);
                     return Ok(Some(doc));
                 }
-                Ok(None)
-            };
+                return Ok(None);
+            }
+            // Tier 3: JSON fallback (legacy data stored as JSON)
+            if let Ok(serde_json::Value::Object(mut doc)) =
+                serde_json::from_slice::<serde_json::Value>(val_bytes)
+            {
+                if !class_hierarchy
+                    .contains(doc.get("__class__").and_then(|v| v.as_str()).unwrap_or(""))
+                {
+                    return Ok(None);
+                }
+                if let Some(f) = filter {
+                    if !self.eval_filter_read(engine, &doc, f) {
+                        return Ok(None);
+                    }
+                }
+                self.annotate_scanned_row(table, key, &mut doc);
+                return Ok(Some(doc));
+            }
+            Ok(None)
+        };
 
         // n-gram substring fast path: a single `Like(col, %X%)` on an
         // n-gram-indexed column resolves through candidate PKs instead of a
@@ -10410,12 +10875,18 @@ impl QueryExecutor {
                     Ok(true)
                 };
                 if let Some(txn_id) = active_txn_id {
-                    self.engine.txn_for_each_live_prefix(txn_id, prefix.as_bytes(), |k, v| {
-                        on_row(k, v)?;
-                        Ok(())
-                    })?;
+                    self.engine
+                        .txn_for_each_live_prefix(txn_id, prefix.as_bytes(), |k, v| {
+                            on_row(k, v)?;
+                            Ok(())
+                        })?;
                 } else {
-                    engine.for_each_live_prefix_until(prefix.as_bytes(), None, None, &mut on_row)?;
+                    engine.for_each_live_prefix_until(
+                        prefix.as_bytes(),
+                        None,
+                        None,
+                        &mut on_row,
+                    )?;
                 }
             }
         }
@@ -10557,7 +11028,9 @@ impl QueryExecutor {
     ) -> Result<Option<Vec<Map<String, Value>>>> {
         let table = match input {
             PlanNode::SeqScan {
-                table, filter: None, ..
+                table,
+                filter: None,
+                ..
             } => table.clone(),
             _ => return Ok(None),
         };
@@ -10671,19 +11144,23 @@ impl QueryExecutor {
         // Subquery tables: count the materialized rows.
         if let Some(rows) = self.subquery_rows(table, filter)? {
             let alias = match columns {
-                SelectColumns::Columns(items) => {
-                    items.first().and_then(|item| {
+                SelectColumns::Columns(items) => items
+                    .first()
+                    .and_then(|item| {
                         if let SelectItem::Aggregate(a) = item {
                             Some(a.alias.clone().unwrap_or_else(|| "COUNT(*)".to_string()))
                         } else {
                             None
                         }
-                    }).unwrap_or_else(|| "COUNT(*)".to_string())
-                }
+                    })
+                    .unwrap_or_else(|| "COUNT(*)".to_string()),
                 _ => "COUNT(*)".to_string(),
             };
             let mut row = Map::new();
-            row.insert(alias, Value::Number(serde_json::Number::from(rows.len() as u64)));
+            row.insert(
+                alias,
+                Value::Number(serde_json::Number::from(rows.len() as u64)),
+            );
             return Ok(vec![row]);
         }
         // Fast path: unfiltered COUNT(*) with cached row count
@@ -10691,15 +11168,16 @@ impl QueryExecutor {
             if let Some(cached) = self.get_cached_row_count(engine, table) {
                 let mut row = Map::new();
                 let alias = match columns {
-                    SelectColumns::Columns(items) => {
-                        items.first().and_then(|item| {
+                    SelectColumns::Columns(items) => items
+                        .first()
+                        .and_then(|item| {
                             if let SelectItem::Aggregate(a) = item {
                                 Some(a.alias.clone().unwrap_or_else(|| "COUNT(*)".to_string()))
                             } else {
                                 None
                             }
-                        }).unwrap_or_else(|| "COUNT(*)".to_string())
-                    }
+                        })
+                        .unwrap_or_else(|| "COUNT(*)".to_string()),
                     _ => "COUNT(*)".to_string(),
                 };
                 row.insert(alias, Value::Number(cached.into()));
@@ -10747,10 +11225,8 @@ impl QueryExecutor {
             // Fallback: key-only streaming count with per-row filter.
             let prefix = format!("{}::", scan_class);
             let mut scanned = 0u64;
-            let (matched, _tombstones) = engine.count_prefix_with(
-                prefix.as_bytes(),
-                None,
-                |val_bytes| {
+            let (matched, _tombstones) =
+                engine.count_prefix_with(prefix.as_bytes(), None, |val_bytes| {
                     scanned += 1;
                     if scanned & 0x3FF == 0 {
                         self.check_timeout()?;
@@ -10762,8 +11238,7 @@ impl QueryExecutor {
                         &fast_filter_cols,
                         val_bytes,
                     )
-                },
-            )?;
+                })?;
             count += matched as u64;
         }
 
@@ -10874,38 +11349,42 @@ impl QueryExecutor {
         // Guard: GROUP BY on a high-cardinality column (e.g. a unique id) would
         // otherwise materialize millions of (value, count) pairs and OOM the
         // process before any result is produced. Bail out cleanly instead.
-        let mut counts: std::collections::BTreeMap<Vec<u8>, u64> = std::collections::BTreeMap::new();
+        let mut counts: std::collections::BTreeMap<Vec<u8>, u64> =
+            std::collections::BTreeMap::new();
         {
-            let mgr = engine.index_manager().read().unwrap_or_else(|e| e.into_inner());
+            let mgr = engine
+                .index_manager()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             for scan_class in &indexed {
                 match filter {
                     Some(FilterExpr::Eq(_, val)) => {
                         // Filter on the grouped column: a single group.
                         let json_val = Self::literal_to_json_static(val);
                         let enc = IndexManager::encode_value(&json_val);
-                        let n = mgr.count_eq_read(scan_class, &group_col, &json_val).unwrap_or(0);
+                        let n = mgr
+                            .count_eq_read(scan_class, &group_col, &json_val)
+                            .unwrap_or(0);
                         *counts.entry(enc).or_insert(0) += n;
                     }
-                    _ => {
-                        match mgr.distinct_counts_read(scan_class, &group_col, MAX_GROUPS) {
-                            Ok(Some(pairs)) => {
-                                for (enc, n) in pairs {
-                                    *counts.entry(enc).or_insert(0) += n;
-                                    if counts.len() > MAX_GROUPS {
-                                        return Err(CoreError::custom(format!(
+                    _ => match mgr.distinct_counts_read(scan_class, &group_col, MAX_GROUPS) {
+                        Ok(Some(pairs)) => {
+                            for (enc, n) in pairs {
+                                *counts.entry(enc).or_insert(0) += n;
+                                if counts.len() > MAX_GROUPS {
+                                    return Err(CoreError::custom(format!(
                                             "GROUP BY produced > {MAX_GROUPS} groups; aborting to avoid OOM"
                                         )));
-                                    }
                                 }
                             }
-                            Ok(None) => {}
-                            Err(_) => {
-                                return Err(CoreError::custom(format!(
-                                    "GROUP BY produced > {MAX_GROUPS} groups; aborting to avoid OOM"
-                                )));
-                            }
                         }
-                    }
+                        Ok(None) => {}
+                        Err(_) => {
+                            return Err(CoreError::custom(format!(
+                                "GROUP BY produced > {MAX_GROUPS} groups; aborting to avoid OOM"
+                            )));
+                        }
+                    },
                 }
             }
         }
@@ -10966,10 +11445,7 @@ impl QueryExecutor {
                     match item {
                         SelectItem::Column(_) => {}
                         SelectItem::Aggregate(a) => {
-                            let name = a
-                                .alias
-                                .clone()
-                                .unwrap_or_else(|| Self::default_agg_name(a));
+                            let name = a.alias.clone().unwrap_or_else(|| Self::default_agg_name(a));
                             row.insert(name, Value::Number((*count).into()));
                         }
                         _ => {}
@@ -11059,8 +11535,7 @@ impl QueryExecutor {
 
         // --- Indexed fast path (single column only) ---
         // BTreeMap<encoded_key, count> gives ordered unique values.
-        let mut btree: std::collections::BTreeMap<Vec<u8>, u64> =
-            std::collections::BTreeMap::new();
+        let mut btree: std::collections::BTreeMap<Vec<u8>, u64> = std::collections::BTreeMap::new();
         let mut used_index = false;
 
         if is_single {
@@ -11071,7 +11546,10 @@ impl QueryExecutor {
                 .collect();
             if !indexed.is_empty() {
                 used_index = true;
-                let mgr = engine.index_manager().read().unwrap_or_else(|e| e.into_inner());
+                let mgr = engine
+                    .index_manager()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
                 for scan_class in &indexed {
                     match mgr.distinct_counts_read(scan_class, first_col, MAX_GROUPS) {
                         Ok(Some(pairs)) => {
@@ -11143,12 +11621,9 @@ impl QueryExecutor {
                     if pos + 4 > key.len() {
                         break;
                     }
-                    let len = u32::from_le_bytes([
-                        key[pos],
-                        key[pos + 1],
-                        key[pos + 2],
-                        key[pos + 3],
-                    ]) as usize;
+                    let len =
+                        u32::from_le_bytes([key[pos], key[pos + 1], key[pos + 2], key[pos + 3]])
+                            as usize;
                     pos += 4;
                     if pos + len > key.len() {
                         break;
@@ -11194,7 +11669,10 @@ impl QueryExecutor {
         filter: &Option<FilterExpr>,
     ) -> Option<u64> {
         let f = filter.as_ref()?;
-        let mgr = engine.index_manager().read().unwrap_or_else(|e| e.into_inner());
+        let mgr = engine
+            .index_manager()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         match f {
             FilterExpr::Eq(c, v) => {
                 if !engine.has_index(class, c) {
@@ -11203,7 +11681,10 @@ impl QueryExecutor {
                 let json_val = Self::literal_to_json_static(v);
                 mgr.count_eq_read(class, c, &json_val)
             }
-            FilterExpr::Gt(c, v) | FilterExpr::Gte(c, v) | FilterExpr::Lt(c, v) | FilterExpr::Lte(c, v) => {
+            FilterExpr::Gt(c, v)
+            | FilterExpr::Gte(c, v)
+            | FilterExpr::Lt(c, v)
+            | FilterExpr::Lte(c, v) => {
                 if !engine.has_index(class, c) {
                     return None;
                 }
@@ -11286,8 +11767,12 @@ impl QueryExecutor {
                 }
                 let (lo, hi) = Self::range_bounds_for_column(&Some(f.clone()), &col);
                 if lo.is_some() || hi.is_some() {
-                    let lo_json = lo.as_ref().map(|b| onto_storage::IndexManager::decode_value(b));
-                    let hi_json = hi.as_ref().map(|b| onto_storage::IndexManager::decode_value(b));
+                    let lo_json = lo
+                        .as_ref()
+                        .map(|b| onto_storage::IndexManager::decode_value(b));
+                    let hi_json = hi
+                        .as_ref()
+                        .map(|b| onto_storage::IndexManager::decode_value(b));
                     return mgr.count_range_read(class, &col, lo_json.as_ref(), hi_json.as_ref());
                 }
                 None
@@ -11322,9 +11807,7 @@ impl QueryExecutor {
             // `WHERE id = 'x' AND fp IS NULL` must still use the id index.
             // Rejecting And here forced a full-table UPDATE scan and froze the
             // box on multi-hundred-thousand-row classes.
-            FilterExpr::And(l, r) => {
-                Self::filter_is_indexable(l) || Self::filter_is_indexable(r)
-            }
+            FilterExpr::And(l, r) => Self::filter_is_indexable(l) || Self::filter_is_indexable(r),
             _ => false,
         }
     }
@@ -11341,7 +11824,8 @@ impl QueryExecutor {
                 FilterExpr::Eq(cc, _)
                 | FilterExpr::Gte(cc, _)
                 | FilterExpr::Lte(cc, _)
-                | FilterExpr::Between(cc, _, _) if cc == col => {}
+                | FilterExpr::Between(cc, _, _)
+                    if cc == col => {}
                 _ => return false,
             }
         }
@@ -11381,9 +11865,7 @@ impl QueryExecutor {
             | FilterExpr::Lte(c, _)
             | FilterExpr::Between(c, _, _)
             | FilterExpr::In(c, _) => Some(c.clone()),
-            FilterExpr::And(l, r) => {
-                Self::filter_column(l).or_else(|| Self::filter_column(r))
-            }
+            FilterExpr::And(l, r) => Self::filter_column(l).or_else(|| Self::filter_column(r)),
             _ => None,
         }
     }
@@ -11698,7 +12180,15 @@ impl QueryExecutor {
         filter: &Option<FilterExpr>,
         projected_columns: Option<&SelectColumns>,
     ) -> Result<Vec<Map<String, Value>>> {
-        self.plan_index_scan_read_limit(engine, table, alias, index_column, filter, None, projected_columns)
+        self.plan_index_scan_read_limit(
+            engine,
+            table,
+            alias,
+            index_column,
+            filter,
+            None,
+            projected_columns,
+        )
     }
 
     /// Index scan with optional row limit: only the first `limit` matching pkeys
@@ -11758,7 +12248,10 @@ impl QueryExecutor {
                         // ---- Eq + LIMIT: bounded lookupno full pk materialization ------------
                         (FilterExpr::Eq(_, val), Some(lim)) => {
                             let json_val = Self::literal_to_json_static(val);
-                            let mgr = engine.index_manager().read().unwrap_or_else(|e| e.into_inner());
+                            let mgr = engine
+                                .index_manager()
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner());
                             mgr.lookup_eq_read_limit(scan_class, index_column, &json_val, lim)
                         }
                         _ => Self::try_index_scan_single_read(engine, scan_class, f, pk_budget),
@@ -11810,8 +12303,11 @@ impl QueryExecutor {
                 }
                 // Empty projection means SELECT * — must fetch full rows. Only
                 // narrow the fetch when the caller asked for explicit columns.
-                let fetch_ref: Option<&[String]> =
-                    if fetch_cols.is_empty() || proj_ref_empty { None } else { Some(&fetch_cols) };
+                let fetch_ref: Option<&[String]> = if fetch_cols.is_empty() || proj_ref_empty {
+                    None
+                } else {
+                    Some(&fetch_cols)
+                };
 
                 let mut rows = Self::fetch_rows_by_pks_read(engine, &all_pkeys, fetch_ref)?;
                 rows.retain(|row| {
@@ -11881,7 +12377,13 @@ impl QueryExecutor {
             }
         }
 
-        self.plan_seq_scan_read(&self.engine.engine_for_class(table), table, alias, filter, None)
+        self.plan_seq_scan_read(
+            &self.engine.engine_for_class(table),
+            table,
+            alias,
+            filter,
+            None,
+        )
     }
 
     /// Read-only index lookup with &LsmEngine.
@@ -11935,8 +12437,12 @@ impl QueryExecutor {
                     .index_manager()
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
-                let lo_json = lo.as_ref().map(|b| onto_storage::IndexManager::decode_value(b));
-                let hi_json = hi.as_ref().map(|b| onto_storage::IndexManager::decode_value(b));
+                let lo_json = lo
+                    .as_ref()
+                    .map(|b| onto_storage::IndexManager::decode_value(b));
+                let hi_json = hi
+                    .as_ref()
+                    .map(|b| onto_storage::IndexManager::decode_value(b));
                 // With a residual predicate (another column / strict bound)
                 // the range is only an over-approximation. Don't push `limit`
                 // into the lookup — the caller re-applies the full filter and
@@ -12235,8 +12741,7 @@ impl QueryExecutor {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(ast_hash);
             if cached.is_some() {
-                self.stat_plan_cache_hits
-                    .fetch_add(1, Ordering::Relaxed);
+                self.stat_plan_cache_hits.fetch_add(1, Ordering::Relaxed);
                 cached
             } else {
                 let plan = self
@@ -12250,13 +12755,11 @@ impl QueryExecutor {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(ast_hash, p.clone());
-                        self.stat_plan_cache_misses
-                            .fetch_add(1, Ordering::Relaxed);
+                        self.stat_plan_cache_misses.fetch_add(1, Ordering::Relaxed);
                         Some(std::sync::Arc::new(p))
                     }
                     Err(e) => {
-                        self.stat_plan_cache_misses
-                            .fetch_add(1, Ordering::Relaxed);
+                        self.stat_plan_cache_misses.fetch_add(1, Ordering::Relaxed);
                         return Err(e);
                     }
                 }
@@ -12273,7 +12776,11 @@ impl QueryExecutor {
         let mut node = &plan.root;
         loop {
             match node {
-                PlanNode::Projection { input, columns: pcols, .. } => {
+                PlanNode::Projection {
+                    input,
+                    columns: pcols,
+                    ..
+                } => {
                     if Self::columns_have_aggregates(pcols) {
                         break;
                     }
@@ -12296,9 +12803,7 @@ impl QueryExecutor {
                 filter,
                 ..
             } => (table.clone(), filter.clone(), Some(index_column.clone())),
-            PlanNode::SeqScan {
-                table, filter, ..
-            } => (table.clone(), filter.clone(), None),
+            PlanNode::SeqScan { table, filter, .. } => (table.clone(), filter.clone(), None),
             _ => {
                 // ---- Fallback shapematerialize and emit ------------------------------
                 let rows = self.execute_plan_node_read(node, &self.engine.default_engine())?;
@@ -12319,7 +12824,8 @@ impl QueryExecutor {
                 .unwrap_or(&ob.column)
                 .trim_matches('"')
                 .to_string();
-            let hierarchy = self.get_class_hierarchy_read(&self.engine.default_engine(), &scan_table);
+            let hierarchy =
+                self.get_class_hierarchy_read(&self.engine.default_engine(), &scan_table);
             // Use the ordered index path when the scan table itself is indexed.
             // Classes without the index are skipped (same as the non-ORDER-BY
             // index path); falling back to a full sort on a 2.4M-row table is
@@ -12366,9 +12872,9 @@ impl QueryExecutor {
                 .to_string()
         });
         let order_matches_scan = order_by.len() == 1
-            && ob_col_opt.as_deref().is_some_and(|c| {
-                index_column.as_deref() == Some(c)
-            });
+            && ob_col_opt
+                .as_deref()
+                .is_some_and(|c| index_column.as_deref() == Some(c));
         let mut top_n: Option<std::collections::BinaryHeap<TopNRow>> =
             if !order_by.is_empty() && take.is_some() && !order_matches_scan {
                 Some(std::collections::BinaryHeap::new())
@@ -12584,8 +13090,11 @@ impl QueryExecutor {
         }
         // Empty projection means SELECT * — must fetch full rows. Only narrow
         // the fetch when the caller asked for explicit columns.
-        let fetch_ref: Option<&[String]> =
-            if fetch_cols.is_empty() || proj_ref_empty { None } else { Some(&fetch_cols) };
+        let fetch_ref: Option<&[String]> = if fetch_cols.is_empty() || proj_ref_empty {
+            None
+        } else {
+            Some(&fetch_cols)
+        };
 
         // Selective residual + a projection that pulls more than the filter
         // needs (e.g. SELECT id, smiles WHERE fp IS NULL): evaluate the filter
@@ -12595,9 +13104,8 @@ impl QueryExecutor {
         let selective = filter
             .as_ref()
             .is_some_and(|f| Self::has_selective_residual(f, order_col));
-        let two_phase = selective
-            && !proj_ref_empty
-            && fetch_cols.iter().any(|c| !fcols.contains(c));
+        let two_phase =
+            selective && !proj_ref_empty && fetch_cols.iter().any(|c| !fcols.contains(c));
         let filter_only: Vec<String> = if two_phase {
             let mut cols = fcols.clone();
             if cols.is_empty() {
@@ -12621,110 +13129,108 @@ impl QueryExecutor {
 
         // Process one batch of pkeys (already in emit order). Returns false
         // when `take` is filled or the sink asked us to stop.
-        let mut process_pkeys = |pkeys: &[Vec<u8>],
-                                 emitted: &mut usize,
-                                 skipped: &mut usize|
-         -> Result<bool> {
-            if pkeys.is_empty() {
-                return Ok(true);
-            }
-            let mut stop = false;
-
-            // Phase 1 (optional): fetch only filter columns, keep matching pks.
-            let eval_pkeys: Vec<Vec<u8>> = if two_phase {
-                let values = engine.multi_get(pkeys)?;
-                let mut matched = Vec::new();
-                for (pk, val) in pkeys.iter().zip(values.into_iter()) {
-                    let Some(val_bytes) = val else { continue };
-                    let Some(row) = simd_parse_row_projected(&val_bytes, &filter_only) else {
-                        continue;
-                    };
-                    let mut tmp = vec![row];
-                    tmp.retain(|r| self.eval_filter_read(engine, r, filter.as_ref().unwrap()));
-                    if !tmp.is_empty() {
-                        matched.push(pk.clone());
-                    }
+        let mut process_pkeys =
+            |pkeys: &[Vec<u8>], emitted: &mut usize, skipped: &mut usize| -> Result<bool> {
+                if pkeys.is_empty() {
+                    return Ok(true);
                 }
-                matched
-            } else {
-                pkeys.to_vec()
-            };
+                let mut stop = false;
 
-            if eval_pkeys.is_empty() {
-                return Ok(true);
-            }
+                // Phase 1 (optional): fetch only filter columns, keep matching pks.
+                let eval_pkeys: Vec<Vec<u8>> = if two_phase {
+                    let values = engine.multi_get(pkeys)?;
+                    let mut matched = Vec::new();
+                    for (pk, val) in pkeys.iter().zip(values.into_iter()) {
+                        let Some(val_bytes) = val else { continue };
+                        let Some(row) = simd_parse_row_projected(&val_bytes, &filter_only) else {
+                            continue;
+                        };
+                        let mut tmp = vec![row];
+                        tmp.retain(|r| self.eval_filter_read(engine, r, filter.as_ref().unwrap()));
+                        if !tmp.is_empty() {
+                            matched.push(pk.clone());
+                        }
+                    }
+                    matched
+                } else {
+                    pkeys.to_vec()
+                };
 
-            Self::fetch_rows_by_pks_stream(
-                engine,
-                &eval_pkeys,
-                fetch_ref,
-                Self::STREAM_BATCH_ROWS,
-                &mut |mut rows| {
-                    if !two_phase {
+                if eval_pkeys.is_empty() {
+                    return Ok(true);
+                }
+
+                Self::fetch_rows_by_pks_stream(
+                    engine,
+                    &eval_pkeys,
+                    fetch_ref,
+                    Self::STREAM_BATCH_ROWS,
+                    &mut |mut rows| {
+                        if !two_phase {
+                            if let Some(f) = filter {
+                                rows.retain(|row| self.eval_filter_read(engine, row, f));
+                            }
+                        }
                         if let Some(f) = filter {
                             rows.retain(|row| self.eval_filter_read(engine, row, f));
                         }
-                    }
-                    if let Some(f) = filter {
-                        rows.retain(|row| self.eval_filter_read(engine, row, f));
-                    }
-                    if added && !proj_vec.is_empty() {
-                        rows = rows
-                            .into_iter()
-                            .map(|row| {
-                                let mut out = Map::new();
-                                if let Some(c) = row.get("__class__") {
-                                    out.insert("__class__".to_string(), c.clone());
-                                }
-                                for c in &proj_vec {
-                                    if let Some(v) = row.get(c) {
-                                        out.insert(c.clone(), v.clone());
+                        if added && !proj_vec.is_empty() {
+                            rows = rows
+                                .into_iter()
+                                .map(|row| {
+                                    let mut out = Map::new();
+                                    if let Some(c) = row.get("__class__") {
+                                        out.insert("__class__".to_string(), c.clone());
                                     }
-                                }
-                                out
-                            })
-                            .collect();
-                    }
-                    if *skipped < skip {
-                        let drop_n = (skip - *skipped).min(rows.len());
-                        rows.drain(..drop_n);
-                        *skipped += drop_n;
+                                    for c in &proj_vec {
+                                        if let Some(v) = row.get(c) {
+                                            out.insert(c.clone(), v.clone());
+                                        }
+                                    }
+                                    out
+                                })
+                                .collect();
+                        }
+                        if *skipped < skip {
+                            let drop_n = (skip - *skipped).min(rows.len());
+                            rows.drain(..drop_n);
+                            *skipped += drop_n;
+                            if rows.is_empty() {
+                                return true;
+                            }
+                        }
+                        if let Some(lim) = take {
+                            let room = lim.saturating_sub(*emitted);
+                            if room == 0 {
+                                stop = true;
+                                return false;
+                            }
+                            if rows.len() > room {
+                                rows.truncate(room);
+                            }
+                        }
+                        *emitted += rows.len();
+                        if let Some(a) = alias {
+                            Self::apply_alias(&mut rows, a);
+                        }
                         if rows.is_empty() {
                             return true;
                         }
-                    }
-                    if let Some(lim) = take {
-                        let room = lim.saturating_sub(*emitted);
-                        if room == 0 {
+                        if !sink(rows) {
                             stop = true;
                             return false;
                         }
-                        if rows.len() > room {
-                            rows.truncate(room);
+                        if let Some(lim) = take {
+                            if *emitted >= lim {
+                                stop = true;
+                                return false;
+                            }
                         }
-                    }
-                    *emitted += rows.len();
-                    if let Some(a) = alias {
-                        Self::apply_alias(&mut rows, a);
-                    }
-                    if rows.is_empty() {
-                        return true;
-                    }
-                    if !sink(rows) {
-                        stop = true;
-                        return false;
-                    }
-                    if let Some(lim) = take {
-                        if *emitted >= lim {
-                            stop = true;
-                            return false;
-                        }
-                    }
-                    true
-                },
-            )?;
-            Ok(!stop)
-        };
+                        true
+                    },
+                )?;
+                Ok(!stop)
+            };
 
         // ── ASC: batched walk forward, resume after last (value, pk) ──
         if ascending {
@@ -12737,8 +13243,10 @@ impl QueryExecutor {
                         }
                     }
                     let batch = {
-                        let mgr =
-                            engine.index_manager().read().unwrap_or_else(|e| e.into_inner());
+                        let mgr = engine
+                            .index_manager()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
                         mgr.range_pkeys_batch_after(
                             scan_class,
                             order_col,
@@ -12777,7 +13285,10 @@ impl QueryExecutor {
                     }
                 }
                 let batch = {
-                    let mgr = engine.index_manager().read().unwrap_or_else(|e| e.into_inner());
+                    let mgr = engine
+                        .index_manager()
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
                     mgr.range_pkeys_batch_before(
                         scan_class,
                         order_col,
@@ -12841,32 +13352,39 @@ impl QueryExecutor {
                     stack.push(r);
                 }
                 FilterExpr::Eq(c, v) if c == col => {
-                    let b = onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v));
+                    let b =
+                        onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v));
                     lo = Some(b.clone());
                     hi = Some(b);
                 }
                 FilterExpr::Gte(c, v) if c == col => {
-                    let b = onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v));
+                    let b =
+                        onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v));
                     lo = Some(lo.map_or(b.clone(), |cur| cur.max(b.clone())));
                 }
                 FilterExpr::Gt(c, v) if c == col => {
                     // ---- Exclusive lowuse the value itself as inclusive low --------------
                     // residual filter drops the boundary row.
-                    let b = onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v));
+                    let b =
+                        onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v));
                     lo = Some(lo.map_or(b.clone(), |cur| cur.max(b.clone())));
                 }
                 FilterExpr::Lte(c, v) if c == col => {
-                    let b = onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v));
+                    let b =
+                        onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v));
                     hi = Some(hi.map_or(b.clone(), |cur| cur.min(b.clone())));
                 }
                 FilterExpr::Lt(c, v) if c == col => {
                     // ---- Exclusive highinclusive highresidual filter drops it ------------
-                    let b = onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v));
+                    let b =
+                        onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v));
                     hi = Some(hi.map_or(b.clone(), |cur| cur.min(b.clone())));
                 }
                 FilterExpr::Between(c, v1, v2) if c == col => {
-                    let b1 = onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v1));
-                    let b2 = onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v2));
+                    let b1 =
+                        onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v1));
+                    let b2 =
+                        onto_storage::IndexManager::encode_value(&Self::literal_to_json_static(v2));
                     lo = Some(lo.map_or(b1.clone(), |cur| cur.max(b1.clone())));
                     hi = Some(hi.map_or(b2.clone(), |cur| cur.min(b2.clone())));
                 }
@@ -12924,7 +13442,10 @@ impl QueryExecutor {
                 let pkeys = match (f, lookup_limit) {
                     (FilterExpr::Eq(_, val), Some(lim)) => {
                         let json_val = Self::literal_to_json_static(val);
-                        let mgr = engine.index_manager().read().unwrap_or_else(|e| e.into_inner());
+                        let mgr = engine
+                            .index_manager()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
                         mgr.lookup_eq_read_limit(scan_class, index_column, &json_val, lim)
                     }
                     _ => Self::try_index_scan_single_read(engine, scan_class, f, lookup_limit),
@@ -12978,8 +13499,11 @@ impl QueryExecutor {
         }
         // Empty projection means SELECT * — must fetch full rows. Only narrow
         // the fetch when the caller asked for explicit columns.
-        let fetch_ref: Option<&[String]> =
-            if fetch_cols.is_empty() || proj_ref_empty { None } else { Some(&fetch_cols) };
+        let fetch_ref: Option<&[String]> = if fetch_cols.is_empty() || proj_ref_empty {
+            None
+        } else {
+            Some(&fetch_cols)
+        };
 
         Self::fetch_rows_by_pks_stream(
             engine,
@@ -13121,17 +13645,18 @@ impl QueryExecutor {
                 {
                     return Ok(true);
                 }
-                let mut push = |doc: Map<String, Value>, buf: &mut Vec<Map<String, Value>>| -> bool {
-                    buf.push(doc);
-                    if buf.len() >= batch {
-                        let rows = std::mem::take(buf);
-                        if !sink(rows) {
-                            stop = true;
-                            return false;
+                let mut push =
+                    |doc: Map<String, Value>, buf: &mut Vec<Map<String, Value>>| -> bool {
+                        buf.push(doc);
+                        if buf.len() >= batch {
+                            let rows = std::mem::take(buf);
+                            if !sink(rows) {
+                                stop = true;
+                                return false;
+                            }
                         }
-                    }
-                    true
-                };
+                        true
+                    };
                 if let Some(brow) = BinaryRow::parse(val_bytes) {
                     if !brow.class_in_hierarchy(&class_hierarchy) {
                         return Ok(true);
@@ -13163,10 +13688,7 @@ impl QueryExecutor {
                 if let Ok(serde_json::Value::Object(mut doc)) =
                     serde_json::from_slice::<serde_json::Value>(val_bytes)
                 {
-                    let cls = doc
-                        .get("__class__")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                    let cls = doc.get("__class__").and_then(|v| v.as_str()).unwrap_or("");
                     if !class_hierarchy.contains(cls) {
                         return Ok(true);
                     }
@@ -13422,8 +13944,8 @@ impl QueryExecutor {
         let prefix = format!("{}.", var);
         for (col, val) in &eq_preds {
             let col = *col;
-            let matches_id = col == var
-                || (col.starts_with(&prefix) && &col[prefix.len()..] == "id");
+            let matches_id =
+                col == var || (col.starts_with(&prefix) && &col[prefix.len()..] == "id");
             if !matches_id {
                 continue;
             }
@@ -13437,7 +13959,10 @@ impl QueryExecutor {
     }
 
     /// True when the pattern's first node is pinned to a single entity id.
-    fn graph_start_is_pinned(pattern: &crate::parser::GraphPattern, filter: &Option<FilterExpr>) -> bool {
+    fn graph_start_is_pinned(
+        pattern: &crate::parser::GraphPattern,
+        filter: &Option<FilterExpr>,
+    ) -> bool {
         pattern
             .nodes
             .first()
@@ -13488,7 +14013,9 @@ impl QueryExecutor {
 
     /// Extract relation types (edge labels) from a GRAPH MATCH pattern.
     fn extract_relation_types(pattern: &crate::parser::GraphPattern) -> Vec<String> {
-        pattern.edges.iter()
+        pattern
+            .edges
+            .iter()
             .filter_map(|e| e.label.clone())
             .collect()
     }
@@ -13622,7 +14149,8 @@ impl QueryExecutor {
             // 3+ hops: use graph store with cache loading
             let Some(ref graph) = self.graph else {
                 return Err(CoreError::InvalidArgument(
-                    "GRAPH MATCH 3+ hops requires graph store (start server with graph enabled)".to_string(),
+                    "GRAPH MATCH 3+ hops requires graph store (start server with graph enabled)"
+                        .to_string(),
                 ));
             };
 
@@ -13634,7 +14162,10 @@ impl QueryExecutor {
                 self.execute_graph_match_on_graph(engine, pattern, filter, returns)
             } else {
                 // Cache failed to load: degrade to JOIN (may be slow but works)
-                tracing::warn!(hops, "GRAPH MATCH: degrading to JOIN (graph cache unavailable)");
+                tracing::warn!(
+                    hops,
+                    "GRAPH MATCH: degrading to JOIN (graph cache unavailable)"
+                );
                 graph.record_degraded_query();
                 self.execute_graph_match_as_join(engine, pattern, filter, returns)
             }
@@ -13685,7 +14216,8 @@ impl QueryExecutor {
         if edges.len() > MAX_GRAPH_DEPTH {
             return Err(CoreError::InvalidArgument(format!(
                 "GRAPH MATCH depth {} exceeds maximum {}. Consider reducing the traversal scope.",
-                edges.len(), MAX_GRAPH_DEPTH
+                edges.len(),
+                MAX_GRAPH_DEPTH
             )));
         }
 
@@ -13718,12 +14250,8 @@ impl QueryExecutor {
             // #9 optimization: if the filter has an Eq predicate on an indexed column
             // for the first node's variable, use the relational index to narrow the
             // starting set instead of loading all vertices by label.
-            let indexed_vertices = self.try_index_accelerated_graph_start(
-                engine,
-                &first_node.variable,
-                label,
-                filter,
-            );
+            let indexed_vertices =
+                self.try_index_accelerated_graph_start(engine, &first_node.variable, label, filter);
             if let Some(verts) = indexed_vertices {
                 verts
             } else {
@@ -14072,7 +14600,10 @@ impl QueryExecutor {
             if merged.classes.contains_key(c) {
                 return true;
             }
-            let cache = self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = self
+                .row_count_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if cache.contains_key(c) {
                 return true;
             }
@@ -14098,11 +14629,16 @@ impl QueryExecutor {
         }
         fn filter_uses_prop(expr: &FilterExpr, vars: &[&str]) -> bool {
             match expr {
-                FilterExpr::Eq(col, _) | FilterExpr::Ne(col, _)
-                | FilterExpr::Lt(col, _) | FilterExpr::Gt(col, _)
-                | FilterExpr::Gte(col, _) | FilterExpr::Lte(col, _)
-                | FilterExpr::IsNull(col) | FilterExpr::IsNotNull(col)
-                | FilterExpr::Like(col, _) | FilterExpr::In(col, _)
+                FilterExpr::Eq(col, _)
+                | FilterExpr::Ne(col, _)
+                | FilterExpr::Lt(col, _)
+                | FilterExpr::Gt(col, _)
+                | FilterExpr::Gte(col, _)
+                | FilterExpr::Lte(col, _)
+                | FilterExpr::IsNull(col)
+                | FilterExpr::IsNotNull(col)
+                | FilterExpr::Like(col, _)
+                | FilterExpr::In(col, _)
                 | FilterExpr::Between(col, _, _) => {
                     if let Some((var, field)) = col.split_once('.') {
                         return vars.contains(&var) && field != "id";
@@ -14160,15 +14696,11 @@ impl QueryExecutor {
         }
 
         // Optional entity-property enrichment maps (built lazily).
-        let needs_props =
-            Self::graph_match_needs_entity_props(nodes, filter, returns);
+        let needs_props = Self::graph_match_needs_entity_props(nodes, filter, returns);
         let mut prop_maps: HashMap<String, HashMap<String, Map<String, Value>>> = HashMap::new();
 
         if needs_props {
-            let mut labels: Vec<String> = nodes
-                .iter()
-                .filter_map(|n| n.label.clone())
-                .collect();
+            let mut labels: Vec<String> = nodes.iter().filter_map(|n| n.label.clone()).collect();
             labels.sort();
             labels.dedup();
             for label in labels {
@@ -14208,7 +14740,8 @@ impl QueryExecutor {
                 // silently and produced empty matches. There is no
                 // "any relation" traversal in the LSM path — say so.
                 return Err(CoreError::InvalidArgument(
-                    "GRAPH MATCH edge must declare a label: -[var:label]-> or -[label]->".to_string(),
+                    "GRAPH MATCH edge must declare a label: -[var:label]-> or -[label]->"
+                        .to_string(),
                 ));
             }
 
@@ -14220,11 +14753,15 @@ impl QueryExecutor {
                     let Some(src) = rel_row.get("source").map(|v| match v {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
-                    }) else { continue };
+                    }) else {
+                        continue;
+                    };
                     let Some(tgt) = rel_row.get("target").map(|v| match v {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
-                    }) else { continue };
+                    }) else {
+                        continue;
+                    };
 
                     if !Self::graph_entity_id_matches_label(&src, source_label) {
                         continue;
@@ -14237,9 +14774,8 @@ impl QueryExecutor {
                     if !source_var.is_empty() {
                         row.insert(format!("{}.id", source_var), Value::String(src.clone()));
                         if needs_props {
-                            if let Some(props) = prop_maps
-                                .get(source_label)
-                                .and_then(|m| m.get(&src))
+                            if let Some(props) =
+                                prop_maps.get(source_label).and_then(|m| m.get(&src))
                             {
                                 for (k, v) in props.iter() {
                                     if k == "__pk__" || k == "__class__" || k == "id" {
@@ -14253,9 +14789,8 @@ impl QueryExecutor {
                     if !target_var.is_empty() {
                         row.insert(format!("{}.id", target_var), Value::String(tgt.clone()));
                         if needs_props {
-                            if let Some(props) = prop_maps
-                                .get(target_label)
-                                .and_then(|m| m.get(&tgt))
+                            if let Some(props) =
+                                prop_maps.get(target_label).and_then(|m| m.get(&tgt))
                             {
                                 for (k, v) in props.iter() {
                                     if k == "__pk__" || k == "__class__" || k == "id" {
@@ -14301,23 +14836,16 @@ impl QueryExecutor {
                         }
                         let mut merged = row.clone();
                         if !target_var.is_empty() {
-                            merged.insert(
-                                format!("{}.id", target_var),
-                                Value::String(tgt.clone()),
-                            );
+                            merged.insert(format!("{}.id", target_var), Value::String(tgt.clone()));
                             if needs_props {
-                                if let Some(props) = prop_maps
-                                    .get(target_label)
-                                    .and_then(|m| m.get(&tgt))
+                                if let Some(props) =
+                                    prop_maps.get(target_label).and_then(|m| m.get(&tgt))
                                 {
                                     for (k, v) in props.iter() {
                                         if k == "__pk__" || k == "__class__" || k == "id" {
                                             continue;
                                         }
-                                        merged.insert(
-                                            format!("{}.{}", target_var, k),
-                                            v.clone(),
-                                        );
+                                        merged.insert(format!("{}.{}", target_var, k), v.clone());
                                     }
                                 }
                             }
@@ -14454,7 +14982,8 @@ impl QueryExecutor {
         distinct: bool,
     ) -> Result<QueryResult> {
         // Extract subquery JSON from the from string
-        let subquery_json = from.strip_prefix("__subquery__:")
+        let subquery_json = from
+            .strip_prefix("__subquery__:")
             .ok_or_else(|| CoreError::InvalidArgument("invalid subquery format".to_string()))?;
 
         // Parse the subquery
@@ -14481,15 +15010,8 @@ impl QueryExecutor {
         // Apply aggregation (GROUP BY + HAVING)
         let has_aggregates = Self::columns_have_aggregates(columns);
         if group_by.is_some() || has_aggregates {
-            let result = self.execute_aggregation(
-                engine,
-                columns,
-                &rows,
-                group_by,
-                having,
-                order_by,
-                limit,
-            )?;
+            let result = self
+                .execute_aggregation(engine, columns, &rows, group_by, having, order_by, limit)?;
             if let QueryResult::Rows(mut agg_rows) = result {
                 if distinct {
                     Self::dedup_rows(&mut agg_rows);
@@ -14507,7 +15029,10 @@ impl QueryExecutor {
 
         // Apply projection (SELECT columns)
         if !matches!(columns, SelectColumns::All) {
-            rows = rows.iter().map(|row| self.project_columns(row, columns)).collect();
+            rows = rows
+                .iter()
+                .map(|row| self.project_columns(row, columns))
+                .collect();
         }
 
         // Apply OFFSET
@@ -14563,9 +15088,13 @@ impl QueryExecutor {
                     .map(|(id, rank)| {
                         let mut row = Map::new();
                         row.insert("vertex_id".to_string(), Value::String(id));
-                        row.insert("rank".to_string(), Value::Number(
-                            serde_json::Number::from_f64(rank).unwrap_or_else(|| serde_json::Number::from(0))
-                        ));
+                        row.insert(
+                            "rank".to_string(),
+                            Value::Number(
+                                serde_json::Number::from_f64(rank)
+                                    .unwrap_or_else(|| serde_json::Number::from(0)),
+                            ),
+                        );
                         row
                     })
                     .collect();
@@ -14582,7 +15111,10 @@ impl QueryExecutor {
                 for (i, component) in components.iter().enumerate() {
                     for vertex_id in component {
                         let mut row = Map::new();
-                        row.insert("component_id".to_string(), Value::Number(serde_json::Number::from(i)));
+                        row.insert(
+                            "component_id".to_string(),
+                            Value::Number(serde_json::Number::from(i)),
+                        );
                         row.insert("vertex_id".to_string(), Value::String(vertex_id.clone()));
                         rows.push(row);
                     }
@@ -14596,9 +15128,13 @@ impl QueryExecutor {
                     .map(|(id, cent)| {
                         let mut row = Map::new();
                         row.insert("vertex_id".to_string(), Value::String(id));
-                        row.insert("centrality".to_string(), Value::Number(
-                            serde_json::Number::from_f64(cent).unwrap_or_else(|| serde_json::Number::from(0))
-                        ));
+                        row.insert(
+                            "centrality".to_string(),
+                            Value::Number(
+                                serde_json::Number::from_f64(cent)
+                                    .unwrap_or_else(|| serde_json::Number::from(0)),
+                            ),
+                        );
                         row
                     })
                     .collect();
@@ -14612,30 +15148,54 @@ impl QueryExecutor {
             "degree_distribution" | "degree" => {
                 let dd = onto_graph::degree_distribution(graph);
                 let mut row = Map::new();
-                row.insert("min_degree".to_string(), Value::Number(serde_json::Number::from(dd.min_degree)));
-                row.insert("max_degree".to_string(), Value::Number(serde_json::Number::from(dd.max_degree)));
-                row.insert("mean_degree".to_string(), Value::Number(
-                    serde_json::Number::from_f64(dd.mean_degree).unwrap_or_else(|| serde_json::Number::from(0))
-                ));
-                row.insert("median_degree".to_string(), Value::Number(
-                    serde_json::Number::from_f64(dd.median_degree).unwrap_or_else(|| serde_json::Number::from(0))
-                ));
+                row.insert(
+                    "min_degree".to_string(),
+                    Value::Number(serde_json::Number::from(dd.min_degree)),
+                );
+                row.insert(
+                    "max_degree".to_string(),
+                    Value::Number(serde_json::Number::from(dd.max_degree)),
+                );
+                row.insert(
+                    "mean_degree".to_string(),
+                    Value::Number(
+                        serde_json::Number::from_f64(dd.mean_degree)
+                            .unwrap_or_else(|| serde_json::Number::from(0)),
+                    ),
+                );
+                row.insert(
+                    "median_degree".to_string(),
+                    Value::Number(
+                        serde_json::Number::from_f64(dd.median_degree)
+                            .unwrap_or_else(|| serde_json::Number::from(0)),
+                    ),
+                );
                 Ok(QueryResult::Rows(vec![row]))
             }
             "clustering_coefficient" | "clustering" => {
                 let cc = onto_graph::average_clustering_coefficient(graph);
                 let mut row = Map::new();
-                row.insert("coefficient".to_string(), Value::Number(
-                    serde_json::Number::from_f64(cc).unwrap_or_else(|| serde_json::Number::from(0))
-                ));
+                row.insert(
+                    "coefficient".to_string(),
+                    Value::Number(
+                        serde_json::Number::from_f64(cc)
+                            .unwrap_or_else(|| serde_json::Number::from(0)),
+                    ),
+                );
                 Ok(QueryResult::Rows(vec![row]))
             }
             "subgraph_extraction" | "subgraph" => {
                 let labels = params.vertex_labels.as_deref().unwrap_or(&[]);
                 let subgraph = onto_graph::subgraph_extraction(graph, labels);
                 let mut row = Map::new();
-                row.insert("vertex_count".to_string(), Value::Number(serde_json::Number::from(subgraph.vertex_count())));
-                row.insert("edge_count".to_string(), Value::Number(serde_json::Number::from(subgraph.edge_count())));
+                row.insert(
+                    "vertex_count".to_string(),
+                    Value::Number(serde_json::Number::from(subgraph.vertex_count())),
+                );
+                row.insert(
+                    "edge_count".to_string(),
+                    Value::Number(serde_json::Number::from(subgraph.edge_count())),
+                );
                 Ok(QueryResult::Rows(vec![row]))
             }
             _ => {
@@ -14693,10 +15253,12 @@ impl QueryExecutor {
                 let mut next = Vec::new();
                 for vid in &frontier {
                     let _ = graph.ensure_vertex_edges(
-                &self.engine.engine_for_class(&onto_graph::relation_table_name(label)),
-                label,
-                vid,
-            );
+                        &self
+                            .engine
+                            .engine_for_class(&onto_graph::relation_table_name(label)),
+                        label,
+                        vid,
+                    );
                     if let Ok(nbrs) = traversal.hop(vid, dir, Some(label), None, None) {
                         for n in nbrs {
                             if visited.insert(n.id.clone()) {
@@ -14935,8 +15497,7 @@ impl QueryExecutor {
             if let Some(gb) = group_by {
                 for col in &gb.columns {
                     if let Some(val) = Self::resolve_column_value(group_rows[0], col) {
-                        result_row
-                            .insert(col.trim_matches('"').to_string(), Value::String(val));
+                        result_row.insert(col.trim_matches('"').to_string(), Value::String(val));
                     }
                 }
             }
@@ -14964,7 +15525,9 @@ impl QueryExecutor {
                             let out_name = alias_part.unwrap_or(real_col);
                             let out_name = out_name.split('.').next_back().unwrap_or(out_name);
                             if !result_row.contains_key(out_name) {
-                                if let Some(val) = Self::resolve_column_value(group_rows[0], real_col) {
+                                if let Some(val) =
+                                    Self::resolve_column_value(group_rows[0], real_col)
+                                {
                                     result_row.insert(out_name.to_string(), Value::String(val));
                                 }
                             }
@@ -15011,7 +15574,11 @@ impl QueryExecutor {
 
         // Scan ALL ontologies and merge into one (handles per-class ontology storage)
         let mut merged_ontology = onto_ontology::Ontology::new("__merged__");
-        let entries = self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default();
+        let entries = self
+            .engine
+            .default_engine()
+            .scan_prefix(b"__ontology__")
+            .unwrap_or_default();
         for (_key, val_bytes) in entries {
             if let Ok(ontology) = onto_ontology::Ontology::from_json_slice(&val_bytes) {
                 for (name, class) in &ontology.classes {
@@ -15097,31 +15664,36 @@ impl QueryExecutor {
                 .is_some_and(|v| self.value_gt(v, val) || self.value_matches(v, val)),
             FilterExpr::Lte(col, val) => Self::resolve_column_value_raw(doc, col)
                 .is_some_and(|v| self.value_lt(v, val) || self.value_matches(v, val)),
-            FilterExpr::Like(col, pattern) => Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
-                let s = match v {
-                    Value::String(s) => s.clone(),
-                    _ => v.to_string(),
-                };
-                Self::like_match(&s, pattern)
-            }),
+            FilterExpr::Like(col, pattern) => {
+                Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
+                    let s = match v {
+                        Value::String(s) => s.clone(),
+                        _ => v.to_string(),
+                    };
+                    Self::like_match(&s, pattern)
+                })
+            }
             FilterExpr::Between(col, low, high) => Self::resolve_column_value_raw(doc, col)
                 .is_some_and(|v| self.value_gte(v, low) && self.value_lte(v, high)),
-            FilterExpr::In(col, values) => Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
-                if col == "__class__" {
-                    values
-                        .iter()
-                        .any(|val| self.class_value_matches_read(engine, v, val))
-                } else {
-                    values
-                        .iter()
-                        .any(|val| self.property_value_matches_read(engine, doc, col, val))
-                }
-            }),
+            FilterExpr::In(col, values) => {
+                Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
+                    if col == "__class__" {
+                        values
+                            .iter()
+                            .any(|val| self.class_value_matches_read(engine, v, val))
+                    } else {
+                        values
+                            .iter()
+                            .any(|val| self.property_value_matches_read(engine, doc, col, val))
+                    }
+                })
+            }
             FilterExpr::IsNull(col) => {
                 Self::resolve_column_value_raw(doc, col).is_none_or(|v| matches!(v, Value::Null))
             }
-            FilterExpr::IsNotNull(col) => Self::resolve_column_value_raw(doc, col)
-                .is_some_and(|v| !matches!(v, Value::Null)),
+            FilterExpr::IsNotNull(col) => {
+                Self::resolve_column_value_raw(doc, col).is_some_and(|v| !matches!(v, Value::Null))
+            }
             FilterExpr::Not(expr) => !self.eval_filter_read(engine, doc, expr),
             FilterExpr::And(left, right) => {
                 self.eval_filter_read(engine, doc, left)
@@ -15194,7 +15766,11 @@ impl QueryExecutor {
         let mut aliases = HashSet::new();
         aliases.insert(property.to_string());
 
-        let entries = self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default();
+        let entries = self
+            .engine
+            .default_engine()
+            .scan_prefix(b"__ontology__")
+            .unwrap_or_default();
         for (_key, val_bytes) in entries {
             if let Ok(ontology) = onto_ontology::Ontology::from_json_slice(&val_bytes) {
                 if let Some(prop_def) = ontology.properties.get(property) {
@@ -15818,9 +16394,7 @@ impl QueryExecutor {
                                         match eval_binary_filter(&brow, expr) {
                                             Some(b) => b,
                                             None => match brow.to_map() {
-                                                Some(doc) => {
-                                                    self.eval_filter(engine, &doc, expr)
-                                                }
+                                                Some(doc) => self.eval_filter(engine, &doc, expr),
                                                 None => false,
                                             },
                                         }
@@ -15851,8 +16425,10 @@ impl QueryExecutor {
                     graph.invalidate_relation(class);
                 }
                 {
-                    let mut cache =
-                        self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cache = self
+                        .row_count_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     cache.remove(class);
                 }
                 Ok(QueryResult::Success(format!("{} row(s) deleted", deleted)))
@@ -15890,10 +16466,9 @@ impl QueryExecutor {
                         for (col, val) in assignments {
                             // SET dst = src copies the source column from the current row.
                             let json_val = match val {
-                                LiteralValue::Column(src) => row
-                                    .get(src)
-                                    .cloned()
-                                    .unwrap_or(Value::Null),
+                                LiteralValue::Column(src) => {
+                                    row.get(src).cloned().unwrap_or(Value::Null)
+                                }
                                 other => self.literal_to_json(other),
                             };
                             let json_val = Self::try_parse_vector(json_val);
@@ -15943,10 +16518,7 @@ impl QueryExecutor {
 
                 loop {
                     let prefix = format!("{}::", class);
-                    let entries = engine.scan_prefix_limit(
-                        prefix.as_bytes(),
-                        batch_size,
-                    )?;
+                    let entries = engine.scan_prefix_limit(prefix.as_bytes(), batch_size)?;
 
                     if entries.is_empty() {
                         break;
@@ -15964,7 +16536,10 @@ impl QueryExecutor {
                 }
                 // Stale COUNT(*) cache must not survive a truncate.
                 {
-                    let mut cache = self.row_count_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cache = self
+                        .row_count_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     cache.remove(class);
                 }
 
@@ -16103,7 +16678,13 @@ impl QueryExecutor {
                 let key = gb
                     .columns
                     .iter()
-                    .map(|col| Self::value_to_group_key(Self::resolve_column_value(row, col).map(|s| Value::String(s)).as_ref()))
+                    .map(|col| {
+                        Self::value_to_group_key(
+                            Self::resolve_column_value(row, col)
+                                .map(|s| Value::String(s))
+                                .as_ref(),
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\x00");
                 group_map.entry(key).or_default().push(row);
@@ -16129,8 +16710,7 @@ impl QueryExecutor {
             if let Some(gb) = group_by {
                 for col in &gb.columns {
                     if let Some(val) = Self::resolve_column_value(group_rows[0], col) {
-                        result_row
-                            .insert(col.trim_matches('"').to_string(), Value::String(val));
+                        result_row.insert(col.trim_matches('"').to_string(), Value::String(val));
                     }
                 }
             }
@@ -16158,7 +16738,9 @@ impl QueryExecutor {
                             let out_name = alias_part.unwrap_or(real_col);
                             let out_name = out_name.split('.').next_back().unwrap_or(out_name);
                             if !result_row.contains_key(out_name) {
-                                if let Some(val) = Self::resolve_column_value(group_rows[0], real_col) {
+                                if let Some(val) =
+                                    Self::resolve_column_value(group_rows[0], real_col)
+                                {
                                     result_row.insert(out_name.to_string(), Value::String(val));
                                 }
                             }
@@ -16304,10 +16886,8 @@ impl QueryExecutor {
                 } else {
                     let prefix = format!("{}::", scan_class);
                     let mut scanned = 0u64;
-                    let (matched, _tombstones) = engine.count_prefix_with(
-                        prefix.as_bytes(),
-                        None,
-                        |val_bytes| {
+                    let (matched, _tombstones) =
+                        engine.count_prefix_with(prefix.as_bytes(), None, |val_bytes| {
                             scanned += 1;
                             if scanned & 0x3FF == 0 {
                                 self.check_timeout()?;
@@ -16319,8 +16899,7 @@ impl QueryExecutor {
                                 &fast_filter_cols,
                                 val_bytes,
                             )
-                        },
-                    )?;
+                        })?;
                     count += matched as u64;
                 }
             }
@@ -16421,9 +17000,9 @@ impl QueryExecutor {
 
         // Only track COUNT(DISTINCT) values when the query actually needs them.
         let need_distinct: bool = match columns {
-            SelectColumns::Columns(items) => items.iter().any(|item| {
-                matches!(item, SelectItem::Aggregate(a) if a.distinct)
-            }),
+            SelectColumns::Columns(items) => items
+                .iter()
+                .any(|item| matches!(item, SelectItem::Aggregate(a) if a.distinct)),
             _ => false,
         };
 
@@ -16461,7 +17040,8 @@ impl QueryExecutor {
                 )
             };
             if let Some(txn_id) = active_txn_id {
-                self.engine.txn_for_each_live_prefix(txn_id, prefix.as_bytes(), |_, v| on_value(v))?;
+                self.engine
+                    .txn_for_each_live_prefix(txn_id, prefix.as_bytes(), |_, v| on_value(v))?;
             } else {
                 engine.for_each_live_prefix(prefix.as_bytes(), None, None, |_, v| on_value(v))?;
             }
@@ -16479,7 +17059,10 @@ impl QueryExecutor {
                     for col in &gb.columns {
                         let clean = col.trim_matches('"');
                         if let Some(v) = first_row.get(clean) {
-                            result_row.insert(clean.to_string(), Value::String(Self::value_to_sort_key(v)));
+                            result_row.insert(
+                                clean.to_string(),
+                                Value::String(Self::value_to_sort_key(v)),
+                            );
                         }
                     }
                 }
@@ -16506,8 +17089,7 @@ impl QueryExecutor {
                                     None => (clean, None),
                                 };
                                 let out_name = alias_part.unwrap_or(real_col);
-                                let out_name =
-                                    out_name.split('.').next_back().unwrap_or(out_name);
+                                let out_name = out_name.split('.').next_back().unwrap_or(out_name);
                                 if !result_row.contains_key(out_name) {
                                     // Resolve the SOURCE column first so
                                     // `t.col AS alias` finds the value under the
@@ -16541,10 +17123,8 @@ impl QueryExecutor {
         if !order_by.is_empty() {
             result_rows.sort_by(|a, b| {
                 for ob in order_by {
-                    let a_val = Self::resolve_column_value(a, &ob.column)
-                        .unwrap_or_default();
-                    let b_val = Self::resolve_column_value(b, &ob.column)
-                        .unwrap_or_default();
+                    let a_val = Self::resolve_column_value(a, &ob.column).unwrap_or_default();
+                    let b_val = Self::resolve_column_value(b, &ob.column).unwrap_or_default();
                     let ord = Self::compare_values(&a_val, &b_val);
                     if ord != std::cmp::Ordering::Equal {
                         return if ob.ascending { ord } else { ord.reverse() };
@@ -16587,19 +17167,20 @@ impl QueryExecutor {
         }
 
         let apply_doc = |doc: Map<String, Value>,
-                             groups: &mut std::collections::HashMap<String, AggState>,
-                             group_first_row: &mut std::collections::HashMap<String, Map<String, Value>>| {
+                         groups: &mut std::collections::HashMap<String, AggState>,
+                         group_first_row: &mut std::collections::HashMap<
+            String,
+            Map<String, Value>,
+        >| {
             let group_key = self.make_streaming_group_key(group_by, &doc, proj_cols);
             // Reject a brand-new group BEFORE allocating its state, so a
             // high-cardinality GROUP BY fails cleanly instead of OOMing the
             // process while the maps grow past the cap.
-            if group_by.is_some()
-                && !groups.contains_key(&group_key)
-                && groups.len() >= MAX_GROUPS
+            if group_by.is_some() && !groups.contains_key(&group_key) && groups.len() >= MAX_GROUPS
             {
-                return Err(CoreError::custom(
-                    format!("GROUP BY produced > {MAX_GROUPS} groups; aborting to avoid OOM"),
-                ));
+                return Err(CoreError::custom(format!(
+                    "GROUP BY produced > {MAX_GROUPS} groups; aborting to avoid OOM"
+                )));
             }
             let state = groups.entry(group_key.clone()).or_default();
             state.update(&doc);
@@ -17119,12 +17700,8 @@ impl QueryExecutor {
             FilterExpr::Lt(c, v) => FilterExpr::Lt(c.clone(), sub(v)),
             FilterExpr::Gte(c, v) => FilterExpr::Gte(c.clone(), sub(v)),
             FilterExpr::Lte(c, v) => FilterExpr::Lte(c.clone(), sub(v)),
-            FilterExpr::Between(c, lo, hi) => {
-                FilterExpr::Between(c.clone(), sub(lo), sub(hi))
-            }
-            FilterExpr::In(c, vals) => {
-                FilterExpr::In(c.clone(), vals.iter().map(&sub).collect())
-            }
+            FilterExpr::Between(c, lo, hi) => FilterExpr::Between(c.clone(), sub(lo), sub(hi)),
+            FilterExpr::In(c, vals) => FilterExpr::In(c.clone(), vals.iter().map(&sub).collect()),
             FilterExpr::And(l, r) => FilterExpr::And(
                 Box::new(Self::substitute_column_refs(resolve, l)),
                 Box::new(Self::substitute_column_refs(resolve, r)),
@@ -18140,10 +18717,7 @@ impl QueryExecutor {
         // Cross-table predicates: resolve column-ref literals against the row.
         let sub;
         let filter = if Self::filter_has_col_ref(filter) {
-            sub = Self::substitute_column_refs(
-                &|n| resolve_val(n).cloned(),
-                filter,
-            );
+            sub = Self::substitute_column_refs(&|n| resolve_val(n).cloned(), filter);
             &sub
         } else {
             filter
@@ -18382,31 +18956,35 @@ impl QueryExecutor {
                 .is_some_and(|v| self.value_gt(v, val) || self.value_matches(v, val)),
             FilterExpr::Lte(col, val) => Self::resolve_column_value_raw(doc, col)
                 .is_some_and(|v| self.value_lt(v, val) || self.value_matches(v, val)),
-            FilterExpr::Like(col, pattern) => Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
-                let s = match v {
-                    Value::String(s) => s.clone(),
-                    _ => v.to_string(),
-                };
-                Self::like_match(&s, pattern)
-            }),
+            FilterExpr::Like(col, pattern) => {
+                Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
+                    let s = match v {
+                        Value::String(s) => s.clone(),
+                        _ => v.to_string(),
+                    };
+                    Self::like_match(&s, pattern)
+                })
+            }
             FilterExpr::Between(col, low, high) => Self::resolve_column_value_raw(doc, col)
                 .is_some_and(|v| self.value_gte(v, low) && self.value_lte(v, high)),
-            FilterExpr::In(col, values) => Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
-                if col == "__class__" {
-                    values
-                        .iter()
-                        .any(|val| self.class_value_matches(engine, v, val))
-                } else {
-                    values
-                        .iter()
-                        .any(|val| self.property_value_matches(engine, doc, col, val))
-                }
-            }),
+            FilterExpr::In(col, values) => {
+                Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
+                    if col == "__class__" {
+                        values
+                            .iter()
+                            .any(|val| self.class_value_matches(engine, v, val))
+                    } else {
+                        values
+                            .iter()
+                            .any(|val| self.property_value_matches(engine, doc, col, val))
+                    }
+                })
+            }
             FilterExpr::InSubquery(col, subquery) => {
                 let sub_result = self.execute_with_engine_inner(subquery, engine);
                 match sub_result {
-                    Ok(QueryResult::Rows(rows)) => {
-                        Self::resolve_column_value_raw(doc, col).is_some_and(|v| {
+                    Ok(QueryResult::Rows(rows)) => Self::resolve_column_value_raw(doc, col)
+                        .is_some_and(|v| {
                             rows.iter().any(|row| {
                                 row.values().any(|sv| match (v, sv) {
                                     (Value::String(a), Value::String(b)) => a == b,
@@ -18414,8 +18992,7 @@ impl QueryExecutor {
                                     _ => *v == *sv,
                                 })
                             })
-                        })
-                    }
+                        }),
                     _ => false,
                 }
             }
@@ -18507,7 +19084,11 @@ impl QueryExecutor {
         let mut aliases = HashSet::new();
         aliases.insert(property.to_string());
 
-        let entries = self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default();
+        let entries = self
+            .engine
+            .default_engine()
+            .scan_prefix(b"__ontology__")
+            .unwrap_or_default();
         for (_key, val_bytes) in entries {
             if let Ok(ontology) = onto_ontology::Ontology::from_json_slice(&val_bytes) {
                 if let Some(prop_def) = ontology.properties.get(property) {
@@ -18563,7 +19144,11 @@ impl QueryExecutor {
             }
         }
 
-        let entries = self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default();
+        let entries = self
+            .engine
+            .default_engine()
+            .scan_prefix(b"__ontology__")
+            .unwrap_or_default();
         let mut result = None;
         for (_key, val_bytes) in entries {
             if let Ok(ontology) = onto_ontology::Ontology::from_json_slice(&val_bytes) {
@@ -18677,7 +19262,11 @@ impl QueryExecutor {
                 continue;
             }
             // Scan all classes to find documents with this ID
-            let entries = self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default();
+            let entries = self
+                .engine
+                .default_engine()
+                .scan_prefix(b"__ontology__")
+                .unwrap_or_default();
             for (_key, val_bytes) in &entries {
                 if let Ok(ontology) = serde_json::from_slice::<onto_ontology::Ontology>(val_bytes) {
                     for class_name in ontology.classes.keys() {
@@ -18769,7 +19358,11 @@ impl QueryExecutor {
                     .map(|pk| pk.rsplit("::").next().unwrap_or(pk).to_string());
                 if let Some(ref id) = doc_id {
                     // Check all classes for the target document
-                    let entries = self.engine.default_engine().scan_prefix(b"__ontology__").unwrap_or_default();
+                    let entries = self
+                        .engine
+                        .default_engine()
+                        .scan_prefix(b"__ontology__")
+                        .unwrap_or_default();
                     for (_key, val_bytes) in &entries {
                         if let Ok(ontology) =
                             serde_json::from_slice::<onto_ontology::Ontology>(val_bytes)
@@ -20079,9 +20672,7 @@ impl QueryExecutor {
         let t = s.trim();
         if let Some(name) = t.strip_prefix('$') {
             let name = name.trim();
-            if name.is_empty()
-                || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
-            {
+            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
                 return None;
             }
             return Some(GuardOperand::DocRef(name.to_string()));
@@ -20322,7 +20913,8 @@ impl QueryExecutor {
                         all_hold = false;
                         break;
                     };
-                    if Self::compare_guard_values(actual, c.op, expected) != GuardOutcome::Satisfied {
+                    if Self::compare_guard_values(actual, c.op, expected) != GuardOutcome::Satisfied
+                    {
                         all_hold = false;
                         break;
                     }
@@ -20446,18 +21038,12 @@ impl QueryExecutor {
         for clause in clauses {
             let out = match clause {
                 GuardClause::Cmp(cond) => Self::eval_cond(cond, doc),
-                GuardClause::Exists { class, conds } => {
-                    self.eval_exists(class, conds, doc, engine)
-                }
+                GuardClause::Exists { class, conds } => self.eval_exists(class, conds, doc, engine),
                 // `BEFORE` demands evidence of a strictly earlier row; it is
                 // deliberately stricter than `EXISTS` (see `eval_before`).
-                GuardClause::Before { class, conds } => {
-                    self.eval_before(class, conds, doc, engine)
-                }
+                GuardClause::Before { class, conds } => self.eval_before(class, conds, doc, engine),
                 // `PREV` additionally forbids an intervening row.
-                GuardClause::Prev { class, conds } => {
-                    self.eval_prev(class, conds, doc, engine)
-                }
+                GuardClause::Prev { class, conds } => self.eval_prev(class, conds, doc, engine),
             };
             match out {
                 GuardOutcome::Violated => return GuardOutcome::Violated,
@@ -20631,7 +21217,7 @@ impl QueryExecutor {
             (DataType::Array, Value::Array(_)) => true,
             (DataType::Object, Value::Object(_)) => true,
             (DataType::Bytes, Value::String(_)) => true, // bytes stored as base64 string
-            (DataType::Bytes, Value::Array(_)) => true,  // vector columns hold unpacked arrays too (try_parse_vector)
+            (DataType::Bytes, Value::Array(_)) => true, // vector columns hold unpacked arrays too (try_parse_vector)
             _ => false,
         };
         if !valid {
@@ -21264,15 +21850,24 @@ mod tests {
 
         // The password credential works; class grants are exact (M1: no
         // inheritance — a sibling class is not covered).
-        assert!(svc.engine.authenticate_password("alice", "pw", None).is_some());
-        assert!(svc.engine.check_class("alice", Action::Read, "erp", "orders"));
-        assert!(svc.engine.check_class("alice", Action::Write, "erp", "orders"));
+        assert!(svc
+            .engine
+            .authenticate_password("alice", "pw", None)
+            .is_some());
+        assert!(svc
+            .engine
+            .check_class("alice", Action::Read, "erp", "orders"));
+        assert!(svc
+            .engine
+            .check_class("alice", Action::Write, "erp", "orders"));
         assert!(
-            !svc.engine.check_class("alice", Action::Read, "erp", "invoices"),
+            !svc.engine
+                .check_class("alice", Action::Read, "erp", "invoices"),
             "class grant must be exact"
         );
         assert!(
-            !svc.engine.check_class("alice", Action::Read, "hr", "orders"),
+            !svc.engine
+                .check_class("alice", Action::Read, "hr", "orders"),
             "other namespaces stay closed"
         );
 
@@ -21295,11 +21890,17 @@ mod tests {
 
         // Revoke takes access away; DROP ROLE cleans grants + membership.
         run("REVOKE READ ON CLASS erp.orders FROM analyst").unwrap();
-        assert!(!svc.engine.check_class("alice", Action::Read, "erp", "orders"));
-        assert!(svc.engine.check_class("alice", Action::Write, "erp", "orders"));
+        assert!(!svc
+            .engine
+            .check_class("alice", Action::Read, "erp", "orders"));
+        assert!(svc
+            .engine
+            .check_class("alice", Action::Write, "erp", "orders"));
         run("DROP ROLE analyst").unwrap();
         assert!(!svc.engine.role_exists("analyst"));
-        assert!(!svc.engine.check_class("alice", Action::Write, "erp", "orders"));
+        assert!(!svc
+            .engine
+            .check_class("alice", Action::Write, "erp", "orders"));
     }
 
     /// RBAC M2 T4.5: `WITH GRANT OPTION` delegation (design §5/§18.3). A
@@ -21371,20 +21972,27 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].options.with_grant_option);
         // …and may pass the bit on (SQL delegation chain).
+        assert!(run_as(
+            &delegate,
+            "GRANT READ ON CLASS erp.orders TO intern WITH GRANT OPTION"
+        )
+        .is_ok());
         assert!(
-            run_as(&delegate, "GRANT READ ON CLASS erp.orders TO intern WITH GRANT OPTION").is_ok()
+            svc.engine.grants_for_role("intern")[0]
+                .options
+                .with_grant_option
         );
-        assert!(svc.engine.grants_for_role("intern")[0].options.with_grant_option);
         // The delegate may revoke (carve-out) too.
         assert!(run_as(&delegate, "REVOKE READ ON CLASS erp.orders FROM intern").is_ok());
 
         // A plain holder cannot delegate, cannot conjure the bit, and
         // cannot amplify a class grant into a namespace grant.
         assert!(run_as(&plain_holder, "GRANT READ ON CLASS erp.orders TO intern").is_err());
-        assert!(
-            run_as(&plain_holder, "GRANT READ ON CLASS erp.orders TO intern WITH GRANT OPTION")
-                .is_err()
-        );
+        assert!(run_as(
+            &plain_holder,
+            "GRANT READ ON CLASS erp.orders TO intern WITH GRANT OPTION"
+        )
+        .is_err());
         assert!(run_as(&delegate, "GRANT READ ON NAMESPACE erp TO intern").is_err());
         assert!(run_as(&delegate, "GRANT WRITE ON CLASS erp.orders TO intern").is_err());
 
@@ -21458,13 +22066,13 @@ mod tests {
         // READ grant: reads pass; writes and DDL are denied per action.
         assert!(run_for("SELECT name FROM erp.orders", &alice).is_ok());
         assert!(run_for("SELECT name FROM erp.invoices", &alice).is_err());
-        assert!(run_for(
-            "UPDATE erp.orders SET price = 2 WHERE name = 'o1'",
-            &alice
-        )
-        .is_err());
+        assert!(run_for("UPDATE erp.orders SET price = 2 WHERE name = 'o1'", &alice).is_err());
         assert!(
-            run_for("INSERT INTO erp.orders (name, price) VALUES ('o2', 3)", &alice).is_err(),
+            run_for(
+                "INSERT INTO erp.orders (name, price) VALUES ('o2', 3)",
+                &alice
+            )
+            .is_err(),
             "WRITE must not ride on a READ grant"
         );
         assert!(run_for("CREATE INDEX ON erp.orders (price)", &alice).is_err());
@@ -21480,7 +22088,10 @@ mod tests {
         // Denials left an audit trail.
         let audit = std::fs::read_to_string(&audit_path).unwrap();
         assert!(audit.contains("\"denied\""), "audit: {audit}");
-        assert!(audit.contains("RBAC deny: READ on CLASS erp.invoices"), "audit: {audit}");
+        assert!(
+            audit.contains("RBAC deny: READ on CLASS erp.invoices"),
+            "audit: {audit}"
+        );
 
         // Namespace grants cascade to every class inside; USE reads the namespace.
         run("GRANT READ ON NAMESPACE erp TO reader").unwrap();
@@ -21504,7 +22115,11 @@ mod tests {
             principal_id: Some("bob".to_string()),
         };
         assert!(
-            run_for("INSERT INTO erp.orders (name, price) VALUES ('o2', 3)", &bob).is_ok(),
+            run_for(
+                "INSERT INTO erp.orders (name, price) VALUES ('o2', 3)",
+                &bob
+            )
+            .is_ok(),
             "bob holds WRITE on erp.orders"
         );
         assert!(
@@ -21571,7 +22186,8 @@ mod tests {
         // Ontology: Product with name / price / secret.
         run("CREATE ONTOLOGY shop (CLASS Product, PROPERTY name DOMAIN Product RANGE STRING, PROPERTY price DOMAIN Product RANGE INT64, PROPERTY secret DOMAIN Product RANGE STRING)").unwrap();
         // Seed a row outside the PEP (admin inserts are ungoverned).
-        run("INSERT INTO Product (name, price, secret) VALUES ('iPhone', 999, 'classified')").unwrap();
+        run("INSERT INTO Product (name, price, secret) VALUES ('iPhone', 999, 'classified')")
+            .unwrap();
 
         // --- Scenario 1: property-scoped READ grant ---
         run("CREATE ROLE viewer").unwrap();
@@ -21592,9 +22208,21 @@ mod tests {
             panic!("expected Rows, got {result:?}");
         };
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].contains_key("name"), "name must survive: {:?}", rows[0]);
-        assert!(rows[0].contains_key("price"), "price must survive: {:?}", rows[0]);
-        assert!(!rows[0].contains_key("secret"), "secret must be pruned: {:?}", rows[0]);
+        assert!(
+            rows[0].contains_key("name"),
+            "name must survive: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[0].contains_key("price"),
+            "price must survive: {:?}",
+            rows[0]
+        );
+        assert!(
+            !rows[0].contains_key("secret"),
+            "secret must be pruned: {:?}",
+            rows[0]
+        );
 
         // Explicit projection of an allowed column passes.
         assert!(run_for("SELECT name FROM Product", &alice).is_ok());
@@ -21606,7 +22234,11 @@ mod tests {
         );
         // Filter on a denied column is also denied (HARD ref).
         assert!(
-            run_for("SELECT name FROM Product WHERE secret = 'classified'", &alice).is_err(),
+            run_for(
+                "SELECT name FROM Product WHERE secret = 'classified'",
+                &alice
+            )
+            .is_err(),
             "filter references secret"
         );
 
@@ -21630,9 +22262,21 @@ mod tests {
             panic!("expected Rows, got {result:?}");
         };
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].contains_key("name"), "name must survive: {:?}", rows[0]);
-        assert!(rows[0].contains_key("price"), "price must survive: {:?}", rows[0]);
-        assert!(!rows[0].contains_key("secret"), "secret must be carved out: {:?}", rows[0]);
+        assert!(
+            rows[0].contains_key("name"),
+            "name must survive: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[0].contains_key("price"),
+            "price must survive: {:?}",
+            rows[0]
+        );
+        assert!(
+            !rows[0].contains_key("secret"),
+            "secret must be carved out: {:?}",
+            rows[0]
+        );
         // Explicit secret projection is denied.
         assert!(
             run_for("SELECT secret FROM Product", &bob).is_err(),
@@ -21654,12 +22298,20 @@ mod tests {
 
         // INSERT with only allowed columns passes.
         assert!(
-            run_for("INSERT INTO Product (name, price) VALUES ('iPad', 799)", &carol).is_ok(),
+            run_for(
+                "INSERT INTO Product (name, price) VALUES ('iPad', 799)",
+                &carol
+            )
+            .is_ok(),
             "carol holds WRITE on name+price"
         );
         // INSERT touching a denied column is 403.
         assert!(
-            run_for("INSERT INTO Product (name, price, secret) VALUES ('x', 1, 'leak')", &carol).is_err(),
+            run_for(
+                "INSERT INTO Product (name, price, secret) VALUES ('x', 1, 'leak')",
+                &carol
+            )
+            .is_err(),
             "carol lacks WRITE on secret"
         );
         // UPDATE SET on an allowed column passes.
@@ -21669,7 +22321,11 @@ mod tests {
         );
         // UPDATE SET on a denied column is 403.
         assert!(
-            run_for("UPDATE Product SET secret = 'hacked' WHERE name = 'iPad'", &carol).is_err(),
+            run_for(
+                "UPDATE Product SET secret = 'hacked' WHERE name = 'iPad'",
+                &carol
+            )
+            .is_err(),
             "carol lacks WRITE on secret"
         );
 
@@ -21756,15 +22412,27 @@ mod tests {
         let audit = std::fs::read_to_string(&audit_path).unwrap();
         assert!(audit.contains("\"token_rotate\""), "audit: {audit}");
         assert!(audit.contains("ROTATE TOKEN alice"), "audit: {audit}");
-        assert!(!audit.contains(&token), "audit must not echo the token: {audit}");
+        assert!(
+            !audit.contains(&token),
+            "audit must not echo the token: {audit}"
+        );
 
         // ALTER USER PASSWORD is a rotation too (design §10): epoch bump,
         // `token_rotate` event, password never in the audit trail.
         run("ALTER USER alice PASSWORD 'newpw'").unwrap();
         let audit = std::fs::read_to_string(&audit_path).unwrap();
-        assert!(audit.contains("ALTER USER alice PASSWORD"), "audit: {audit}");
-        assert!(!audit.contains("newpw"), "audit must not echo the password: {audit}");
-        assert!(!audit.contains("'pw'"), "audit must not echo the password: {audit}");
+        assert!(
+            audit.contains("ALTER USER alice PASSWORD"),
+            "audit: {audit}"
+        );
+        assert!(
+            !audit.contains("newpw"),
+            "audit must not echo the password: {audit}"
+        );
+        assert!(
+            !audit.contains("'pw'"),
+            "audit must not echo the password: {audit}"
+        );
     }
 
     /// RBAC M2: `is_a` inheritance end-to-end (design §7.1). A grant on a
@@ -21846,7 +22514,10 @@ mod tests {
         // so the audit line must say `denied for`, not `revoked from`.
         let audit = std::fs::read_to_string(&audit_path).unwrap();
         assert!(audit.contains("denied for role 'viewer'"), "audit: {audit}");
-        assert!(!audit.contains("revoked from role 'viewer'"), "audit: {audit}");
+        assert!(
+            !audit.contains("revoked from role 'viewer'"),
+            "audit: {audit}"
+        );
 
         // ONLY stops the downward expansion at the granted class.
         run("CREATE ROLE strict").unwrap();
@@ -21971,37 +22642,63 @@ mod tests {
         // --- A (default): premise union. Dark premises ⇒ no derived read. ---
         // Only the Cat-premise derivation survives (Cat is readable).
         let rows = infer_rows(&alice);
-        assert_eq!(rows.len(), 1, "A: only the readable-premise derivation: {rows:?}");
+        assert_eq!(
+            rows.len(),
+            1,
+            "A: only the readable-premise derivation: {rows:?}"
+        );
         assert!(subject_of(&rows[0], "Cat::"), "the Cat line: {rows:?}");
         // Bulk explain listings filter the same way (no dark-premise leak).
         let erows = explain_rows(&alice);
         assert_eq!(
-            erows.iter().filter(|r| r.get("type").and_then(|v| v.as_str()) == Some("inferred")).count(),
+            erows
+                .iter()
+                .filter(|r| r.get("type").and_then(|v| v.as_str()) == Some("inferred"))
+                .count(),
             1,
             "explain filters identically: {erows:?}"
         );
         // The denials left an audit trail.
         let audit = std::fs::read_to_string(&audit_path).unwrap();
-        assert!(audit.contains("RBAC deny: INFER on CLASS"), "audit: {audit}");
+        assert!(
+            audit.contains("RBAC deny: INFER on CLASS"),
+            "audit: {audit}"
+        );
 
         // --- B: conclusion class only — premises may be dark. ---
-        svc.engine.set_infer_strategy(InferStrategy::ConclusionClass);
+        svc.engine
+            .set_infer_strategy(InferStrategy::ConclusionClass);
         let rows = infer_rows(&alice);
         // d1/p1/c1 type Animal (conclusion Animal); `p1 type Dog` stays
         // denied — the conclusion class itself is carved out (REVOKE).
         assert_eq!(rows.len(), 3, "B: conclusion-class reads: {rows:?}");
-        assert!(rows.iter().any(|r| subject_of(r, "Dog::")), "d1 line: {rows:?}");
-        assert!(rows.iter().any(|r| subject_of(r, "Puppy::")), "p1 line: {rows:?}");
-        assert!(rows.iter().all(|r| r.get("object").and_then(|v| v.as_str()) == Some("Animal")));
+        assert!(
+            rows.iter().any(|r| subject_of(r, "Dog::")),
+            "d1 line: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| subject_of(r, "Puppy::")),
+            "p1 line: {rows:?}"
+        );
+        assert!(rows
+            .iter()
+            .all(|r| r.get("object").and_then(|v| v.as_str()) == Some("Animal")));
 
         // --- C: `GRANT INFER ON RULE <r>` exempts that rule to B. ---
         svc.engine.set_infer_strategy(InferStrategy::PremiseUnion);
         let rows = infer_rows(&alice);
-        assert_eq!(rows.len(), 1, "back under A the dark lines vanish: {rows:?}");
+        assert_eq!(
+            rows.len(),
+            1,
+            "back under A the dark lines vanish: {rows:?}"
+        );
         run("GRANT INFER ON RULE CaxSco TO analyst").unwrap();
         let rows = infer_rows(&alice);
         assert_eq!(rows.len(), 3, "C: the rule exemption walks B: {rows:?}");
-        assert!(rows.iter().any(|r| subject_of(r, "Dog::")), "incl. the Dog line: {rows:?}");
+        assert!(
+            rows.iter().any(|r| subject_of(r, "Dog::")),
+            "incl. the Dog line: {rows:?}"
+        );
 
         // Explain chains keep the rule but redact unreadable premises
         // (Dog/Puppy premises are dark; Cat is readable).
@@ -22010,7 +22707,11 @@ mod tests {
             .iter()
             .filter(|r| r.get("type").and_then(|v| v.as_str()) == Some("inferred"))
             .collect();
-        assert_eq!(inferred.len(), 3, "explain shows the same gated facts: {inferred:?}");
+        assert_eq!(
+            inferred.len(),
+            3,
+            "explain shows the same gated facts: {inferred:?}"
+        );
         let redacted: Vec<_> = inferred
             .iter()
             .filter(|r| {
@@ -22019,16 +22720,27 @@ mod tests {
                     .is_some_and(|ps| ps.iter().all(|p| p.as_str() == Some("[redacted]")))
             })
             .collect();
-        assert_eq!(redacted.len(), 2, "Dog/Puppy premises redacted: {inferred:?}");
+        assert_eq!(
+            redacted.len(),
+            2,
+            "Dog/Puppy premises redacted: {inferred:?}"
+        );
         let named: Vec<_> = inferred
             .iter()
             .filter(|r| {
                 r.get("premises")
                     .and_then(|v| v.as_array())
-                    .is_some_and(|ps| ps.iter().any(|p| p.as_str().is_some_and(|s| s.contains("Cat"))))
+                    .is_some_and(|ps| {
+                        ps.iter()
+                            .any(|p| p.as_str().is_some_and(|s| s.contains("Cat")))
+                    })
             })
             .collect();
-        assert_eq!(named.len(), 1, "readable Cat premise stays named: {inferred:?}");
+        assert_eq!(
+            named.len(),
+            1,
+            "readable Cat premise stays named: {inferred:?}"
+        );
 
         // Calling the infer surface at all needs the INFER capability —
         // a plain reader gets a hard deny at the statement gate.
@@ -22086,12 +22798,18 @@ mod tests {
 
         // Failed mutations: each still leaves a record naming the error.
         assert!(run("CREATE ROLE analyst").is_err(), "duplicate role");
-        assert!(run("GRANT ROLE analyst TO ghost").is_err(), "no such principal");
+        assert!(
+            run("GRANT ROLE analyst TO ghost").is_err(),
+            "no such principal"
+        );
         assert!(
             run("GRANT READ ON CLASS erp.orders TO ghost-role").is_err(),
             "no such role"
         );
-        assert!(run("ALTER USER ghost PASSWORD 'pw2'").is_err(), "no such user");
+        assert!(
+            run("ALTER USER ghost PASSWORD 'pw2'").is_err(),
+            "no such user"
+        );
         assert!(run("ROTATE TOKEN ghost").is_err(), "no such principal");
 
         let audit = std::fs::read_to_string(&audit_path).unwrap();
@@ -22114,10 +22832,20 @@ mod tests {
             2,
             "audit: {audit}"
         );
-        assert_eq!(audit.matches("CREATE USER alice ->").count(), 1, "audit: {audit}");
+        assert_eq!(
+            audit.matches("CREATE USER alice ->").count(),
+            1,
+            "audit: {audit}"
+        );
         // Rejected attempts never echo credentials.
-        assert!(!audit.contains("'pw'"), "audit must not echo passwords: {audit}");
-        assert!(!audit.contains("pw2"), "audit must not echo passwords: {audit}");
+        assert!(
+            !audit.contains("'pw'"),
+            "audit must not echo passwords: {audit}"
+        );
+        assert!(
+            !audit.contains("pw2"),
+            "audit must not echo passwords: {audit}"
+        );
     }
 
     /// A mutation attempted with no policy service attached is still a
@@ -22177,7 +22905,11 @@ mod tests {
         let r = executor
             .execute_read(&QueryParser::parse("SELECT id FROM PetDrug").unwrap())
             .unwrap();
-        assert_eq!(row_count(&r), 0, "bare name under default must not see vet rows");
+        assert_eq!(
+            row_count(&r),
+            0,
+            "bare name under default must not see vet rows"
+        );
 
         // Scoped reads resolve bare names to the key namespace.
         let r = executor
@@ -22255,8 +22987,7 @@ mod tests {
         )));
         let ontology_store = OntologyStore::new(engine.default_engine());
         let audit_path = dir.path().join("audit.log");
-        let executor =
-            QueryExecutor::new(engine, ontology_store).with_audit_log(&audit_path);
+        let executor = QueryExecutor::new(engine, ontology_store).with_audit_log(&audit_path);
 
         for ns in ["vet", "other"] {
             executor
@@ -22308,8 +23039,7 @@ mod tests {
         )));
         let ontology_store = OntologyStore::new(engine.default_engine());
         let audit_path = dir.path().join("audit.log");
-        let executor =
-            QueryExecutor::new(engine, ontology_store).with_audit_log(&audit_path);
+        let executor = QueryExecutor::new(engine, ontology_store).with_audit_log(&audit_path);
 
         // Unscoped caller seeds a global-catalog class.
         let admin = test_actor(None);
@@ -22325,7 +23055,10 @@ mod tests {
 
         // Reads of the shared catalog stay open for scoped keys...
         let r = executor
-            .execute_read_as(&QueryParser::parse("SELECT id FROM glob.Thing").unwrap(), &pet)
+            .execute_read_as(
+                &QueryParser::parse("SELECT id FROM glob.Thing").unwrap(),
+                &pet,
+            )
             .unwrap();
         assert_eq!(row_count(&r), 1);
 
@@ -22359,8 +23092,7 @@ mod tests {
         )));
         let ontology_store = OntologyStore::new(engine.default_engine());
         let audit_path = dir.path().join("audit.log");
-        let executor =
-            QueryExecutor::new(engine, ontology_store).with_audit_log(&audit_path);
+        let executor = QueryExecutor::new(engine, ontology_store).with_audit_log(&audit_path);
 
         executor
             .execute(&QueryAst::CreateNamespace {
@@ -22522,11 +23254,7 @@ mod tests {
         let names: Vec<String> = match &r {
             QueryResult::Rows(rows) => rows
                 .iter()
-                .filter_map(|row| {
-                    row.get("class")
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                })
+                .filter_map(|row| row.get("class").and_then(|v| v.as_str()).map(String::from))
                 .collect(),
             other => panic!("expected Rows, got {:?}", other),
         };
@@ -22546,11 +23274,7 @@ mod tests {
         let names: Vec<String> = match &r {
             QueryResult::Rows(rows) => rows
                 .iter()
-                .filter_map(|row| {
-                    row.get("class")
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                })
+                .filter_map(|row| row.get("class").and_then(|v| v.as_str()).map(String::from))
                 .collect(),
             other => panic!("expected Rows, got {:?}", other),
         };
@@ -22611,7 +23335,10 @@ mod tests {
             .unwrap();
         let cache = executor.row_count_cache.lock().unwrap();
         assert!(!cache.contains_key("glob.Thing"));
-        assert!(!cache.contains_key("Thing"), "stale short alias survived DELETE");
+        assert!(
+            !cache.contains_key("Thing"),
+            "stale short alias survived DELETE"
+        );
     }
 
     #[test]
@@ -22620,7 +23347,10 @@ mod tests {
         let path = dir.path().join("row_counts.json");
         insert_row(&executor, "Product", "a", 1);
         insert_row(&executor, "Product", "b", 2);
-        assert_eq!(executor.get_cached_row_count(&executor.engine.default_engine(), "Product"), Some(2));
+        assert_eq!(
+            executor.get_cached_row_count(&executor.engine.default_engine(), "Product"),
+            Some(2)
+        );
 
         executor.save_row_counts_to(&path).unwrap();
         assert!(path.exists());
@@ -22629,7 +23359,10 @@ mod tests {
         executor.row_count_cache.lock().unwrap().clear();
         let loaded = executor.load_row_counts_from(&path);
         assert!(loaded >= 1);
-        assert_eq!(executor.get_cached_row_count(&executor.engine.default_engine(), "Product"), Some(2));
+        assert_eq!(
+            executor.get_cached_row_count(&executor.engine.default_engine(), "Product"),
+            Some(2)
+        );
 
         // One-shot: the file is consumed, a later crash cannot re-trust it.
         assert!(!path.exists());
@@ -22679,7 +23412,13 @@ mod tests {
             .iter()
             .find(|r| r.get("class").and_then(|v| v.as_str()) == Some("Product"))
             .unwrap();
-        assert!(product.get("n_properties").and_then(|v| v.as_u64()).unwrap() >= 1);
+        assert!(
+            product
+                .get("n_properties")
+                .and_then(|v| v.as_u64())
+                .unwrap()
+                >= 1
+        );
     }
 
     #[test]
@@ -22818,16 +23557,20 @@ mod tests {
         // Characteristics-only ALTER (range untouched).
         executor
             .execute(
-                &QueryParser::parse("ALTER PROPERTY alias DOMAIN Product CHARACTERISTICS FUNCTIONAL")
-                    .unwrap(),
+                &QueryParser::parse(
+                    "ALTER PROPERTY alias DOMAIN Product CHARACTERISTICS FUNCTIONAL",
+                )
+                .unwrap(),
             )
             .unwrap();
 
         // Characteristics + inverse + a later REQUIRED-only pass (additive).
         executor
             .execute(
-                &QueryParser::parse("ALTER PROPERTY name DOMAIN Product TRANSITIVE INVERSE OF titled")
-                    .unwrap(),
+                &QueryParser::parse(
+                    "ALTER PROPERTY name DOMAIN Product TRANSITIVE INVERSE OF titled",
+                )
+                .unwrap(),
             )
             .unwrap();
         executor
@@ -22843,7 +23586,11 @@ mod tests {
         let alias = &onto.properties["alias"];
         assert!(alias.is_functional, "FUNCTIONAL must be set");
         assert!(!alias.is_symmetric && !alias.is_transitive);
-        assert_eq!(alias.range, onto_ontology::DataType::String, "range untouched");
+        assert_eq!(
+            alias.range,
+            onto_ontology::DataType::String,
+            "range untouched"
+        );
         let name = &onto.properties["name"];
         assert!(name.is_transitive && name.required);
         assert_eq!(name.inverse_of.as_deref(), Some("titled"));
@@ -23188,7 +23935,8 @@ mod tests {
 
         // The general form works without any sugar: the matched row's ts must
         // be strictly less than the written doc's ts.
-        let general = "EXISTS(Step WHERE name = ''inspect'' AND process_of = $process_of AND ts < $ts)";
+        let general =
+            "EXISTS(Step WHERE name = ''inspect'' AND process_of = $process_of AND ts < $ts)";
         // BEFORE(...) is the same thing, with `ts` as the fixed ordering key.
         let sugar = "BEFORE(Step WHERE name = ''inspect'' AND process_of = $process_of)";
 
@@ -23266,7 +24014,10 @@ mod tests {
             "INSERT INTO Job (name, process_of, ts, guard) VALUES ('place', 'P3', 2000.0, 'BEFORE(Step WHERE name = ''assemble'' AND process_of = $process_of)')",
         ));
         assert!(
-            untimeable.unwrap_err().to_string().contains("guard violation"),
+            untimeable
+                .unwrap_err()
+                .to_string()
+                .contains("guard violation"),
             "a row without ts must not count as temporal evidence"
         );
     }
@@ -23366,7 +24117,10 @@ mod tests {
             "INSERT INTO Job (name, process_of, ts, guard) VALUES ('place2', 'P1', 3000.0, 'PREV(Step WHERE name = ''pickup'')')",
         );
         assert!(
-            intervened.unwrap_err().to_string().contains("guard violation"),
+            intervened
+                .unwrap_err()
+                .to_string()
+                .contains("guard violation"),
             "an intervening row must make PREV fail"
         );
 
@@ -23487,17 +24241,22 @@ mod tests {
 
         // UNIQUE enforced on write: duplicate value rejected.
         executor
-            .execute(&QueryParser::parse("INSERT INTO Item (code, part) VALUES ('x', 'y')").unwrap())
+            .execute(
+                &QueryParser::parse("INSERT INTO Item (code, part) VALUES ('x', 'y')").unwrap(),
+            )
             .unwrap();
-        let dup = executor
-            .execute(&QueryParser::parse("INSERT INTO Item (code, part) VALUES ('x', 'z')").unwrap());
+        let dup = executor.execute(
+            &QueryParser::parse("INSERT INTO Item (code, part) VALUES ('x', 'z')").unwrap(),
+        );
         assert!(dup.is_err(), "duplicate unique column must be rejected");
 
         // Missing restricted property rejected (minCardinality 1).
-        let missing = executor.execute(
-            &QueryParser::parse("INSERT INTO Item (code) VALUES ('w')").unwrap(),
+        let missing =
+            executor.execute(&QueryParser::parse("INSERT INTO Item (code) VALUES ('w')").unwrap());
+        assert!(
+            missing.is_err(),
+            "minCardinality violation must be rejected"
         );
-        assert!(missing.is_err(), "minCardinality violation must be rejected");
 
         // someValuesFrom requires instance references — declared last so the
         // plain-string inserts above stay valid.
@@ -23516,18 +24275,18 @@ mod tests {
         let cls = &onto.classes["Item"];
         assert_eq!(cls.disjoint_with, vec!["Product".to_string()]);
         assert_eq!(cls.unique_columns, vec![vec!["code".to_string()]]);
-        assert!(cls.restrictions.contains(
-            &onto_ontology::Restriction::MinCardinality {
+        assert!(cls
+            .restrictions
+            .contains(&onto_ontology::Restriction::MinCardinality {
                 property: "part".into(),
                 min: 1
-            }
-        ));
-        assert!(cls.restrictions.contains(
-            &onto_ontology::Restriction::SomeValuesFrom {
+            }));
+        assert!(cls
+            .restrictions
+            .contains(&onto_ontology::Restriction::SomeValuesFrom {
                 property: "part".into(),
                 class: "Item".into()
-            }
-        ));
+            }));
 
         // Unknown class errors.
         assert!(executor
@@ -23589,7 +24348,8 @@ mod tests {
         executor
             .execute(&QueryParser::parse("INSERT INTO Car (id, model) VALUES ('v1', 'M')").unwrap())
             .unwrap();
-        let clash = executor.execute(&QueryParser::parse("INSERT INTO Boat (id) VALUES ('v1')").unwrap());
+        let clash =
+            executor.execute(&QueryParser::parse("INSERT INTO Boat (id) VALUES ('v1')").unwrap());
         assert!(
             clash.is_err(),
             "disjoint constraint must reject Boat id already held by disjoint Car"
@@ -23613,12 +24373,14 @@ mod tests {
             .unwrap();
         executor
             .execute(
-                &QueryParser::parse("INSERT INTO TaskEvent (id, agent_id) VALUES ('e1', 'r1')").unwrap(),
+                &QueryParser::parse("INSERT INTO TaskEvent (id, agent_id) VALUES ('e1', 'r1')")
+                    .unwrap(),
             )
             .unwrap();
         executor
             .execute(
-                &QueryParser::parse("INSERT INTO GraspEvent (id, agent_id) VALUES ('g1', 'r1')").unwrap(),
+                &QueryParser::parse("INSERT INTO GraspEvent (id, agent_id) VALUES ('g1', 'r1')")
+                    .unwrap(),
             )
             .unwrap();
 
@@ -23626,7 +24388,12 @@ mod tests {
             match executor.execute(&QueryParser::parse(sql).unwrap()).unwrap() {
                 QueryResult::Rows(rows) => rows
                     .iter()
-                    .map(|r| r.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string())
+                    .map(|r| {
+                        r.get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string()
+                    })
                     .collect(),
                 other => panic!("expected rows for {}, got {:?}", sql, other),
             }
@@ -23652,7 +24419,11 @@ mod tests {
                 let leaked = rows
                     .iter()
                     .any(|r| r.get("id").and_then(|v| v.as_str()) == Some("e1"));
-                assert!(!leaked, "read path leaked superclass row into subclass scan: {:?}", rows);
+                assert!(
+                    !leaked,
+                    "read path leaked superclass row into subclass scan: {:?}",
+                    rows
+                );
             }
             other => panic!("expected rows, got {:?}", other),
         }
@@ -23677,9 +24448,7 @@ mod tests {
             .execute(&QueryParser::parse("ALTER CLASS Car EXTENDS Vehicle").unwrap())
             .unwrap();
         executor
-            .execute(
-                &QueryParser::parse("INSERT INTO Car (id, model) VALUES ('c1', 'M')").unwrap(),
-            )
+            .execute(&QueryParser::parse("INSERT INTO Car (id, model) VALUES ('c1', 'M')").unwrap())
             .unwrap();
         let up = executor
             .execute(&QueryParser::parse("SELECT id FROM Vehicle").unwrap())
@@ -23722,7 +24491,10 @@ mod tests {
                 .unwrap();
         }
         let first_pk = |sql: &str| -> String {
-            let rows = match executor.execute_read(&QueryParser::parse(sql).unwrap()).unwrap() {
+            let rows = match executor
+                .execute_read(&QueryParser::parse(sql).unwrap())
+                .unwrap()
+            {
                 QueryResult::Rows(r) => r,
                 _ => panic!("expected Rows for {}", sql),
             };
@@ -23735,7 +24507,10 @@ mod tests {
         let star = first_pk("SELECT * FROM Product LIMIT 1");
         let proj = first_pk("SELECT __pk__, name FROM Product LIMIT 1");
         assert!(!star.is_empty() && !proj.is_empty());
-        assert_eq!(star, proj, "SELECT * and projected SELECT must agree on LIMIT 1 row");
+        assert_eq!(
+            star, proj,
+            "SELECT * and projected SELECT must agree on LIMIT 1 row"
+        );
         // Streaming chain too.
         let stream_first = |sql: &str| -> String {
             let ast = QueryParser::parse(sql).unwrap();
@@ -23770,8 +24545,10 @@ mod tests {
             .unwrap();
         executor
             .execute(
-                &QueryParser::parse("CREATE ONTOLOGY a2 (CLASS Beta, PROPERTY code DOMAIN Beta RANGE INT64)")
-                    .unwrap(),
+                &QueryParser::parse(
+                    "CREATE ONTOLOGY a2 (CLASS Beta, PROPERTY code DOMAIN Beta RANGE INT64)",
+                )
+                .unwrap(),
             )
             .unwrap();
 
@@ -23835,10 +24612,7 @@ mod tests {
             _ => panic!("expected Rows"),
         };
         assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0].get("name").and_then(|v| v.as_str()),
-            Some("iPhone")
-        );
+        assert_eq!(rows[0].get("name").and_then(|v| v.as_str()), Some("iPhone"));
 
         // Unknown pk returns empty
         let rows = match executor
@@ -23854,7 +24628,10 @@ mod tests {
         assert!(rows.is_empty());
 
         // Write path: UPDATE by pk
-        let q = format!("UPDATE Product SET name = 'iPhone 15' WHERE __pk__ = '{}'", pk);
+        let q = format!(
+            "UPDATE Product SET name = 'iPhone 15' WHERE __pk__ = '{}'",
+            pk
+        );
         match executor.execute(&QueryParser::parse(&q).unwrap()).unwrap() {
             QueryResult::Success(msg) => assert!(msg.contains("1 row"), "msg: {}", msg),
             other => panic!("expected Success, got {:?}", other),
@@ -24117,35 +24894,55 @@ mod tests {
             .to_string();
 
         let run = |sql: &str| -> Vec<Map<String, Value>> {
-            match executor.execute_read(&QueryParser::parse(sql).unwrap()).unwrap() {
+            match executor
+                .execute_read(&QueryParser::parse(sql).unwrap())
+                .unwrap()
+            {
                 QueryResult::Rows(r) => r,
                 _ => panic!("expected Rows for {}", sql),
             }
         };
 
         // AND form: pk conjunct plus matching residual.
-        let q = format!("SELECT name FROM Product WHERE __pk__ = '{}' AND name = 'iPhone'", pk);
+        let q = format!(
+            "SELECT name FROM Product WHERE __pk__ = '{}' AND name = 'iPhone'",
+            pk
+        );
         let rows = run(&q);
         assert_eq!(rows.len(), 1, "AND form with matching residual must hit");
         assert_eq!(rows[0].get("name").and_then(|v| v.as_str()), Some("iPhone"));
 
         // AND form: residual rejects the row.
-        let q = format!("SELECT name FROM Product WHERE __pk__ = '{}' AND name = 'Nope'", pk);
+        let q = format!(
+            "SELECT name FROM Product WHERE __pk__ = '{}' AND name = 'Nope'",
+            pk
+        );
         let rows = run(&q);
-        assert_eq!(rows.len(), 0, "non-matching residual must filter the row out");
+        assert_eq!(
+            rows.len(),
+            0,
+            "non-matching residual must filter the row out"
+        );
 
         // AND form with a range residual.
-        let q = format!("SELECT name FROM Product WHERE __pk__ = '{}' AND price > 100", pk);
+        let q = format!(
+            "SELECT name FROM Product WHERE __pk__ = '{}' AND price > 100",
+            pk
+        );
         let rows = run(&q);
         assert_eq!(rows.len(), 1, "range residual must pass");
 
         // Residual-first order (pk on the right of AND).
-        let q = format!("SELECT name FROM Product WHERE name = 'iPhone' AND __pk__ = '{}'", pk);
+        let q = format!(
+            "SELECT name FROM Product WHERE name = 'iPhone' AND __pk__ = '{}'",
+            pk
+        );
         let rows = run(&q);
         assert_eq!(rows.len(), 1, "pk conjunct order must not matter");
 
         // Unknown pk with AND residual stays empty.
-        let rows = run("SELECT name FROM Product WHERE __pk__ = 'Product::nope' AND name = 'iPhone'");
+        let rows =
+            run("SELECT name FROM Product WHERE __pk__ = 'Product::nope' AND name = 'iPhone'");
         assert_eq!(rows.len(), 0);
     }
 
@@ -24167,7 +24964,11 @@ mod tests {
 
         let stream = |sql: &str| -> Vec<Map<String, Value>> {
             let ast = QueryParser::parse(sql).unwrap();
-            assert!(QueryExecutor::is_streamable_select(&ast), "not streamable: {}", sql);
+            assert!(
+                QueryExecutor::is_streamable_select(&ast),
+                "not streamable: {}",
+                sql
+            );
             let mut out: Vec<Map<String, Value>> = Vec::new();
             executor
                 .execute_read_streaming(&ast, |batch| {
@@ -24186,14 +24987,28 @@ mod tests {
             .unwrap()
             .to_string();
 
-        let q = format!("SELECT name FROM Product WHERE __pk__ = '{}' AND name = 'iPhone'", pk);
+        let q = format!(
+            "SELECT name FROM Product WHERE __pk__ = '{}' AND name = 'iPhone'",
+            pk
+        );
         let rows = stream(&q);
-        assert_eq!(rows.len(), 1, "streaming AND form with matching residual must hit");
+        assert_eq!(
+            rows.len(),
+            1,
+            "streaming AND form with matching residual must hit"
+        );
         assert_eq!(rows[0].get("name").and_then(|v| v.as_str()), Some("iPhone"));
 
-        let q = format!("SELECT name FROM Product WHERE __pk__ = '{}' AND name = 'Nope'", pk);
+        let q = format!(
+            "SELECT name FROM Product WHERE __pk__ = '{}' AND name = 'Nope'",
+            pk
+        );
         let rows = stream(&q);
-        assert_eq!(rows.len(), 0, "streaming non-matching residual must filter out");
+        assert_eq!(
+            rows.len(),
+            0,
+            "streaming non-matching residual must filter out"
+        );
     }
 
     #[test]
@@ -24231,7 +25046,7 @@ mod tests {
         // No indexable conjunct → still not indexable.
         let f3 = FilterExpr::And(
             Box::new(FilterExpr::IsNull("fp".to_string())),
-            Box::new(FilterExpr::Like("smiles".to_string(), "%.%" .to_string())),
+            Box::new(FilterExpr::Like("smiles".to_string(), "%.%".to_string())),
         );
         assert!(!QueryExecutor::filter_is_indexable(&f3));
         assert_eq!(QueryExecutor::filter_column(&f3), None);
@@ -24244,10 +25059,8 @@ mod tests {
         insert_row(&executor, "Product", "Pixel", 799);
 
         // Give the first row a non-null note, leave the second null.
-        let upd = QueryParser::parse(
-            "UPDATE Product SET note = 'hi' WHERE name = 'iPhone'",
-        )
-        .unwrap();
+        let upd =
+            QueryParser::parse("UPDATE Product SET note = 'hi' WHERE name = 'iPhone'").unwrap();
         executor.execute(&upd).unwrap();
 
         // Idempotent guard shape used by fp backfill: AND col IS NULL.
@@ -24339,8 +25152,7 @@ mod tests {
             "DELETE with And residual must use an index, plan={plan}"
         );
         assert_eq!(
-            plan
-                .get("plan")
+            plan.get("plan")
                 .and_then(|n| n.get("type"))
                 .and_then(|v| v.as_str()),
             Some("IndexScan"),
@@ -24386,8 +25198,7 @@ mod tests {
             "residual-first And must still use the index, plan={plan}"
         );
         assert_eq!(
-            plan
-                .get("plan")
+            plan.get("plan")
                 .and_then(|n| n.get("index"))
                 .and_then(|v| v.as_str()),
             Some("name"),
@@ -24434,7 +25245,10 @@ mod tests {
             .unwrap();
             match executor.execute(&ast).unwrap() {
                 QueryResult::Success(msg) => {
-                    assert!(msg.starts_with('1'), "update {name} should hit 1 row: {msg}")
+                    assert!(
+                        msg.starts_with('1'),
+                        "update {name} should hit 1 row: {msg}"
+                    )
                 }
                 other => panic!("expected Success, got {other:?}"),
             }
@@ -24504,7 +25318,11 @@ mod tests {
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
-                assert_eq!(rows.len(), 1, "row must survive filter on unprojected column");
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "row must survive filter on unprojected column"
+                );
                 assert_eq!(rows[0].get("price"), Some(&serde_json::json!(999)));
             }
             _ => panic!("expected Rows"),
@@ -24528,8 +25346,16 @@ mod tests {
         match &result {
             QueryResult::Rows(rows) => {
                 assert_eq!(rows.len(), 1);
-                assert!(rows[0].get("price").is_some(), "SELECT * dropped price: {:?}", rows[0]);
-                assert!(rows[0].get("name").is_some(), "SELECT * dropped name: {:?}", rows[0]);
+                assert!(
+                    rows[0].get("price").is_some(),
+                    "SELECT * dropped price: {:?}",
+                    rows[0]
+                );
+                assert!(
+                    rows[0].get("name").is_some(),
+                    "SELECT * dropped name: {:?}",
+                    rows[0]
+                );
             }
             _ => panic!("expected Rows"),
         }
@@ -24538,7 +25364,8 @@ mod tests {
         // requested columns (live repro: SELECT * lost everything but id).
         let ast = QueryParser::parse(
             "SELECT name, price FROM Product WHERE name > 'A' AND price IS NULL",
-        ).unwrap();
+        )
+        .unwrap();
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
@@ -24547,9 +25374,8 @@ mod tests {
             _ => panic!("expected Rows"),
         }
 
-        let ast = QueryParser::parse(
-            "SELECT name FROM Product WHERE name > 'A' AND price > 100",
-        ).unwrap();
+        let ast = QueryParser::parse("SELECT name FROM Product WHERE name > 'A' AND price > 100")
+            .unwrap();
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
@@ -24579,9 +25405,8 @@ mod tests {
         executor.engine().flush_all().unwrap();
 
         // And filter on indexed col + unprojected col; SELECT * must keep all.
-        let ast = QueryParser::parse(
-            "SELECT * FROM Product WHERE name > 'A' AND price > 800",
-        ).unwrap();
+        let ast =
+            QueryParser::parse("SELECT * FROM Product WHERE name > 'A' AND price > 800").unwrap();
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
@@ -24595,9 +25420,9 @@ mod tests {
         }
 
         // Narrow projection + And residual filter must keep the projection.
-        let ast = QueryParser::parse(
-            "SELECT name, price FROM Product WHERE name > 'A' AND price > 800",
-        ).unwrap();
+        let ast =
+            QueryParser::parse("SELECT name, price FROM Product WHERE name > 'A' AND price > 800")
+                .unwrap();
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
@@ -24614,7 +25439,8 @@ mod tests {
         // this is the exact shape that dropped smiles in production.
         let ast = QueryParser::parse(
             "SELECT name, price FROM Product WHERE name > 'A' AND price > 800 ORDER BY name",
-        ).unwrap();
+        )
+        .unwrap();
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
@@ -24628,9 +25454,9 @@ mod tests {
         }
 
         // ORDER BY without the residual filter on the second column.
-        let ast = QueryParser::parse(
-            "SELECT name, price FROM Product WHERE name > 'A' ORDER BY name",
-        ).unwrap();
+        let ast =
+            QueryParser::parse("SELECT name, price FROM Product WHERE name > 'A' ORDER BY name")
+                .unwrap();
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
@@ -24953,8 +25779,7 @@ mod tests {
         executor.engine().flush_all().unwrap();
 
         // Full result set (whatever order the engine yields).
-        let full_ast =
-            QueryParser::parse("SELECT name, price FROM Page WHERE price >= 0").unwrap();
+        let full_ast = QueryParser::parse("SELECT name, price FROM Page WHERE price >= 0").unwrap();
         let full = match executor.execute(&full_ast).unwrap() {
             QueryResult::Rows(r) => r,
             other => {
@@ -24979,8 +25804,7 @@ mod tests {
 
         // Slice self-consistency: the window must be a contiguous slice of the
         // same path's full ordering (skip/take arithmetic correct).
-        let all_ast =
-            QueryParser::parse("SELECT name, price FROM Page WHERE price >= 0").unwrap();
+        let all_ast = QueryParser::parse("SELECT name, price FROM Page WHERE price >= 0").unwrap();
         let plan_all = {
             let planner = executor.planner.read().unwrap();
             planner.plan(&all_ast).unwrap()
@@ -25010,8 +25834,7 @@ mod tests {
         }
 
         // OFFSET past the end yields empty, not an error.
-        let past =
-            QueryParser::parse("SELECT name FROM Page LIMIT 5 OFFSET 99999").unwrap();
+        let past = QueryParser::parse("SELECT name FROM Page LIMIT 5 OFFSET 99999").unwrap();
         match executor.execute(&past).unwrap() {
             QueryResult::Rows(r) => assert!(r.is_empty()),
             other => {
@@ -25157,6 +25980,72 @@ mod tests {
             }
             _ => panic!("expected 1 row"),
         }
+    }
+
+    // ---- ALTER ONTOLOGY ADD CLASS / PROPERTY --------------------------------
+
+    #[test]
+    fn alter_ontology_add_class_to_existing() {
+        let (executor, _dir) = setup();
+        let run = |s: &str| executor.execute(&QueryParser::parse(s).unwrap());
+        run("CREATE ONTOLOGY fleet (CLASS Car, PROPERTY color DOMAIN Car RANGE STRING)").unwrap();
+        run("ALTER ONTOLOGY fleet ADD CLASS ElectricCar SUBCLASS OF Car").unwrap();
+        run("INSERT INTO ElectricCar (id, color) VALUES ('e1', 'red')").unwrap();
+        let rows = match run("SELECT id FROM ElectricCar").unwrap() {
+            QueryResult::Rows(r) => r,
+            _ => panic!("expected rows"),
+        };
+        assert_eq!(rows.len(), 1);
+        let rows = match run("SELECT id FROM Car").unwrap() {
+            QueryResult::Rows(r) => r,
+            _ => panic!("expected rows"),
+        };
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn alter_ontology_add_class_rejects_duplicate() {
+        let (executor, _dir) = setup();
+        let run = |s: &str| executor.execute(&QueryParser::parse(s).unwrap());
+        run("CREATE ONTOLOGY zoo (CLASS Animal)").unwrap();
+        assert!(run("ALTER ONTOLOGY zoo ADD CLASS Animal").is_err());
+    }
+
+    #[test]
+    fn alter_ontology_add_class_rejects_missing_parent() {
+        let (executor, _dir) = setup();
+        let run = |s: &str| executor.execute(&QueryParser::parse(s).unwrap());
+        run("CREATE ONTOLOGY t (CLASS A)").unwrap();
+        assert!(run("ALTER ONTOLOGY t ADD CLASS B SUBCLASS OF Nonexistent").is_err());
+    }
+
+    #[test]
+    fn alter_ontology_add_property_to_existing() {
+        let (executor, _dir) = setup();
+        let run = |s: &str| executor.execute(&QueryParser::parse(s).unwrap());
+        run("CREATE ONTOLOGY shop (CLASS Product, PROPERTY name DOMAIN Product RANGE STRING)").unwrap();
+        run("ALTER ONTOLOGY shop ADD PROPERTY price DOMAIN Product RANGE FLOAT64").unwrap();
+        run("INSERT INTO Product (id, name, price) VALUES ('p1', 'Widget', 9.99)").unwrap();
+        let rows = match run("SELECT id, price FROM Product").unwrap() {
+            QueryResult::Rows(r) => r,
+            _ => panic!("expected rows"),
+        };
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn alter_ontology_add_property_rejects_missing_domain() {
+        let (executor, _dir) = setup();
+        let run = |s: &str| executor.execute(&QueryParser::parse(s).unwrap());
+        run("CREATE ONTOLOGY t (CLASS A)").unwrap();
+        assert!(run("ALTER ONTOLOGY t ADD PROPERTY x DOMAIN Nonexistent RANGE STRING").is_err());
+    }
+
+    #[test]
+    fn alter_ontology_add_class_rejects_missing_ontology() {
+        let (executor, _dir) = setup();
+        let run = |s: &str| executor.execute(&QueryParser::parse(s).unwrap());
+        assert!(run("ALTER ONTOLOGY nope ADD CLASS X").is_err());
     }
 
     // ---- DELETE edge cases -----------------------------------------------
@@ -25487,7 +26376,9 @@ mod tests {
                     "group key alias must be emitted"
                 );
                 let n = r.get("n").unwrap();
-                let n = n.as_i64().or_else(|| n.as_str().and_then(|s| s.parse().ok()));
+                let n = n
+                    .as_i64()
+                    .or_else(|| n.as_str().and_then(|s| s.parse().ok()));
                 assert_eq!(n, Some(2), "LIMIT must apply after aggregation");
             }
             _ => panic!("expected rows"),
@@ -25560,8 +26451,18 @@ mod tests {
 
     /// Group-count assertion helper: rows must carry `key_col`/`cnt_col` and
     /// match `expected` (group value -> count), order-insensitive.
-    fn assert_groups(rows: &[Map<String, Value>], key_col: &str, cnt_col: &str, expected: &[(&str, i64)], sql: &str) {
-        assert_eq!(rows.len(), expected.len(), "group count for `{sql}`: {rows:?}");
+    fn assert_groups(
+        rows: &[Map<String, Value>],
+        key_col: &str,
+        cnt_col: &str,
+        expected: &[(&str, i64)],
+        sql: &str,
+    ) {
+        assert_eq!(
+            rows.len(),
+            expected.len(),
+            "group count for `{sql}`: {rows:?}"
+        );
         for (want_key, want_n) in expected {
             let hit = rows.iter().find(|r| {
                 r.get(key_col)
@@ -25573,7 +26474,10 @@ mod tests {
                 panic!("missing group `{want_key}` for `{sql}`: {rows:?}");
             };
             let n = r.get(cnt_col).unwrap();
-            let n = n.as_i64().or_else(|| n.as_str().and_then(|s| s.parse().ok())).unwrap();
+            let n = n
+                .as_i64()
+                .or_else(|| n.as_str().and_then(|s| s.parse().ok()))
+                .unwrap();
             assert_eq!(n, *want_n, "count for group `{want_key}` in `{sql}`");
         }
     }
@@ -25601,7 +26505,10 @@ mod tests {
                 "SELECT p.name, COUNT(*) AS n FROM Product p GROUP BY p.name",
                 "name",
             ),
-            ("SELECT name, COUNT(*) AS n FROM Product p GROUP BY name", "name"),
+            (
+                "SELECT name, COUNT(*) AS n FROM Product p GROUP BY name",
+                "name",
+            ),
             // Quoted identifier form (the OntoQL to_sql round-trip emits GROUP
             // BY columns quoted) must resolve identically.
             (
@@ -25700,10 +26607,17 @@ mod tests {
         let ast = QueryParser::parse(sql).unwrap();
         match executor.execute_read(&ast).unwrap() {
             QueryResult::Rows(rows) => {
-                assert_eq!(rows.len(), 2, "LIMIT 2 must yield 2 groups for `{sql}`: {rows:?}");
+                assert_eq!(
+                    rows.len(),
+                    2,
+                    "LIMIT 2 must yield 2 groups for `{sql}`: {rows:?}"
+                );
                 for r in &rows {
                     let n = r.get("n").unwrap();
-                    let n = n.as_i64().or_else(|| n.as_str().and_then(|s| s.parse().ok())).unwrap();
+                    let n = n
+                        .as_i64()
+                        .or_else(|| n.as_str().and_then(|s| s.parse().ok()))
+                        .unwrap();
                     // Each group keeps its own count - if grouping collapsed,
                     // n would be 6 (all join rows) in a single row.
                     assert!(n < 6, "group count must not be a full collapse: {rows:?}");
@@ -25959,7 +26873,11 @@ mod tests {
         .unwrap();
         match executor.execute(&ast).unwrap() {
             QueryResult::Rows(rows) => {
-                assert_eq!(rows.len(), 4, "FULL JOIN must emit unmatched rows on both sides");
+                assert_eq!(
+                    rows.len(),
+                    4,
+                    "FULL JOIN must emit unmatched rows on both sides"
+                );
             }
             other => panic!("expected rows, got {other:?}"),
         }
@@ -26005,8 +26923,8 @@ mod tests {
         let run = |jt: crate::parser::JoinType| {
             let j = row_join_clause(jt);
             let h = QueryExecutor::execute_hash_join_rows(left.clone(), right.clone(), &j).unwrap();
-            let s =
-                QueryExecutor::execute_sort_merge_join_rows(left.clone(), right.clone(), &j).unwrap();
+            let s = QueryExecutor::execute_sort_merge_join_rows(left.clone(), right.clone(), &j)
+                .unwrap();
             assert_eq!(norm(&h), norm(&s), "hash vs sort-merge diverge for {jt:?}");
             (h, s)
         };
@@ -26029,13 +26947,19 @@ mod tests {
             .iter()
             .find(|r| r.get("id").and_then(|v| v.as_str()) == Some("r3"))
             .expect("unmatched left row c");
-        assert_eq!(unmatched_left.get("key").and_then(|v| v.as_str()), Some("c"));
+        assert_eq!(
+            unmatched_left.get("key").and_then(|v| v.as_str()),
+            Some("c")
+        );
         assert_eq!(unmatched_left.get("rt.key"), Some(&Value::Null));
         let unmatched_right = rows
             .iter()
             .find(|r| r.get("rt.id").and_then(|v| v.as_str()) == Some("r3"))
             .expect("unmatched right row d");
-        assert_eq!(unmatched_right.get("rt.key").and_then(|v| v.as_str()), Some("d"));
+        assert_eq!(
+            unmatched_right.get("rt.key").and_then(|v| v.as_str()),
+            Some("d")
+        );
         assert_eq!(unmatched_right.get("key"), Some(&Value::Null));
     }
 
@@ -26157,10 +27081,9 @@ mod tests {
         }
 
         // Symmetric: residual before the range term.
-        let ast = QueryParser::parse(
-            "SELECT COUNT(*) FROM Product WHERE name = 'iPad' AND price > 900",
-        )
-        .unwrap();
+        let ast =
+            QueryParser::parse("SELECT COUNT(*) FROM Product WHERE name = 'iPad' AND price > 900")
+                .unwrap();
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
@@ -26171,10 +27094,9 @@ mod tests {
 
         // Pure same-column range must still be exact.
         // prices: 799 (iPad), 999 (iPhone), 1999 (MacBook) → [800, 2000] = 2.
-        let ast = QueryParser::parse(
-            "SELECT COUNT(*) FROM Product WHERE price >= 800 AND price <= 2000",
-        )
-        .unwrap();
+        let ast =
+            QueryParser::parse("SELECT COUNT(*) FROM Product WHERE price >= 800 AND price <= 2000")
+                .unwrap();
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
@@ -26184,10 +27106,9 @@ mod tests {
         }
 
         // SELECT must agree with COUNT for the same residual And.
-        let ast = QueryParser::parse(
-            "SELECT name FROM Product WHERE price > 900 AND name = 'iPhone'",
-        )
-        .unwrap();
+        let ast =
+            QueryParser::parse("SELECT name FROM Product WHERE price > 900 AND name = 'iPhone'")
+                .unwrap();
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
@@ -26199,10 +27120,7 @@ mod tests {
 
         // LIMIT + residual must not under-return (pkeys are over-fetched and
         // the LIMIT is applied after the residual filter).
-        let ast = QueryParser::parse(
-            "SELECT name FROM Product WHERE price > 500 LIMIT 2",
-        )
-        .unwrap();
+        let ast = QueryParser::parse("SELECT name FROM Product WHERE price > 500 LIMIT 2").unwrap();
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
@@ -26301,7 +27219,8 @@ mod tests {
         assert_eq!(count, select_n, "COUNT(*) must match SELECT * row count");
 
         // Warmup formula: sum count_prefix over get_class_hierarchy_read
-        let hierarchy = executor.get_class_hierarchy_read(&executor.engine().default_engine(), "Product");
+        let hierarchy =
+            executor.get_class_hierarchy_read(&executor.engine().default_engine(), "Product");
         let mut sum = 0u64;
         for cls in &hierarchy {
             let (live, _) = executor
@@ -26366,7 +27285,10 @@ mod tests {
                 assert_eq!(total, 600.0, "SUM must be 100+200+300, not doubled");
                 assert_eq!(n, 3);
                 assert!((avg - 200.0).abs() < 0.01, "AVG must be 200, got {}", avg);
-                assert!((total / n as f64 - avg).abs() < 0.01, "sum/count must equal avg");
+                assert!(
+                    (total / n as f64 - avg).abs() < 0.01,
+                    "sum/count must equal avg"
+                );
             }
             _ => panic!("expected 1 row"),
         }
@@ -26682,7 +27604,11 @@ mod tests {
             .iter()
             .map(|r| r.get("price").unwrap().as_i64().unwrap())
             .collect();
-        assert_eq!(prices, vec![500, 501, 502], "must be in index (price) order");
+        assert_eq!(
+            prices,
+            vec![500, 501, 502],
+            "must be in index (price) order"
+        );
         for r in &collected {
             assert_eq!(r.get("name").unwrap().as_str().unwrap(), "sparse");
         }
@@ -27124,10 +28050,7 @@ mod tests {
         ins(
             "Event",
             vec!["event_id", "event_level"],
-            vec![
-                LiteralValue::String("EVT-1".into()),
-                LiteralValue::Int(1),
-            ],
+            vec![LiteralValue::String("EVT-1".into()), LiteralValue::Int(1)],
         );
         ins(
             "WorkOrder",
@@ -27146,7 +28069,12 @@ mod tests {
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
-                assert_eq!(rows.len(), 1, "cross-table IN subquery must match, got {:?}", rows);
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "cross-table IN subquery must match, got {:?}",
+                    rows
+                );
             }
             _ => panic!("expected rows from cross-table IN subquery"),
         }
@@ -27189,7 +28117,12 @@ mod tests {
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
-                assert_eq!(rows.len(), 1, "unqualified comma join must match, got {:?}", rows);
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "unqualified comma join must match, got {:?}",
+                    rows
+                );
             }
             other => panic!("expected 1 row, got {:?}", other),
         }
@@ -27205,9 +28138,16 @@ mod tests {
         )
         .unwrap();
         let result = executor.execute(&ast);
-        assert!(result.is_err(), "unknown edge label must error, got {:?}", result);
         assert!(
-            result.unwrap_err().to_string().contains("no relation class"),
+            result.is_err(),
+            "unknown edge label must error, got {:?}",
+            result
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("no relation class"),
             "error should name the problem"
         );
     }
@@ -27259,7 +28199,12 @@ mod tests {
         let result = executor.execute(&ast).unwrap();
         match &result {
             QueryResult::Rows(rows) => {
-                assert_eq!(rows.len(), 1, "materialized edge must match, got {:?}", rows);
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "materialized edge must match, got {:?}",
+                    rows
+                );
             }
             other => panic!("expected 1 row, got {:?}", other),
         }
@@ -27765,8 +28710,8 @@ mod tests {
                 ..Default::default()
             };
             let engine = Arc::new(onto_storage::EngineSet::new(Arc::new(
-            LsmEngine::open(options).unwrap(),
-        )));
+                LsmEngine::open(options).unwrap(),
+            )));
             let ontology_store = OntologyStore::new(engine.default_engine());
             let executor = QueryExecutor::new(engine.clone(), ontology_store);
 
@@ -28859,14 +29804,18 @@ mod tests {
         // INSERT writes BinaryRow; pk = Node::{id} so ancestor values chain.
         executor
             .execute(
-                &QueryParser::parse("INSERT INTO Node (id, ancestor) VALUES ('alice', 'Node::bob')")
-                    .unwrap(),
+                &QueryParser::parse(
+                    "INSERT INTO Node (id, ancestor) VALUES ('alice', 'Node::bob')",
+                )
+                .unwrap(),
             )
             .unwrap();
         executor
             .execute(
-                &QueryParser::parse("INSERT INTO Node (id, ancestor) VALUES ('bob', 'Node::charlie')")
-                    .unwrap(),
+                &QueryParser::parse(
+                    "INSERT INTO Node (id, ancestor) VALUES ('bob', 'Node::charlie')",
+                )
+                .unwrap(),
             )
             .unwrap();
         executor
@@ -28957,9 +29906,9 @@ mod tests {
             other => panic!("expected rows, got {:?}", other),
         };
         assert!(
-            !rows.iter().any(|r| {
-                r.get("object").and_then(|v| v.as_str()) == Some("Animal")
-            }),
+            !rows
+                .iter()
+                .any(|r| { r.get("object").and_then(|v| v.as_str()) == Some("Animal") }),
             "Cax-sco fact should be excluded by rules filter: {:?}",
             rows
         );
@@ -29027,7 +29976,10 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("row 1"), "unexpected error: {msg}");
-        assert!(msg.contains("required property 'name'"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("required property 'name'"),
+            "unexpected error: {msg}"
+        );
     }
 
     #[test]
@@ -29055,7 +30007,10 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("row 2"), "unexpected error: {msg}");
-        assert!(msg.contains("required property 'name'"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("required property 'name'"),
+            "unexpected error: {msg}"
+        );
     }
 
     #[test]
@@ -29072,7 +30027,10 @@ mod tests {
         let insert = QueryAst::Insert {
             class: "Product".to_string(),
             columns: vec!["name".to_string(), "price".to_string()],
-            values: vec![LiteralValue::String("Widget".to_string()), LiteralValue::Int(100)],
+            values: vec![
+                LiteralValue::String("Widget".to_string()),
+                LiteralValue::Int(100),
+            ],
         };
         executor.execute(&insert).unwrap();
 
@@ -29432,8 +30390,10 @@ mod tests {
         // ALTER with a class-name range -> object property
         executor
             .execute(
-                &QueryParser::parse("CREATE DATATYPE PROPERTY indicated_for DOMAIN Drug RANGE STRING")
-                    .unwrap(),
+                &QueryParser::parse(
+                    "CREATE DATATYPE PROPERTY indicated_for DOMAIN Drug RANGE STRING",
+                )
+                .unwrap(),
             )
             .unwrap();
         executor
@@ -29504,7 +30464,11 @@ mod tests {
 
         // Property present in schema
         let schema = executor.schema_info().unwrap().to_string();
-        assert!(schema.contains("legacy"), "legacy should be present: {}", schema);
+        assert!(
+            schema.contains("legacy"),
+            "legacy should be present: {}",
+            schema
+        );
 
         executor
             .execute(
