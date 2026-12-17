@@ -17,7 +17,7 @@ use crate::lsm::compaction_worker::{
     CompactionMsg, CompactionNotification, CompactionWorker, SsTableInfo,
 };
 use crate::lsm::memtable::MemTable;
-use crate::lsm::sstable::{SsTable, SsTableBuilder};
+use crate::lsm::sstable::{sst_file_name, SsTable, SsTableBuilder};
 use crate::lsm::wal::{self, Wal};
 use crate::mvcc::{TxnManager, WriteOp};
 use crate::options::StorageOptions;
@@ -197,37 +197,50 @@ struct PreLoadEngine {
 
 impl PreLoadEngine {
     fn recover(&mut self) -> Result<()> {
-        let wal_path = self.options.data_dir.join("wal.log");
-        if !wal_path.exists() {
+        // Replay every WAL file in the directory: the legacy shared
+        // `wal.log`, this process's own WAL (empty on first open), and any
+        // peer/dead-process WALs (`wal.{nonce}.log`). A crashed writer's
+        // unflushed entries are recovered by whichever process opens next.
+        let mut wal_files: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&self.options.data_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().map_or(false, wal::is_replayable) {
+                wal_files.push(entry.path());
+            }
+        }
+        wal_files.sort();
+        if wal_files.is_empty() {
             return Ok(());
         }
-        let entries = wal::replay_wal(&wal_path)?;
         let mut max_seq = 0u64;
         let mut skipped_index_entries = 0u64;
-        for entry in entries {
-            // Skip index Puts during WAL replay —indexes are rebuilt
-            // separately by rebuild_indexes() after the engine is loaded.
-            // Delete tombstones for index keys MUST be applied: DROP INDEX
-            // relies on them to suppress rebuild from leftover index entries.
-            if (entry.key.starts_with(b"__idx2__") || entry.key.starts_with(b"__idx__"))
-                && entry.kind == EntryKind::Put
-            {
-                skipped_index_entries += 1;
-                max_seq = max_seq.max(entry.seq_no);
-                continue;
-            }
-            match entry.kind {
-                EntryKind::Put => {
-                    self.write_state
-                        .memtable
-                        .put_with_seq(entry.key, entry.value, entry.seq_no)
+        for wal_path in wal_files {
+            for entry in wal::replay_wal(&wal_path)? {
+                // Skip index Puts during WAL replay —indexes are rebuilt
+                // separately by rebuild_indexes() after the engine is loaded.
+                // Delete tombstones for index keys MUST be applied: DROP INDEX
+                // relies on them to suppress rebuild from leftover index entries.
+                if (entry.key.starts_with(b"__idx2__") || entry.key.starts_with(b"__idx__"))
+                    && entry.kind == EntryKind::Put
+                {
+                    skipped_index_entries += 1;
+                    max_seq = max_seq.max(entry.seq_no);
+                    continue;
                 }
-                EntryKind::Delete => self
-                    .write_state
-                    .memtable
-                    .delete_with_seq(entry.key, entry.seq_no),
+                match entry.kind {
+                    EntryKind::Put => {
+                        self.write_state
+                            .memtable
+                            .put_with_seq(entry.key, entry.value, entry.seq_no)
+                    }
+                    EntryKind::Delete => self
+                        .write_state
+                        .memtable
+                        .delete_with_seq(entry.key, entry.seq_no),
+                }
+                max_seq = max_seq.max(entry.seq_no);
             }
-            max_seq = max_seq.max(entry.seq_no);
         }
         if skipped_index_entries > 0 {
             tracing::info!(
@@ -271,7 +284,18 @@ impl PreLoadEngine {
             if level >= self.levels.len() {
                 continue;
             }
-            let sst = Arc::new(SsTable::open(&path)?);
+            // A concurrent process may retire a file between read_dir and
+            // open (compaction input cleanup). Skip the vanished file; hard
+            // corruption must still fail the open.
+            let sst = match SsTable::open(&path) {
+                Ok(s) => Arc::new(s),
+                Err(onto_core::CoreError::Io(e))
+                    if e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             // Use max_seq_no from SST footer (O(1)) for new files,
             // fall back to scanning for old files without the footer.
             let mut sst_max_seq = sst.max_seq_no();
@@ -291,7 +315,11 @@ impl PreLoadEngine {
             }
             let min_key = sst.first_key().unwrap_or_default();
             let max_key = sst.max_key().to_vec();
-            let metadata = fs::metadata(&path)?;
+            let metadata = match fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             if let Some(id_str) = fname.split('_').nth(1) {
                 if let Ok(id) = id_str.parse::<u64>() {
                     let current = self.sst_counter.load(Ordering::Relaxed);
@@ -305,12 +333,13 @@ impl PreLoadEngine {
         }
         // Oldest first (stable: equal seqs keep name order), so rev() = newest first.
         loaded.sort_by_key(|(seq, _, _, _, _, _)| *seq);
-        for (_, level, path, size, min_key, max_key) in loaded {
+        for (max_seq, level, path, size, min_key, max_key) in loaded {
             self.levels[level].push(SsTableInfo {
                 path,
                 size,
                 min_key,
                 max_key,
+                max_seq,
             });
         }
         self.seq_counter.store(max_seq, Ordering::Relaxed);
@@ -319,27 +348,56 @@ impl PreLoadEngine {
 }
 
 impl LsmEngine {
-    /// Removes orphaned `.sst.tmp` files left by interrupted compaction/flush.
-    /// These are incomplete writes that were not atomically renamed to `.sst`.
+    /// Removes stale cross-process artifacts from the data dir:
+    /// - `.sst.tmp` / `wal.*.log.tmp` build temps (age > 10 min — a peer may
+    ///   have one open mid-build; deleting it fails that peer's publish
+    ///   rename with ENOENT, observed as `flush must succeed: NotFound`),
+    /// - `*.dead` retired SSTs (compaction renames inputs aside instead of
+    ///   deleting them so a peer's open file handle keeps reading),
+    /// - foreign/legacy WAL files untouched for > 24 h (already replayed at
+    ///   every open until then; a live writer's WAL is always fresh).
+    /// Runs at open AFTER WAL recovery so a dead writer's WAL is replayed
+    /// into the memtable before GC may drop it.
     fn cleanup_tmp_files(data_dir: &std::path::Path) -> Result<()> {
+        const TMP_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+        const WAL_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(86_400);
+        let now = std::time::SystemTime::now();
+        let own_wal = crate::lsm::wal::process_file_name();
         let mut cleaned = 0usize;
         for entry in fs::read_dir(data_dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().map_or(false, |ext| ext == "tmp")
-                && path
-                    .file_name()
-                    .map_or(false, |name| name.to_string_lossy().ends_with(".sst.tmp"))
-            {
-                if let Err(e) = fs::remove_file(&path) {
-                    tracing::warn!("Failed to remove orphaned tmp file {:?}: {}", path, e);
-                } else {
-                    cleaned += 1;
-                }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let age = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok());
+            let stale_for = |limit: std::time::Duration| {
+                age.map_or(false, |a| a > limit)
+            };
+
+            let is_build_tmp = name.ends_with(".sst.tmp")
+                || (name.starts_with("wal.") && name.ends_with(".log.tmp"))
+                || name.starts_with("wal.log.tmp");
+            let is_dead_sst = name.ends_with(".dead");
+            let is_foreign_wal =
+                name != own_wal && crate::lsm::wal::is_replayable(&name);
+
+            let remove = (is_build_tmp || is_dead_sst) && stale_for(TMP_STALE_AFTER)
+                || is_foreign_wal && stale_for(WAL_STALE_AFTER);
+            if !remove {
+                continue;
+            }
+            if let Err(e) = fs::remove_file(&path) {
+                tracing::warn!("Failed to remove stale file {:?}: {}", path, e);
+            } else {
+                cleaned += 1;
             }
         }
         if cleaned > 0 {
-            tracing::info!(count = cleaned, "Cleaned up orphaned .sst.tmp files");
+            tracing::info!(count = cleaned, "Cleaned up stale tmp/dead/wal files");
         }
         Ok(())
     }
@@ -348,11 +406,9 @@ impl LsmEngine {
     pub fn open(options: StorageOptions) -> Result<Self> {
         fs::create_dir_all(&options.data_dir)?;
 
-        // Clean up orphaned .sst.tmp files from interrupted compaction/flush.
-        // These are incomplete writes that were not atomically renamed.
-        Self::cleanup_tmp_files(&options.data_dir)?;
-
-        let wal_path = options.data_dir.join("wal.log");
+        // Per-process WAL: concurrent engine instances share the data dir
+        // without interleaving appends or clobbering each other's rewrites.
+        let wal_path = options.data_dir.join(crate::lsm::wal::process_file_name());
         let wal = Wal::open(&wal_path)?;
 
         let sst_counter = Arc::new(AtomicU64::new(0));
@@ -373,6 +429,9 @@ impl LsmEngine {
             sst_counter: sst_counter.clone(),
         };
         pre_engine.recover()?;
+        // Stale-file GC runs AFTER WAL recovery: a dead process's WAL must be
+        // replayed into the memtable before age-based GC may delete it.
+        Self::cleanup_tmp_files(&options.data_dir)?;
         let old_ssts = pre_engine.load_sstables()?;
 
         // Spawn background footer upgrade for old SSTs (one-time migration)
@@ -475,8 +534,10 @@ impl LsmEngine {
         let sync_handle = std::thread::Builder::new()
             .name("ontodb-wal-sync".into())
             .spawn(move || {
+                let mut ticks: u32 = 0;
                 while !sync_shutdown.load(Ordering::Relaxed) {
                     std::thread::sleep(std::time::Duration::from_millis(100));
+                    ticks = ticks.wrapping_add(1);
                     if let Some(mut ws) =
                         sync_write_state.try_write_for(std::time::Duration::from_millis(5))
                     {
@@ -488,6 +549,10 @@ impl LsmEngine {
                             }
                         } else if sync_wal_on_commit {
                             let _ = ws.wal.sync_if_dirty();
+                        }
+                        // Heartbeat for cross-process stale-WAL GC (~60s).
+                        if ticks % 600 == 0 {
+                            ws.wal.touch();
                         }
                     }
                 }
@@ -2837,6 +2902,20 @@ impl Drop for LsmEngine {
             // fsync to ensure data survives crash
             let _ = ws.wal.sync();
         }
+        // Clean exit with an empty memtable leaves nothing to recover: remove
+        // our per-process WAL so one-shot writers don't accumulate a WAL file
+        // per run (peers replay and age-GC only crashed writers' WALs).
+        let memtable_empty = self
+            .write_state
+            .try_write_for(std::time::Duration::from_millis(100))
+            .map_or(false, |ws| ws.memtable.is_empty());
+        if memtable_empty {
+            let _ = fs::remove_file(
+                self.options
+                    .data_dir
+                    .join(crate::lsm::wal::process_file_name()),
+            );
+        }
     }
 }
 
@@ -2890,7 +2969,7 @@ impl LsmEngine {
     fn persist_immutable_to_sst(&self) -> Result<()> {
         // Step 2: Snapshot immutable MemTable entries (brief lock), then build SSTable outside lock
         let sst_id = self.sst_counter.fetch_add(1, Ordering::Relaxed);
-        let sst_path = self.options.data_dir.join(format!("L0_{}.sst", sst_id));
+        let sst_path = self.options.data_dir.join(sst_file_name(0, sst_id));
         let (mut entries_snapshot, _) = {
             let ws = self.write_state.read();
             if let Some(ref imm) = ws.immutable_memtable {
@@ -2945,7 +3024,7 @@ impl LsmEngine {
                 kind,
             });
         }
-        builder.build(&sst_path)?;
+        let built = builder.build(&sst_path)?;
 
         // Step 3: Add to shared levels (brief lock)
         let metadata = fs::metadata(&sst_path)?;
@@ -2956,6 +3035,7 @@ impl LsmEngine {
                 size: metadata.len(),
                 min_key,
                 max_key,
+                max_seq: built.max_seq_no(),
             });
         }
 
@@ -3072,8 +3152,14 @@ impl LsmEngine {
         // active memtable). A blind file replace drops records appended during
         // the SST build window —those writes live in the active memtable and
         // must stay recoverable (observed as post-restart data loss).
-        let wal_path = self.options.data_dir.join("wal.log");
-        let tmp_path = self.options.data_dir.join("wal.log.tmp");
+        let wal_path = self
+            .options
+            .data_dir
+            .join(crate::lsm::wal::process_file_name());
+        let tmp_path = self
+            .options
+            .data_dir
+            .join(format!("{}.tmp", crate::lsm::wal::process_file_name()));
 
         // Archive current WAL before resetting (if enabled)
         if let Some(ref archive_dir) = self.options.wal_archive_dir {
@@ -3165,11 +3251,38 @@ impl LsmEngine {
     }
 
     fn next_seq(&self) -> SeqNo {
-        // AcqRel is required for snapshot isolation correctness.
-        // Batch allocation with thread_local breaks snapshot isolation
-        // because sequence numbers within a batch are assigned locally
-        // without memory ordering guarantees across threads.
-        self.seq_counter.fetch_add(1, Ordering::AcqRel)
+        // Cross-process safe without locks: `millis << 22 | pid_token`.
+        // Sequence numbers are wall-clock ordered across processes (so the
+        // later writer of a key wins the merge) and disjoint across processes
+        // (kernel pids are unique among live processes). Within a process the
+        // CAS bump below keeps minting strictly increasing even within one
+        // millisecond. AcqRel is required for snapshot isolation correctness.
+        let token = crate::lsm::proc_id::pid_token();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let now_seq = (now << 22) | token;
+        let mut last = self.seq_counter.load(Ordering::Acquire);
+        loop {
+            let next = if now_seq > last {
+                now_seq
+            } else {
+                // Same millisecond (or a counter seeded from peer/legacy
+                // seqs): advance to the next millisecond slot, keeping OUR
+                // pid token so the value can never collide with a peer.
+                (((last >> 22) + 1) << 22) | token
+            };
+            match self.seq_counter.compare_exchange_weak(
+                last,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(current) => last = current,
+            }
+        }
     }
 
     /// Opens persisted `.idx` files into the index manager.
@@ -3441,7 +3554,10 @@ impl LsmEngine {
         // Persist memtable to SST so every entry is durable on disk.
         self.flush_memtable()?;
 
-        let wal_path = self.options.data_dir.join("wal.log");
+        let wal_path = self
+            .options
+            .data_dir
+            .join(crate::lsm::wal::process_file_name());
         let old_size = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
 
         // Truncate under the write lock so no concurrent put() can append to
@@ -4181,10 +4297,12 @@ impl LsmEngine {
     /// Begins a new transaction. Returns the transaction ID.
     /// Snapshot is taken at the last committed data point.
     pub fn begin_txn(&self) -> SeqNo {
-        // seq_counter is the NEXT value to assign, so last committed = seq_counter - 1.
-        // Acquire pairs with the AcqRel in fetch_add (line ~821) to ensure we see
-        // all data written before the sequence number was incremented.
-        let last_seq = self.seq_counter.load(Ordering::Acquire).saturating_sub(1);
+        // seq_counter holds the LAST minted value (time-based CAS in
+        // next_seq), so the snapshot is that value itself: everything with
+        // seq <= it is committed-visible. Acquire pairs with the AcqRel in
+        // next_seq to ensure we see all data written before the seq was
+        // minted.
+        let last_seq = self.seq_counter.load(Ordering::Acquire);
         self.write_state.write().txn_manager.begin(last_seq)
     }
 
@@ -5227,20 +5345,8 @@ impl LsmEngine {
             });
         }
 
-        // Step 5: Copy WAL file
-        let wal_path = self.options.data_dir.join("wal.log");
-        if wal_path.exists() {
-            let dest = backup_dir.join("wal.log");
-            fs::copy(&wal_path, &dest)?;
-            let data = fs::read(&dest)?;
-            let checksum = crc32fast::hash(&data);
-            manifest.files.push(BackupFile {
-                name: "wal.log".to_string(),
-                size: data.len() as u64,
-                file_type: BackupFileType::Wal,
-                checksum,
-            });
-        }
+        // Step 5: Copy WAL files (per-process `wal.{nonce}.log` + legacy)
+        Self::backup_wal_files(&self.options.data_dir, backup_dir, &mut manifest)?;
 
         // Step 6: Copy index files
         let idx_dir = self.options.data_dir.join("indexes");
@@ -5288,6 +5394,35 @@ impl LsmEngine {
     /// This is a static method —call it before `LsmEngine::open()`.
     /// It copies all backup files into `data_dir`, then the engine's
     /// normal startup (WAL replay + index rebuild) handles recovery.
+    /// Copies every replayable WAL file (per-process `wal.{nonce}.log` and
+    /// the legacy `wal.log`) into the backup under its own name so restore's
+    /// name-generic copy brings them all back.
+    fn backup_wal_files(
+        data_dir: &Path,
+        backup_dir: &Path,
+        manifest: &mut BackupManifest,
+    ) -> Result<()> {
+        for entry in fs::read_dir(data_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !crate::lsm::wal::is_replayable(name) {
+                continue;
+            }
+            let dest = backup_dir.join(name);
+            fs::copy(entry.path(), &dest)?;
+            let data = fs::read(&dest)?;
+            let checksum = crc32fast::hash(&data);
+            manifest.files.push(BackupFile {
+                name: name.to_string(),
+                size: data.len() as u64,
+                file_type: BackupFileType::Wal,
+                checksum,
+            });
+        }
+        Ok(())
+    }
+
     pub fn restore(backup_dir: &Path, data_dir: &Path) -> Result<BackupManifest> {
         // Read manifest
         let manifest_path = backup_dir.join("manifest.json");
@@ -5387,20 +5522,8 @@ impl LsmEngine {
             }
         }
 
-        // Always copy WAL (needed for PITR)
-        let wal_path = self.options.data_dir.join("wal.log");
-        if wal_path.exists() {
-            let dest = backup_dir.join("wal.log");
-            fs::copy(&wal_path, &dest)?;
-            let data = fs::read(&dest)?;
-            let checksum = crc32fast::hash(&data);
-            manifest.files.push(BackupFile {
-                name: "wal.log".to_string(),
-                size: data.len() as u64,
-                file_type: BackupFileType::Wal,
-                checksum,
-            });
-        }
+        // Always copy WALs (needed for PITR): per-process + legacy
+        Self::backup_wal_files(&self.options.data_dir, backup_dir, &mut manifest)?;
 
         // Copy modified index files
         let idx_dir = self.options.data_dir.join("indexes");
@@ -7799,7 +7922,13 @@ mod tests {
             let manifest = engine.backup(&backup_dir).expect("should be valid");
             assert!(!manifest.files.is_empty(), "backup should have files");
             assert!(backup_dir.join("manifest.json").exists());
-            assert!(backup_dir.join("wal.log").exists());
+            assert!(
+                manifest
+                    .files
+                    .iter()
+                    .any(|f| matches!(f.file_type, BackupFileType::Wal)),
+                "backup should contain a WAL file (per-process name)"
+            );
 
             // Verify at least one SSTable in backup
             let sst_files: Vec<_> = manifest
@@ -7817,7 +7946,15 @@ mod tests {
             assert!(!manifest.files.is_empty());
 
             // Verify files were copied
-            assert!(restore_dir.join("wal.log").exists());
+            let restored_wal = std::fs::read_dir(&restore_dir)
+                .expect("should be valid")
+                .filter_map(|e| e.ok())
+                .any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .map_or(false, crate::lsm::wal::is_replayable)
+                });
+            assert!(restored_wal, "restore should copy the WAL file");
         }
 
         // Phase 3: Open restored engine and verify data

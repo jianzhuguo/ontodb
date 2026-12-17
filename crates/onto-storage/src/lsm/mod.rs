@@ -9,6 +9,7 @@ pub mod compaction_worker;
 pub mod group_commit;
 pub mod memory_manager;
 pub mod memtable;
+pub(crate) mod proc_id;
 pub mod sstable;
 pub mod streaming_merge;
 pub mod wal;

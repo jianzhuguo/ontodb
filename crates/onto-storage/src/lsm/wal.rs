@@ -13,6 +13,21 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+/// Per-process WAL file name: `wal.{nonce}.log`.
+///
+/// Each engine instance owns exactly one WAL file so concurrent processes
+/// sharing a data dir never interleave appends or clobber each other's
+/// rewrite (`reset_wal_internal`). Recovery replays every `wal*.log`.
+pub(crate) fn process_file_name() -> String {
+    format!("wal.{}.log", crate::lsm::proc_id::nonce())
+}
+
+/// True for WAL files replayed at startup: the legacy shared `wal.log` and
+/// every per-process `wal.{nonce}.log` (rewrite temps `*.log.tmp` excluded).
+pub(crate) fn is_replayable(name: &str) -> bool {
+    name == "wal.log" || (name.starts_with("wal.") && name.ends_with(".log"))
+}
+
 /// Write-Ahead Log for durability.
 pub struct Wal {
     _path: PathBuf,
@@ -53,6 +68,13 @@ impl Wal {
     pub fn with_max_size(mut self, max_size: u64) -> Self {
         self.max_size = max_size;
         self
+    }
+
+    /// Refresh the file's mtime so cross-process stale-WAL GC never reclaims
+    /// this WAL while its engine is alive but idle (no appends to age it).
+    pub fn touch(&self) {
+        let times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+        let _ = self.writer.get_ref().set_times(times);
     }
 
     /// Appends an entry to the WAL.

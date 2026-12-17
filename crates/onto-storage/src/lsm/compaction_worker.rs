@@ -14,7 +14,7 @@
 //! - The main engine adds flush results to levels[0] under the lock
 //! - The worker acquires the lock briefly to read metadata and write results
 
-use crate::lsm::sstable::{SsTable, SsTableBuilder};
+use crate::lsm::sstable::{sst_file_name, SsTable, SsTableBuilder};
 use crate::options::StorageOptions;
 use onto_core::{Entry, EntryKind, Result, SeqNo};
 use std::collections::HashMap;
@@ -51,6 +51,28 @@ pub struct SsTableInfo {
     pub min_key: Vec<u8>,
     /// Max key in this SSTable.
     pub max_key: Vec<u8>,
+    /// Newest sequence number in the file. Levels stay sorted oldest-first
+    /// by this value (see `load_sstables`); peers' files adopted by
+    /// `discover_new_ssts` slot in by it.
+    pub max_seq: SeqNo,
+}
+
+/// Retire a compacted-away SSTable: rename it aside to `*.dead` instead of
+/// deleting, so a peer process's open file handle keeps reading it (observed
+/// as `flush must succeed: NotFound` / engine-open races on shared data dirs).
+/// `LsmEngine::cleanup_tmp_files` GC's `.dead` files after a staleness
+/// window. A second retire of the same file — two processes compacting the
+/// same inputs — hits ENOENT and is tolerated: the file is already aside.
+fn retire_sst(path: &Path) {
+    let dead = path.with_extension("dead");
+    match fs::rename(path, &dead) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!("retire rename failed for {:?}: {} (deleting)", path, e);
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Messages sent from the engine to the compaction worker.
@@ -168,6 +190,67 @@ impl CompactionWorker {
         (levels, sender, notif_receiver, handle, debt)
     }
 
+    /// Adopts SSTs published by peer processes sharing the data dir (their
+    /// flushes/compactions are invisible to our open-time `load_sstables`
+    /// snapshot) and drops level entries whose files a peer retired.
+    fn discover_new_ssts(&mut self) {
+        let (known, on_disk): (std::collections::HashSet<PathBuf>, std::collections::HashSet<PathBuf>) = {
+            let levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
+            let known = levels.iter().flatten().map(|e| e.path.clone()).collect();
+            let mut on_disk = std::collections::HashSet::new();
+            if let Ok(entries) = fs::read_dir(&self.options.data_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().map_or(false, |ext| ext == "sst") {
+                        on_disk.insert(path);
+                    }
+                }
+            }
+            (known, on_disk)
+        };
+
+        let mut adopted: Vec<(usize, SsTableInfo)> = Vec::new();
+        for path in on_disk.difference(&known) {
+            let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let level = fname
+                .strip_prefix('L')
+                .and_then(|s| s.split('_').next())
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let Ok(sst) = SsTable::open(path) else { continue };
+            let Ok(meta) = fs::metadata(path) else { continue };
+            let info = SsTableInfo {
+                path: path.clone(),
+                size: meta.len(),
+                min_key: sst.first_key().unwrap_or_default(),
+                max_key: sst.max_key().to_vec(),
+                max_seq: sst.max_seq_no(),
+            };
+            if level < self.levels.lock().unwrap_or_else(|e| e.into_inner()).len() {
+                adopted.push((level, info));
+            }
+        }
+        let vanished: Vec<PathBuf> = known.difference(&on_disk).cloned().collect();
+        if adopted.is_empty() && vanished.is_empty() {
+            return;
+        }
+        {
+            let mut levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
+            for (level, info) in adopted {
+                levels[level].push(info);
+            }
+            // Keep each level sorted oldest-first (same invariant as
+            // load_sstables): read order is first-seen-wins over rev().
+            for l in levels.iter_mut() {
+                l.sort_by_key(|e| e.max_seq);
+            }
+        }
+        for p in &vanished {
+            self.sst_cache.remove(p);
+        }
+        self.notify_evicted(vanished);
+    }
+
     /// Main loop: waits for messages and performs compaction when needed.
     fn run(&mut self) {
         // Periodic compaction check: even without flush messages, check every
@@ -175,6 +258,7 @@ impl CompactionWorker {
         // memtable is large (256MB+) — flushes are rare, and without a
         // periodic trigger the SST backlog never gets compacted.
         let mut idle_ticks: u64 = 0;
+        let mut discover_ticks: u64 = 0;
         let periodic_interval: u64 = 600; // 600 × 100ms = 60s
         loop {
             match self.receiver.recv_timeout(Duration::from_millis(100)) {
@@ -253,6 +337,13 @@ impl CompactionWorker {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     idle_ticks += 1;
+                    discover_ticks += 1;
+                    // Adopt peer-published / drop peer-retired SSTs ~5s so
+                    // concurrent engines converge on one shared file set.
+                    if discover_ticks >= 50 {
+                        discover_ticks = 0;
+                        self.discover_new_ssts();
+                    }
                     // Poll faster while any level is critically crowded so a
                     // deep backlog drains in minutes, not one batch per minute.
                     let critical = {
@@ -303,10 +394,11 @@ impl CompactionWorker {
             self.cooldown_until = None;
         }
 
-        // Delete files from previous compaction cycles (deferred to avoid race with engine)
+        // Retire files from previous compaction cycles (deferred to avoid
+        // race with engine): renamed aside so peers' open handles survive.
         for path in self.pending_deletions.drain(..) {
             self.sst_cache.remove(&path);
-            let _ = fs::remove_file(&path);
+            retire_sst(&path);
         }
 
         // Startup quiet: the background index+vector rebuild scans the whole
@@ -1037,7 +1129,7 @@ impl CompactionWorker {
                 );
                 // Delete partial output SSTs so we don't leak files.
                 for sst in &new_ssts {
-                    let _ = fs::remove_file(&sst.path);
+                    retire_sst(&sst.path);
                 }
                 // Back off before the next compaction attempt — prevents
                 // immediately re-triggering the same oversized merge.
@@ -1103,7 +1195,7 @@ impl CompactionWorker {
                 let sst_path = self
                     .options
                     .data_dir
-                    .join(format!("L{}_{}.sst", next_level, sst_id));
+                    .join(sst_file_name(next_level, sst_id));
                 let sst = builder.build(&sst_path)?;
 
                 let metadata = fs::metadata(&sst_path)?;
@@ -1112,6 +1204,7 @@ impl CompactionWorker {
                     size: metadata.len(),
                     min_key: batch_first_key.take().unwrap_or_default(),
                     max_key: sst.max_key().to_vec(),
+                    max_seq: sst.max_seq_no(),
                 });
 
                 builder = SsTableBuilder::with_expected_entries(1 << 21);
@@ -1126,7 +1219,7 @@ impl CompactionWorker {
             let sst_path = self
                 .options
                 .data_dir
-                .join(format!("L{}_{}.sst", next_level, sst_id));
+                .join(sst_file_name(next_level, sst_id));
             let sst = builder.build(&sst_path)?;
 
             let metadata = fs::metadata(&sst_path)?;
@@ -1135,6 +1228,7 @@ impl CompactionWorker {
                 size: metadata.len(),
                 min_key: batch_first_key.unwrap_or_default(),
                 max_key: sst.max_key().to_vec(),
+                max_seq: sst.max_seq_no(),
             });
         }
 
@@ -1363,7 +1457,7 @@ impl CompactionWorker {
                 let sst_path = self
                     .options
                     .data_dir
-                    .join(format!("L{}_{}.sst", level, sst_id));
+                    .join(sst_file_name(level, sst_id));
                 let sst = builder.build(&sst_path)?;
                 let metadata = fs::metadata(&sst_path)?;
                 new_ssts.push(SsTableInfo {
@@ -1371,6 +1465,7 @@ impl CompactionWorker {
                     size: metadata.len(),
                     min_key: batch_first_key.take().unwrap_or_default(),
                     max_key: sst.max_key().to_vec(),
+                    max_seq: sst.max_seq_no(),
                 });
                 builder = SsTableBuilder::with_expected_entries(1 << 21);
                 builder.set_compression_level(self.options.compression_level);
@@ -1382,7 +1477,7 @@ impl CompactionWorker {
             let sst_path = self
                 .options
                 .data_dir
-                .join(format!("L{}_{}.sst", level, sst_id));
+                .join(sst_file_name(level, sst_id));
             let sst = builder.build(&sst_path)?;
             let metadata = fs::metadata(&sst_path)?;
             new_ssts.push(SsTableInfo {
@@ -1390,6 +1485,7 @@ impl CompactionWorker {
                 size: metadata.len(),
                 min_key: batch_first_key.unwrap_or_default(),
                 max_key: sst.max_key().to_vec(),
+                max_seq: sst.max_seq_no(),
             });
         }
 
@@ -1410,7 +1506,7 @@ impl CompactionWorker {
                 target_sst_size
             );
             for sst in &new_ssts {
-                let _ = fs::remove_file(&sst.path);
+                retire_sst(&sst.path);
             }
             self.note_no_win(level);
             return Ok(());
@@ -1646,7 +1742,7 @@ impl CompactionWorker {
                 let path = self
                     .options
                     .data_dir
-                    .join(format!("L{}_{}.sst", level_idx, id));
+                    .join(sst_file_name(level_idx, id));
                 let sst = builder.build(&path)?;
                 let metadata = fs::metadata(&path)?;
                 new_ssts.push(SsTableInfo {
@@ -1654,6 +1750,7 @@ impl CompactionWorker {
                     size: metadata.len(),
                     min_key: batch_min_key.clone(),
                     max_key: sst.max_key().to_vec(),
+                    max_seq: sst.max_seq_no(),
                 });
                 builder = SsTableBuilder::with_expected_entries(1 << 21);
                 builder.set_compression_level(self.options.compression_level);
@@ -1667,7 +1764,7 @@ impl CompactionWorker {
             let path = self
                 .options
                 .data_dir
-                .join(format!("L{}_{}.sst", level_idx, id));
+                .join(sst_file_name(level_idx, id));
             let sst = builder.build(&path)?;
             let metadata = fs::metadata(&path)?;
             new_ssts.push(SsTableInfo {
@@ -1675,6 +1772,7 @@ impl CompactionWorker {
                 size: metadata.len(),
                 min_key: batch_min_key,
                 max_key: sst.max_key().to_vec(),
+                max_seq: sst.max_seq_no(),
             });
         }
 
@@ -1689,7 +1787,7 @@ impl CompactionWorker {
                 "last-level batch did not reduce file count — discarding outputs"
             );
             for sst in &new_ssts {
-                let _ = fs::remove_file(&sst.path);
+                retire_sst(&sst.path);
             }
             return Ok(());
         }
@@ -1869,7 +1967,7 @@ impl CompactionWorker {
                 let path = self
                     .options
                     .data_dir
-                    .join(format!("L{}_{}.sst", target_level, id));
+                    .join(sst_file_name(target_level, id));
                 tracing::info!(
                     "Merge flushing SST: current_size={} ({}MB)",
                     current_size,
@@ -1882,6 +1980,7 @@ impl CompactionWorker {
                     size: metadata.len(),
                     min_key: batch_min_key.clone(),
                     max_key: sst.max_key().to_vec(),
+                    max_seq: sst.max_seq_no(),
                 });
                 builder = SsTableBuilder::with_expected_entries(1 << 21);
                 builder.set_compression_level(self.options.compression_level);
@@ -1896,7 +1995,7 @@ impl CompactionWorker {
             let path = self
                 .options
                 .data_dir
-                .join(format!("L{}_{}.sst", target_level, id));
+                .join(sst_file_name(target_level, id));
             let sst = builder.build(&path)?;
             let metadata = fs::metadata(&path)?;
             new_ssts.push(SsTableInfo {
@@ -1904,6 +2003,7 @@ impl CompactionWorker {
                 size: metadata.len(),
                 min_key: batch_min_key,
                 max_key: sst.max_key().to_vec(),
+                max_seq: sst.max_seq_no(),
             });
         }
 
@@ -1928,7 +2028,7 @@ impl CompactionWorker {
                 "small-file merge did not reduce file count — discarding outputs"
             );
             for sst in &new_ssts {
-                let _ = fs::remove_file(&sst.path);
+                retire_sst(&sst.path);
             }
             return Ok(());
         }
@@ -2052,13 +2152,14 @@ mod tests {
         for e in entries {
             builder.add_owned(e);
         }
-        builder.build(&path).expect("build sst");
+        let sst = builder.build(&path).expect("build sst");
         let meta = std::fs::metadata(&path).expect("meta");
         SsTableInfo {
             path,
             size: meta.len(),
             min_key: lo,
             max_key: hi,
+            max_seq: sst.max_seq_no(),
         }
     }
 

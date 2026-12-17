@@ -67,6 +67,18 @@ const ZSTD_GUARD_CANARY: [u8; 16] = [
 /// Block format: [entries...][restart_points...][num_restarts: u32]
 const RESTART_INTERVAL: usize = 16;
 
+/// Mint an SSTable file name that is unique across processes:
+/// `L{level}_{id}_{nonce}.sst`.
+///
+/// `sst_counter` is per-process state, so two processes flushing on the same
+/// data dir used to mint the same `L{level}_{id}.sst` and tear each other's
+/// `.sst.tmp` (observed in the field as a block-index CRC of zeroed bytes).
+/// The nonce makes such collisions impossible. `load_sstables` still recovers
+/// the level and id: `split('_')` yields `[L{level}, {id}, {nonce}]`.
+pub(crate) fn sst_file_name(level: usize, id: u64) -> String {
+    format!("L{}_{}_{}.sst", level, id, super::proc_id::nonce())
+}
+
 /// Interior of SsTable requiring interior mutability (file I/O + block cache).
 ///
 /// `file` and `block_cache` are separate locks so a cache hit never waits on
@@ -631,12 +643,26 @@ impl SsTableBuilder {
         let final_path = path.as_ref().to_path_buf();
         let tmp_path = final_path.with_extension("sst.tmp");
 
+        // `create_new` (O_EXCL) instead of truncate-on-open: two processes
+        // minting the same name would otherwise interleave writes into one
+        // `.sst.tmp` and publish a torn file (block-index CRC of zeros).
+        // With unique names this only fires on a real anomaly — fail loudly
+        // rather than corrupt another writer's in-flight output.
         let mut file = BufWriter::new(
             OpenOptions::new()
-                .create(true)
+                .create_new(true)
                 .write(true)
-                .truncate(true)
-                .open(&tmp_path)?,
+                .open(&tmp_path)
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        CoreError::corruption(format!(
+                            "SSTable temp file exists (concurrent writer?): {}",
+                            tmp_path.display()
+                        ))
+                    } else {
+                        CoreError::from(e)
+                    }
+                })?,
         );
 
         // Write data blocks
@@ -2477,6 +2503,45 @@ mod tests {
                 assert!(msg.contains("CRC"), "unexpected error: {msg}");
             }
         }
+    }
+
+    /// A pre-existing `.sst.tmp` (a concurrent or crashed writer) must be
+    /// refused loudly: truncate-on-open used to tear that writer's output and
+    /// publish it as the final SST (block-index CRC of zeros in the field).
+    #[test]
+    fn test_build_refuses_existing_tmp() {
+        let dir = tempdir().expect("should be valid");
+        let path = dir.path().join("coll.sst");
+        let tmp = dir.path().join("coll.sst.tmp");
+        std::fs::write(&tmp, b"foreign-in-flight").expect("should be valid");
+
+        let mut builder = SsTableBuilder::new();
+        builder.add(&Entry::put(b"k".to_vec(), b"v".to_vec(), 1));
+        let err = match builder.build(&path) {
+            Err(e) => e,
+            Ok(_) => panic!("collision must fail"),
+        };
+        let msg = format!("{err}");
+        assert!(msg.contains("temp file exists"), "unexpected error: {msg}");
+
+        // The foreign in-flight file must be untouched and nothing published.
+        assert_eq!(
+            std::fs::read(&tmp).expect("should be valid"),
+            b"foreign-in-flight"
+        );
+        assert!(!path.exists(), "final SST must not be published");
+    }
+
+    /// Minted names keep the `L{level}_{id}_…` shape `load_sstables` parses.
+    #[test]
+    fn test_sst_file_name_round_trips_level_and_id() {
+        let name = super::sst_file_name(2, 42);
+        let stem = name.strip_suffix(".sst").expect("should have suffix");
+        let parts: Vec<&str> = stem.split('_').collect();
+        assert_eq!(parts.len(), 3, "unexpected name: {name}");
+        assert_eq!(parts[0], "L2");
+        assert_eq!(parts[1], "42");
+        assert!(!parts[2].is_empty(), "nonce must be non-empty: {name}");
     }
 
     /// A flip inside a zstd-compressed block must produce a clean error,
