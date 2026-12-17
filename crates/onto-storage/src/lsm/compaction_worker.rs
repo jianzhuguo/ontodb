@@ -107,8 +107,6 @@ pub struct CompactionWorker {
     notif_sender: Option<mpsc::Sender<CompactionNotification>>,
     /// Cache of opened SSTable handles for reading during compaction.
     sst_cache: HashMap<PathBuf, SsTable>,
-    /// Files pending deletion (deferred until next compaction cycle).
-    pending_deletions: Vec<PathBuf>,
     /// Skip compaction until this instant (backoff after merge timeout).
     cooldown_until: Option<std::time::Instant>,
     /// Last successful L6 self-merge, used to rate-limit rewrites.
@@ -173,7 +171,6 @@ impl CompactionWorker {
                     receiver,
                     notif_sender: Some(notif_sender),
                     sst_cache: HashMap::new(),
-                    pending_deletions: Vec::new(),
                     cooldown_until: None,
                     last_l6_merge: None,
                     last_flush_at: None,
@@ -392,13 +389,6 @@ impl CompactionWorker {
                 return Ok(());
             }
             self.cooldown_until = None;
-        }
-
-        // Retire files from previous compaction cycles (deferred to avoid
-        // race with engine): renamed aside so peers' open handles survive.
-        for path in self.pending_deletions.drain(..) {
-            self.sst_cache.remove(&path);
-            retire_sst(&path);
         }
 
         // Startup quiet: the background index+vector rebuild scans the whole
@@ -893,7 +883,7 @@ impl CompactionWorker {
             let mut evicted = Vec::new();
             for e in &empty_ssts {
                 self.sst_cache.remove(&e.path);
-                self.pending_deletions.push(e.path.clone());
+                retire_sst(&e.path);
                 evicted.push(e.path.clone());
             }
             self.notify_evicted(evicted);
@@ -947,7 +937,7 @@ impl CompactionWorker {
         };
         for e in &empty_next {
             self.sst_cache.remove(&e.path);
-            self.pending_deletions.push(e.path.clone());
+            retire_sst(&e.path);
         }
         if !empty_next.is_empty() {
             self.notify_evicted(empty_next.iter().map(|e| e.path.clone()).collect());
@@ -1263,12 +1253,12 @@ impl CompactionWorker {
             for sst_info in &ssts_to_compact {
                 self.sst_cache.remove(&sst_info.path);
                 evicted.push(sst_info.path.clone());
-                self.pending_deletions.push(sst_info.path.clone());
+                retire_sst(&sst_info.path);
             }
             for sst_info in &next_level_ssts {
                 self.sst_cache.remove(&sst_info.path);
                 evicted.push(sst_info.path.clone());
-                self.pending_deletions.push(sst_info.path.clone());
+                retire_sst(&sst_info.path);
             }
             evicted
         };
@@ -1337,7 +1327,7 @@ impl CompactionWorker {
         };
         for e in &empty_ssts {
             self.sst_cache.remove(&e.path);
-            self.pending_deletions.push(e.path.clone());
+            retire_sst(&e.path);
         }
         if batch.len() < 2 {
             return Ok(());
@@ -1524,7 +1514,7 @@ impl CompactionWorker {
             for s in &batch {
                 self.sst_cache.remove(&s.path);
                 evicted.push(s.path.clone());
-                self.pending_deletions.push(s.path.clone());
+                retire_sst(&s.path);
             }
             evicted
         };
@@ -1619,7 +1609,7 @@ impl CompactionWorker {
             }
             for p in &empties {
                 self.sst_cache.remove(p);
-                self.pending_deletions.push(p.clone());
+                retire_sst(p);
             }
             self.notify_evicted(empties.clone());
             tracing::info!(
@@ -1799,7 +1789,7 @@ impl CompactionWorker {
         }
         for s in &batch {
             self.sst_cache.remove(&s.path);
-            self.pending_deletions.push(s.path.clone());
+            retire_sst(&s.path);
         }
         if let Some(ref sender) = self.notif_sender {
             let evicted: Vec<PathBuf> = batch.iter().map(|s| s.path.clone()).collect();
@@ -1869,7 +1859,7 @@ impl CompactionWorker {
             }
             for e in &empty_shells {
                 self.sst_cache.remove(&e.path);
-                self.pending_deletions.push(e.path.clone());
+                retire_sst(&e.path);
             }
             self.notify_evicted(empty_shells.iter().map(|e| e.path.clone()).collect());
             tracing::info!(
@@ -2043,7 +2033,11 @@ impl CompactionWorker {
 
             Self::splice_outputs(&mut levels, target_level, &small_files, new_ssts);
 
-            self.pending_deletions.extend(small_paths.iter().cloned());
+            // Retire merged-away inputs at splice time: a one-shot process
+            // may exit before any later cleanup pass ever runs.
+            for p in &small_paths {
+                retire_sst(p);
+            }
             small_paths.into_iter().collect()
         };
         self.notify_evicted(evicted_small);
@@ -2287,7 +2281,6 @@ mod tests {
             receiver: rx,
             notif_sender: Some(ntx),
             sst_cache: HashMap::new(),
-            pending_deletions: Vec::new(),
             cooldown_until: None,
             last_l6_merge: None,
             last_flush_at: None,
@@ -2372,7 +2365,6 @@ mod tests {
             receiver: rx,
             notif_sender: Some(ntx),
             sst_cache: HashMap::new(),
-            pending_deletions: Vec::new(),
             cooldown_until: None,
             last_l6_merge: None,
             last_flush_at: None,
@@ -2411,6 +2403,81 @@ mod tests {
                 "put u{:03} lost in self-merge",
                 f
             );
+        }
+    }
+
+    /// One-shot processes (edge-cli `run`) die right after their merge pass;
+    /// merged-away inputs must be retired by the time the merge returns.
+    /// Deferring them to `pending_deletions` for "the next try_compact" leaks
+    /// them forever when that next pass never runs — field failure: 146
+    /// byte-identical 10MB L0 outputs (1.4GB) stacked on one gateway.
+    #[test]
+    fn test_self_merge_retires_inputs_on_return() {
+        let dir = tempdir().expect("tempdir");
+
+        let mut l0: Vec<SsTableInfo> = Vec::new();
+        for f in 0..20u32 {
+            let mut entries = Vec::new();
+            entries.push(Entry::delete(format!("d{f:03}").into_bytes(), 5 + f as u64));
+            entries.push(Entry::put(
+                format!("u{f:03}").into_bytes(),
+                vec![b'v'; 200],
+                10 + f as u64,
+            ));
+            l0.push(build_sst(dir.path(), &format!("L0_{f}.sst"), entries));
+        }
+        let inputs: Vec<PathBuf> = l0.iter().map(|s| s.path.clone()).collect();
+
+        let levels: Arc<Mutex<Vec<Vec<SsTableInfo>>>> =
+            Arc::new(Mutex::new(vec![l0, Vec::new(), Vec::new()]));
+        let (_tx, rx) = mpsc::channel();
+        let (ntx, _nrx) = mpsc::channel();
+        let mut worker = CompactionWorker {
+            levels: levels.clone(),
+            options: StorageOptions {
+                data_dir: dir.path().to_path_buf(),
+                memtable_size_limit: 1024 * 1024,
+                size_ratio: 2,
+                ..Default::default()
+            },
+            sst_counter: Arc::new(AtomicU64::new(1000)),
+            receiver: rx,
+            notif_sender: Some(ntx),
+            sst_cache: HashMap::new(),
+            cooldown_until: None,
+            last_l6_merge: None,
+            last_flush_at: None,
+            no_win_streak: vec![0; 8],
+            no_win_until: vec![None; 8],
+            last_compact: vec![None; 8],
+            debt: Arc::new(AtomicU64::new(0)),
+            index_rebuild_done: Arc::new(AtomicBool::new(true)),
+        };
+
+        worker.merge_self_batch_at(0).expect("self-merge");
+
+        // Simulate the one-shot process dying right here: whatever a follow-up
+        // try_compact would have cleaned up must already be gone. Invariant:
+        // an input spliced out of the levels must be retired from disk too.
+        let still_listed: std::collections::HashSet<PathBuf> = {
+            let lv = levels.lock().unwrap();
+            lv.iter().flatten().map(|s| s.path.clone()).collect()
+        };
+        assert!(
+            inputs.iter().any(|p| !still_listed.contains(p)),
+            "sanity: the merge must consume part of the batch"
+        );
+        for p in &inputs {
+            if still_listed.contains(p) {
+                assert!(p.exists(), "listed input {p:?} must stay readable");
+            } else {
+                assert!(
+                    !p.exists(),
+                    "merged input {:?} must be retired at merge return \
+                     (a one-shot process would leak it forever)",
+                    p
+                );
+            }
         }
     }
 
@@ -2478,7 +2545,6 @@ mod tests {
             receiver: rx,
             notif_sender: Some(ntx),
             sst_cache: HashMap::new(),
-            pending_deletions: Vec::new(),
             cooldown_until: None,
             last_l6_merge: None,
             last_flush_at: None,

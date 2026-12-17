@@ -359,7 +359,14 @@ impl LsmEngine {
     /// Runs at open AFTER WAL recovery so a dead writer's WAL is replayed
     /// into the memtable before GC may drop it.
     fn cleanup_tmp_files(data_dir: &std::path::Path) -> Result<()> {
-        const TMP_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+        // Build temps and retired `.sst` → `.dead` renames only need to
+        // outlive peers' in-flight work (an active build keeps a fresh mtime;
+        // peers' level snapshots are evicted immediately on retire). Short
+        // windows bound the litter under merge churn — one-shot processes
+        // exiting mid-merge used to leave 10MB `.sst.tmp` husks around for
+        // the full 10 minutes (~100MB sawtooth observed).
+        const TMP_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+        const DEAD_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
         const WAL_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(86_400);
         let now = std::time::SystemTime::now();
         let own_wal = crate::lsm::wal::process_file_name();
@@ -385,7 +392,8 @@ impl LsmEngine {
             let is_foreign_wal =
                 name != own_wal && crate::lsm::wal::is_replayable(&name);
 
-            let remove = (is_build_tmp || is_dead_sst) && stale_for(TMP_STALE_AFTER)
+            let remove = is_build_tmp && stale_for(TMP_STALE_AFTER)
+                || is_dead_sst && stale_for(DEAD_STALE_AFTER)
                 || is_foreign_wal && stale_for(WAL_STALE_AFTER);
             if !remove {
                 continue;
@@ -683,9 +691,14 @@ impl LsmEngine {
 
     /// Tombstones any legacy `__vec_delta__` key after a full snapshot so a
     /// stale delta left over from the old write-only path cannot confuse
-    /// future tooling. New deltas are no longer written.
+    /// future tooling. New deltas are no longer written. The tombstone is
+    /// only written when the legacy key actually exists — a tombstone for a
+    /// key that was never there is pure open-time WAL churn.
     fn clear_vector_delta(&self, class: &str, column: &str) {
         let key = format!("__vec_delta__{}_{}", class, column).into_bytes();
+        if !self.get(&key).map(|v| v.is_some()).unwrap_or(true) {
+            return;
+        }
         let seq = self.next_seq();
         let entry = Entry::delete(key.clone(), seq);
         if let Some(mut ws) = self
@@ -706,6 +719,19 @@ impl LsmEngine {
     /// which corrupts the read path.  Must be called after bulk backfill so
     /// the graph survives restarts.
     pub fn persist_vector_graph(&self, class: &str, column: &str) -> Result<()> {
+        // An empty graph (zero vectors) has nothing to recover and must not
+        // be serialized: the resulting empty snapshot is rejected at the next
+        // open, and the tombstone/delete/rebuild/re-persist cycle churned
+        // every startup. Remove any stale snapshot instead of rewriting it.
+        if self.vector_index_len(class, column) == Some(0) {
+            let path = self
+                .options
+                .data_dir
+                .join("indexes")
+                .join(format!("{}_{}.hnsw", class, column));
+            let _ = std::fs::remove_file(path);
+            return Ok(());
+        }
         let graph_bytes = self
             .vector_index_manager
             .read()
@@ -2890,6 +2916,18 @@ impl LsmEngine {
 
 impl Drop for LsmEngine {
     fn drop(&mut self) {
+        // Stop the WAL sync thread first: it re-takes the write lock every
+        // 100ms and can starve the checks below.
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(handle) = self
+            .wal_sync_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+
         // Flush any remaining WAL buffer to OS cache
         if let Some(mut ws) = self
             .write_state
@@ -2902,14 +2940,16 @@ impl Drop for LsmEngine {
             // fsync to ensure data survives crash
             let _ = ws.wal.sync();
         }
-        // Clean exit with an empty memtable leaves nothing to recover: remove
-        // our per-process WAL so one-shot writers don't accumulate a WAL file
-        // per run (peers replay and age-GC only crashed writers' WALs).
-        let memtable_empty = self
+        // Clean exit with nothing recoverable in our WAL: remove the
+        // per-process file so one-shot writers don't accumulate a WAL file
+        // per run. Index-rebuild writes and peer entries replayed into the
+        // memtable don't count — replay skips index Puts (rebuilt separately)
+        // and peer entries stay recoverable from their own source WALs.
+        let own_wal_empty = self
             .write_state
             .try_write_for(std::time::Duration::from_millis(100))
-            .map_or(false, |ws| ws.memtable.is_empty());
-        if memtable_empty {
+            .map_or(false, |ws| !ws.wal.has_recoverable_entries());
+        if own_wal_empty {
             let _ = fs::remove_file(
                 self.options
                     .data_dir
@@ -4010,19 +4050,25 @@ impl LsmEngine {
                         );
                     }
                 }
-                // Tombstone the unusable snapshot so the next restart
-                // does not retry it and log the same failure again.
+                // Clean up the unusable snapshot file so the next restart
+                // does not retry it and log the same failure again. The
+                // legacy LSM `__vec_graph__` key is only tombstoned when it
+                // actually exists (old-era stores kept graph bytes in the
+                // LSM) — a tombstone for a never-written key is open-time
+                // WAL churn (observed: 6 such entries per startup).
                 {
                     let graph_key = format!("__vec_graph__{}_{}", class, column).into_bytes();
-                    let seq = self.next_seq();
-                    let del = Entry::delete(graph_key.clone(), seq);
-                    if let Some(mut ws) = self
-                        .write_state
-                        .try_write_for(std::time::Duration::from_secs(1))
-                    {
-                        let _ = ws.wal.append(&del);
-                        let _ = ws.wal.flush_buf();
-                        ws.memtable.delete_with_seq(graph_key, seq);
+                    if self.get(&graph_key).map(|v| v.is_some()).unwrap_or(true) {
+                        let seq = self.next_seq();
+                        let del = Entry::delete(graph_key.clone(), seq);
+                        if let Some(mut ws) = self
+                            .write_state
+                            .try_write_for(std::time::Duration::from_secs(1))
+                        {
+                            let _ = ws.wal.append(&del);
+                            let _ = ws.wal.flush_buf();
+                            ws.memtable.delete_with_seq(graph_key, seq);
+                        }
                     }
                     let idx_dir = self.options.data_dir.join("indexes");
                     let _ =
@@ -7418,6 +7464,194 @@ mod tests {
         );
 
         engine.commit_txn(txn).expect("should be valid");
+    }
+
+    /// One-shot engines replay peer WALs into the memtable at open; that must
+    /// not make Drop keep its own empty WAL file (field failure: empty
+    /// `wal.{nonce}.log` accumulating at every engine open, replay cost
+    /// growing with the pile).
+    #[test]
+    fn test_drop_removes_own_wal_after_replaying_foreign_entries() {
+        let dir = tempdir().expect("should be valid");
+
+        // A dead peer's WAL holding one entry.
+        let foreign = dir.path().join("wal.9999.log");
+        let mut peer_wal = crate::lsm::wal::Wal::open(&foreign).expect("should be valid");
+        peer_wal
+            .append(&Entry::put(b"peer_key".to_vec(), b"v".to_vec(), 7))
+            .expect("should be valid");
+        peer_wal.flush_buf().expect("should be valid");
+        drop(peer_wal);
+
+        {
+            let options = StorageOptions {
+                data_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            };
+            let engine = LsmEngine::open(options).expect("should be valid");
+            assert_eq!(
+                engine.get(b"peer_key").expect("should be valid"),
+                Some(b"v".to_vec()),
+                "peer WAL entries must be replayed into the memtable"
+            );
+            // Drop here: no own writes were made.
+        }
+
+        let our_wal = dir.path().join(crate::lsm::wal::process_file_name());
+        assert!(
+            !our_wal.exists(),
+            "own empty WAL must be removed at drop \
+             (replayed peer entries don't belong to it)"
+        );
+        assert!(
+            foreign.exists(),
+            "peer WAL must survive for recovery until age-GC"
+        );
+    }
+
+    /// A WAL holding the owner's unflushed entries must survive Drop — that
+    /// file is the only copy until the next flush.
+    #[test]
+    fn test_drop_keeps_own_wal_with_unflushed_entries() {
+        let dir = tempdir().expect("should be valid");
+        {
+            let options = StorageOptions {
+                data_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            };
+            let engine = LsmEngine::open(options).expect("should be valid");
+            engine
+                .put(b"k".to_vec(), b"v".to_vec())
+                .expect("should be valid");
+            // No flush: the entries live in the WAL only.
+        }
+
+        let our_wal = dir.path().join(crate::lsm::wal::process_file_name());
+        assert!(
+            our_wal.exists(),
+            "WAL with own unflushed entries must survive drop"
+        );
+    }
+
+    /// Index-rebuild writes land in the WAL via put(), but replay skips index
+    /// Puts (rebuilt separately) — a WAL holding only those has no recovery
+    /// value and must not be kept at drop (field failure: one 354B WAL leaked
+    /// per one-shot run via the open-time index rebuild). Same for vector
+    /// graph/delta Puts (rebuilt from documents, the recovery source of truth).
+    #[test]
+    fn test_drop_removes_wal_with_only_index_entries() {
+        let dir = tempdir().expect("should be valid");
+        {
+            let options = StorageOptions {
+                data_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            };
+            let engine = LsmEngine::open(options).expect("should be valid");
+            engine
+                .put(b"__idx2__x".to_vec(), b"meta".to_vec())
+                .expect("should be valid");
+            engine
+                .put(b"__vec_delta__Cls_col".to_vec(), b"nodes".to_vec())
+                .expect("should be valid");
+            engine
+                .put(b"__vec_graph__Cls_col".to_vec(), b"snap".to_vec())
+                .expect("should be valid");
+        }
+
+        let our_wal = dir.path().join(crate::lsm::wal::process_file_name());
+        assert!(!our_wal.exists(), "index-only WAL must be removed at drop");
+    }
+
+    /// `persist_vector_graph` must not write a snapshot for an empty graph
+    /// (zero vectors) nor tombstone anything — the persisted empty file is
+    /// rejected at the next open and the resulting tombstone/delete/rebuild/
+    /// re-persist loop churned every startup (field: 6 WAL entries + a 69B
+    /// snapshot round-trip per open, forever).
+    #[test]
+    fn test_persist_vector_graph_skips_empty_graph() {
+        let dir = tempdir().expect("should be valid");
+        let options = StorageOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = LsmEngine::open(options).expect("should be valid");
+        engine
+            .create_vector_index(
+                "MeterEvent",
+                "embedding",
+                4,
+                crate::vector::DistanceMetric::Cosine,
+                8,
+                32,
+                64,
+            )
+            .expect("should be valid");
+
+        let wal_path = dir.path().join(crate::lsm::wal::process_file_name());
+        let wal_before = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        engine
+            .persist_vector_graph("MeterEvent", "embedding")
+            .expect("should be valid");
+        let wal_after = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+        assert_eq!(
+            wal_before, wal_after,
+            "persisting an empty graph must not append WAL entries"
+        );
+        let snap = dir.path().join("indexes/MeterEvent_embedding.hnsw");
+        assert!(
+            !snap.exists(),
+            "empty graph must not be persisted as a snapshot file"
+        );
+    }
+
+    /// An unusable (empty) snapshot on disk must not trigger the
+    /// tombstone/delete/rebuild/re-persist churn at reopen: no WAL entries may
+    /// be appended and the empty file must not be resurrected.
+    #[test]
+    fn test_empty_vector_snapshot_churn_free_rebuild() {
+        let dir = tempdir().expect("should be valid");
+        let options = || StorageOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        // Seed an empty snapshot file (the state the device churns on).
+        let snap = dir.path().join("indexes/MeterEvent_embedding.hnsw");
+        fs::create_dir_all(snap.parent().expect("should be valid")).expect("should be valid");
+        fs::write(&snap, b"").expect("should be valid");
+
+        // Reopen with the vector index registered, then run the restore path
+        // EdgeDb::open runs.
+        let engine = LsmEngine::open(options()).expect("should be valid");
+        engine
+            .create_vector_index(
+                "MeterEvent",
+                "embedding",
+                4,
+                crate::vector::DistanceMetric::Cosine,
+                8,
+                32,
+                64,
+            )
+            .expect("should be valid");
+
+        let wal_path = dir.path().join(crate::lsm::wal::process_file_name());
+        // Flush the meta write so the size baseline is settled.
+        engine.flush().expect("should be valid");
+        let wal_before = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+        engine.rebuild_vector_indexes().expect("should be valid");
+
+        let wal_after = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_before, wal_after,
+            "rebuild over an empty snapshot must not append tombstones or other WAL entries"
+        );
+        assert!(
+            !snap.exists(),
+            "an unusable empty snapshot must be cleaned up, not resurrected"
+        );
     }
 
     #[test]

@@ -41,6 +41,10 @@ pub struct Wal {
     max_size: u64,
     /// Counter for rotated WAL files.
     rotation_count: u32,
+    /// True once this WAL holds at least one entry that `replay_wal` would
+    /// actually restore — i.e. anything except index Puts (those are skipped
+    /// on replay and rebuilt separately). Started true for a non-empty file.
+    replayable_entries: bool,
 }
 
 impl Wal {
@@ -61,6 +65,9 @@ impl Wal {
             dirty: false,
             max_size: 256 * 1024 * 1024, // 256 MB default
             rotation_count: 0,
+            // Conservative: pre-existing content may hold recoverable entries
+            // we didn't append ourselves.
+            replayable_entries: offset > 0,
         })
     }
 
@@ -68,6 +75,29 @@ impl Wal {
     pub fn with_max_size(mut self, max_size: u64) -> Self {
         self.max_size = max_size;
         self
+    }
+
+    /// True when this WAL holds at least one entry `replay_wal` would restore
+    /// (anything but index Puts — those are skipped on replay and rebuilt
+    /// separately). Engine Drop uses this to decide whether the per-process
+    /// WAL file must be kept: judging by memtable emptiness leaked one WAL per
+    /// one-shot run (opens replayed the pile into the memtable), and judging
+    /// by raw emptiness leaked one per run via index-rebuild writes.
+    pub fn has_recoverable_entries(&self) -> bool {
+        self.replayable_entries
+    }
+
+    fn note_appended(key: &[u8], kind: EntryKind, replayable: &mut bool) {
+        // Mirrors the recovery rule: index Puts are skipped on replay (rebuilt
+        // separately) and vector graph/delta Puts are rebuildable from
+        // documents (the recovery source of truth) — neither kind justifies
+        // keeping a WAL file alive at engine Drop.
+        let derivable = (key.starts_with(b"__idx2__") || key.starts_with(b"__idx__"))
+            || (kind == EntryKind::Put
+                && (key.starts_with(b"__vec_graph__") || key.starts_with(b"__vec_delta__")));
+        if !derivable {
+            *replayable = true;
+        }
     }
 
     /// Refresh the file's mtime so cross-process stale-WAL GC never reclaims
@@ -98,6 +128,7 @@ impl Wal {
 
         self.offset += 4 + 4 + self.serialize_buf.len() as u64;
         self.dirty = true;
+        Self::note_appended(&entry.key, entry.kind, &mut self.replayable_entries);
 
         Ok(offset)
     }
@@ -115,6 +146,7 @@ impl Wal {
             self.writer.write_all(&payload)?;
 
             self.offset += 4 + 4 + payload.len() as u64;
+            Self::note_appended(&entry.key, entry.kind, &mut self.replayable_entries);
         }
         // Single flush for the entire batch
         self.writer.flush()?;
@@ -223,6 +255,7 @@ impl Wal {
 
         self.offset += 4 + 4 + self.serialize_buf.len() as u64;
         self.dirty = true;
+        Self::note_appended(key, EntryKind::Put, &mut self.replayable_entries);
 
         Ok(offset)
     }
