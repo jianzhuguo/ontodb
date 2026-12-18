@@ -115,7 +115,10 @@ pub struct LsmEngine {
     write_state: Arc<FairRwLock<WriteState>>,
 
     /// SSTable handle cache (separate Mutex —read path may lazily open files).
-    sst_cache: Mutex<HashMap<PathBuf, Arc<SsTable>>>,
+    /// Wrapped in Arc so the compaction worker can drop entries synchronously
+    /// when it retires a file (closing the handle releases the disk space the
+    /// later `.dead` unlink needs to reclaim).
+    sst_cache: Arc<Mutex<HashMap<PathBuf, Arc<SsTable>>>>,
 
     /// SSTables organized by level. Level 0 is newest.
     /// Shared with the background compaction worker via Arc<Mutex>.
@@ -149,11 +152,6 @@ pub struct LsmEngine {
     /// Channel to receive compaction notifications (for cache invalidation).
     /// Wrapped in Mutex because mpsc::Receiver is not Sync.
     compaction_notif_receiver: std::sync::Mutex<mpsc::Receiver<CompactionNotification>>,
-
-    /// Fast flag: set by the notification drain when a compaction notification arrives.
-    /// Cleared after the sst_cache is invalidated.
-    /// Allows the common path (no compaction) to skip sst_cache lock acquisition.
-    compaction_pending: AtomicBool,
 
     /// Compaction debt published by the worker: `max_level_score * 100`.
     /// The write path reads this and sleeps when compaction is behind.
@@ -357,8 +355,10 @@ impl LsmEngine {
     /// - foreign/legacy WAL files untouched for > 24 h (already replayed at
     ///   every open until then; a live writer's WAL is always fresh).
     /// Runs at open AFTER WAL recovery so a dead writer's WAL is replayed
-    /// into the memtable before GC may drop it.
-    fn cleanup_tmp_files(data_dir: &std::path::Path) -> Result<()> {
+    /// into the memtable before GC may drop it.  Also called periodically
+    /// from the compaction worker so `.dead` files don't accumulate between
+    /// restarts.
+    pub(crate) fn cleanup_tmp_files(data_dir: &std::path::Path) -> Result<()> {
         // Build temps and retired `.sst` → `.dead` renames only need to
         // outlive peers' in-flight work (an active build keeps a fresh mtime;
         // peers' level snapshots are evicted immediately on retire). Short
@@ -479,12 +479,16 @@ impl LsmEngine {
 
         // Spawn the background compaction worker with the loaded levels
         let index_rebuild_done = Arc::new(AtomicBool::new(false));
+        // Shared with the worker so retiring an SST drops the engine-side
+        // handle immediately (see `CompactionWorker::notify_evicted`).
+        let sst_cache = Arc::new(Mutex::new(std::mem::take(&mut pre_engine.sst_cache)));
         let (levels, compaction_sender, compaction_notif_receiver, _worker_handle, compaction_debt) =
             CompactionWorker::spawn(
                 options.clone(),
                 pre_engine.levels,
                 sst_counter.clone(),
                 index_rebuild_done.clone(),
+                sst_cache.clone(),
             );
 
         // Create index manager with disk storage if configured
@@ -511,7 +515,7 @@ impl LsmEngine {
 
         let engine = LsmEngine {
             write_state: Arc::new(FairRwLock::new(pre_engine.write_state)),
-            sst_cache: Mutex::new(pre_engine.sst_cache),
+            sst_cache,
             levels,
             options,
             seq_counter: pre_engine.seq_counter,
@@ -522,7 +526,6 @@ impl LsmEngine {
             ngram_manager: RwLock::new(crate::index::NgramManager::new()),
             compaction_sender,
             compaction_notif_receiver: Mutex::new(compaction_notif_receiver),
-            compaction_pending: AtomicBool::new(false),
             compaction_debt,
             index_rebuild_done,
             worker_handle: Mutex::new(Some(_worker_handle)),
@@ -3103,13 +3106,7 @@ impl LsmEngine {
     /// Evicts stale SSTable cache entries when compaction replaces files.
     ///
     /// Lock ordering: compaction_notif_receiver —sst_cache (never reversed).
-    /// The fast path (no compaction) only checks an atomic flag —no lock acquisition.
     fn drain_compaction_notifications(&self) {
-        // Fast path: skip entirely if no compaction has occurred since last drain.
-        if !self.compaction_pending.load(Ordering::Acquire) {
-            return;
-        }
-
         // Drain notifications under the receiver lock only (NOT holding write_state).
         let mut evicted_paths: Vec<PathBuf> = Vec::new();
         {
@@ -3136,9 +3133,6 @@ impl LsmEngine {
                 cache.remove(path);
             }
         }
-
-        // Clear the flag AFTER cache invalidation to ensure correctness.
-        self.compaction_pending.store(false, Ordering::Release);
     }
 
     /// Blocks until all pending background compaction work is complete.

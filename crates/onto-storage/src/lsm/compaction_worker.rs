@@ -107,6 +107,14 @@ pub struct CompactionWorker {
     notif_sender: Option<mpsc::Sender<CompactionNotification>>,
     /// Cache of opened SSTable handles for reading during compaction.
     sst_cache: HashMap<PathBuf, SsTable>,
+    /// Engine-side SSTable handle cache (shared with `LsmEngine`). Retired
+    /// inputs must be removed here synchronously — dropping the engine's
+    /// `Arc<SsTable>` closes the file handle, which is what actually releases
+    /// disk space when the `.dead` name is unlinked later. The async
+    /// notification channel alone never got consumed (its fast-path gate was
+    /// never armed), pinning merged-away files as delete-pending until the
+    /// process exited — 16.5 GB observed in production.
+    engine_cache: Arc<Mutex<HashMap<PathBuf, Arc<SsTable>>>>,
     /// Skip compaction until this instant (backoff after merge timeout).
     cooldown_until: Option<std::time::Instant>,
     /// Last successful L6 self-merge, used to rate-limit rewrites.
@@ -145,6 +153,7 @@ impl CompactionWorker {
         initial_levels: Vec<Vec<SsTableInfo>>,
         sst_counter: Arc<AtomicU64>,
         index_rebuild_done: Arc<AtomicBool>,
+        engine_sst_cache: Arc<Mutex<HashMap<PathBuf, Arc<SsTable>>>>,
     ) -> (
         Arc<Mutex<Vec<Vec<SsTableInfo>>>>,
         mpsc::Sender<CompactionMsg>,
@@ -171,6 +180,7 @@ impl CompactionWorker {
                     receiver,
                     notif_sender: Some(notif_sender),
                     sst_cache: HashMap::new(),
+                    engine_cache: engine_sst_cache,
                     cooldown_until: None,
                     last_l6_merge: None,
                     last_flush_at: None,
@@ -256,6 +266,7 @@ impl CompactionWorker {
         // periodic trigger the SST backlog never gets compacted.
         let mut idle_ticks: u64 = 0;
         let mut discover_ticks: u64 = 0;
+        let mut stale_gc_ticks: u64 = 0;
         let periodic_interval: u64 = 600; // 600 × 100ms = 60s
         loop {
             match self.receiver.recv_timeout(Duration::from_millis(100)) {
@@ -335,11 +346,23 @@ impl CompactionWorker {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     idle_ticks += 1;
                     discover_ticks += 1;
+                    stale_gc_ticks += 1;
                     // Adopt peer-published / drop peer-retired SSTs ~5s so
                     // concurrent engines converge on one shared file set.
                     if discover_ticks >= 50 {
                         discover_ticks = 0;
                         self.discover_new_ssts();
+                    }
+                    // GC retired `.dead` SSTs and stale `.tmp` files every 60s.
+                    // Without this, heavy merge churn piles up dead files until
+                    // the next restart (11 GB / 72 files observed in production).
+                    if stale_gc_ticks >= 600 {
+                        stale_gc_ticks = 0;
+                        if let Err(e) =
+                            crate::engine::LsmEngine::cleanup_tmp_files(&self.options.data_dir)
+                        {
+                            tracing::warn!("stale-file GC failed: {}", e);
+                        }
                     }
                     // Poll faster while any level is critically crowded so a
                     // deep backlog drains in minutes, not one batch per minute.
@@ -372,6 +395,15 @@ impl CompactionWorker {
     fn notify_evicted(&self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
+        }
+        // Drop the engine's `Arc<SsTable>` handles NOW. This closes the file
+        // handles so the later `.dead` unlink releases space immediately
+        // instead of leaving delete-pending files held until process exit.
+        {
+            let mut cache = self.engine_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for p in &paths {
+                cache.remove(p);
+            }
         }
         if let Some(ref sender) = self.notif_sender {
             let _ = sender.send(CompactionNotification::Compacted {
@@ -583,6 +615,19 @@ impl CompactionWorker {
                             if pass + 1 < passes {
                                 // Let the allocator reclaim between batches.
                                 thread::sleep(Duration::from_millis(200));
+                                // Sweep retired `.dead` SSTs between batches:
+                                // the main-loop GC only fires on idle ticks,
+                                // which this multi-pass storm starves for its
+                                // whole duration (24 dead / 4.2 GB accumulated
+                                // over 3 passes in production before any tick
+                                // could fire). `cleanup_tmp_files` keeps its
+                                // 60s grace, so this only sweeps the previous
+                                // batch's inputs — a few ms of directory scan.
+                                if let Err(e) = crate::engine::LsmEngine::cleanup_tmp_files(
+                                    &self.options.data_dir,
+                                ) {
+                                    tracing::warn!("stale-file GC failed: {}", e);
+                                }
                             }
                         }
                     }
@@ -1264,9 +1309,7 @@ impl CompactionWorker {
         };
 
         // Notify the engine about evicted SSTable paths for cache invalidation
-        if let Some(ref sender) = self.notif_sender {
-            let _ = sender.send(CompactionNotification::Compacted { evicted_paths });
-        }
+        self.notify_evicted(evicted_paths);
 
         tracing::info!(
             "Background compaction L{}→L{}: merged {} + {} SSTables ({} entries)",
@@ -1343,21 +1386,12 @@ impl CompactionWorker {
         let max_outputs = (batch.len() as u64).saturating_sub(1).max(1);
         let target_sst_size: usize =
             (est_raw / max_outputs).clamp(256 * 1024 * 1024, 320 * 1024 * 1024) as usize;
-        // Futility pre-check: est_outputs = floor(est_raw / cut) + tail.
-        // When that reaches n the batch is already at output granularity and
-        // the merge cannot drop file count (or shrink size) — previously such
-        // batches were merged fully and THEN discarded: three L5 rounds of
-        // 8→8 at ~10-20min of CPU/IO each (2026-10-29). Skip up front;
-        // `note_no_win` still arms the backoff.
-        let est_outputs = est_raw / target_sst_size as u64 + 1;
-        if est_outputs as usize >= batch.len() {
-            tracing::info!(
-                level,
-                files = batch.len(),
-                disk_mb = batch_disk / (1024 * 1024),
-                est_outputs,
-                "self-merge skipped: batch already at output granularity (predicted no file-count win)"
-            );
+        // Futility pre-check: refuse only when a merge cannot reduce count.
+        // `midstream_cut_allowed` caps outputs at batch_len-1, so N≥2 always
+        // has a count win. The old est_outputs formula ignored that budget
+        // and skipped every large batch (L2/L5: 8 files @ 764MB → skip →
+        // no-win backoff forever). See `self_merge_futility_skip`.
+        if Self::self_merge_futility_skip(batch.len(), batch_disk) {
             self.note_no_win(level);
             return Ok(());
         }
@@ -1519,11 +1553,7 @@ impl CompactionWorker {
             evicted
         };
 
-        if let Some(ref sender) = self.notif_sender {
-            let _ = sender.send(CompactionNotification::Compacted {
-                evicted_paths: evicted,
-            });
-        }
+        self.notify_evicted(evicted);
 
         tracing::info!(
             "L{} self-merge: {} → {} SSTables ({} entries, {} deduped, {} empty shells dropped)",
@@ -1542,12 +1572,61 @@ impl CompactionWorker {
     /// Bounded self-merge for the deepest level (C).
     ///
     /// Whether a mid-stream output cut may fire given `outputs_so_far` cuts
-    /// in a batch of `batch_len` inputs. Budget is `batch_len - 2` cuts: the
-    /// tail flush after the loop adds one more output, so a batch of N always
-    /// ends at ≤ N-1 files — a strict win, never a discardable no-win rewrite.
-    /// A batch of 2 therefore never splits at all.
+    /// in a batch of `batch_len` inputs.
+    ///
+    /// Goal is a real file-count drop, not the old minimum of N→N-1 (which
+    /// burned minutes per batch to shave one file). Allow at most
+    /// `batch_len/3` mid-stream cuts so a batch of 8 ends at ≤3 outputs
+    /// (8→3), a batch of 2 never splits (2→1). The tail flush after the loop
+    /// adds one more output.
     fn midstream_cut_allowed(outputs_so_far: usize, batch_len: usize) -> bool {
-        outputs_so_far + 3 <= batch_len
+        let max_cuts = if batch_len < 3 { 0 } else { batch_len / 3 };
+        outputs_so_far < max_cuts
+    }
+
+    /// Pick a batch of the smallest inputs (sizes pre-sorted ascending).
+    ///
+    /// `max_input_bytes` bounds the working set for small-file pile-ups; it
+    /// must NOT prevent forming the mandatory `min_files` pair when every
+    /// file is already large (L6 median ~200MB: 256MB cap picked 1 file,
+    /// `min_files=2` rejected the batch, `merge_last_level_batch` returned
+    /// silently — 262 files frozen at score 16).
+    fn pick_smallest_batch(
+        sizes: &[u64],
+        max_files: usize,
+        max_input_bytes: u64,
+        min_files: usize,
+    ) -> Vec<usize> {
+        if sizes.len() < min_files || min_files == 0 || max_files == 0 {
+            return Vec::new();
+        }
+        let mut picked: Vec<usize> = Vec::new();
+        let mut total: u64 = 0;
+        for (i, &sz) in sizes.iter().enumerate() {
+            if picked.len() >= max_files {
+                break;
+            }
+            // Byte cap applies only once min_files is satisfied — a 2×200MB
+            // L6 pair must still merge (streaming bounds memory; the cap is
+            // an OOM guard against dozens of tiny overlapping SSTs).
+            if picked.len() >= min_files && total.saturating_add(sz) > max_input_bytes {
+                break;
+            }
+            total = total.saturating_add(sz);
+            picked.push(i);
+        }
+        picked
+    }
+
+    /// Futility pre-check for `merge_self_batch_at`: skip only when a merge
+    /// cannot reduce file count.
+    ///
+    /// `midstream_cut_allowed` already caps outputs at `batch_len - 1`, so a
+    /// batch of N≥2 always has a count win. The old `est_outputs = raw/cut+1`
+    /// formula ignored that budget and skipped every large batch forever
+    /// (L2/L5: 8 files @ 764MB → est_outputs=8 → skip → no-win backoff).
+    fn self_merge_futility_skip(batch_len: usize, _batch_disk: u64) -> bool {
+        batch_len < 2
     }
 
     /// The deepest level is never a size-score compaction source; file count
@@ -1578,12 +1657,18 @@ impl CompactionWorker {
         // one cut at a time (~raw/4). 256MB input ≈ one 384-768MB raw cut
         // ≈ 96-192MB builder data.
         const MAX_BATCH_FILES: usize = 8;
-        const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024; // 256MB cap
-                                                        // Uncompressed cut target. Must beat the ~4x zstd gap or N inputs
-                                                        // regenerate N outputs (observed: before=2 after=2, before=3 after=3
-                                                        // discards that stalled L6 at 790 files / score ~44).
-        const TARGET_OUTPUT_MIN: u64 = 384 * 1024 * 1024;
-        const TARGET_OUTPUT_MAX: u64 = 768 * 1024 * 1024;
+        // Byte cap is a small-file OOM guard. L6 files are ~150–270MB each
+        // (ontodb_clean: min 156MB, median 200MB) — a 256MB cap formed at
+        // most a 1-file batch and MIN_FILES=2 rejected it, freezing L6 at
+        // 262 files. Streaming + BUILDER_RESIDENT_CAP bound real memory, so
+        // the cap may scale with the deepest-level file size.
+        const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2GB ≈ 8×250MB
+        // Raw cut target. Must be large enough that a batch does not split
+        // into N-1 slivers (old TARGET_OUTPUT_MAX=768MB aimed at N-1
+        // outputs). Residency (BUILDER_RESIDENT_CAP) is the real memory
+        // bound; this is just the size-based cut line.
+        const TARGET_OUTPUT_MIN: u64 = 512 * 1024 * 1024;
+        const TARGET_OUTPUT_MAX: u64 = 2 * 1024 * 1024 * 1024;
         const MIN_FILES: usize = 2;
 
         // Drop 0-entry empty shells first — they pollute the batch budget.
@@ -1629,25 +1714,20 @@ impl CompactionWorker {
 
             let mut sorted: Vec<SsTableInfo> = levels[deepest].clone();
             sorted.sort_by_key(|s| s.size);
-            let mut picked: Vec<SsTableInfo> = Vec::new();
-            let mut total: u64 = 0;
-            for s in sorted {
-                if picked.len() >= MAX_BATCH_FILES {
-                    break;
-                }
-                if !picked.is_empty() && total + s.size > MAX_INPUT_BYTES {
-                    break;
-                }
-                if picked.is_empty() && s.size > MAX_INPUT_BYTES {
-                    // A single file already over the cap cannot form a safe batch.
-                    break;
-                }
-                total += s.size;
-                picked.push(s);
-            }
-            if picked.len() < MIN_FILES {
+            let sizes: Vec<u64> = sorted.iter().map(|s| s.size).collect();
+            let idxs = Self::pick_smallest_batch(&sizes, MAX_BATCH_FILES, MAX_INPUT_BYTES, MIN_FILES);
+            if idxs.len() < MIN_FILES {
+                // Silent no-op looked like a "no-win" to the caller and armed
+                // backoff — say why the batch could not form.
+                tracing::warn!(
+                    level = deepest,
+                    files = sorted.len(),
+                    smallest_mb = sizes.first().map(|s| s / (1024 * 1024)).unwrap_or(0),
+                    "last-level batch cannot form (need >={MIN_FILES} files)"
+                );
                 return Ok(());
             }
+            let picked: Vec<SsTableInfo> = idxs.into_iter().map(|i| sorted[i].clone()).collect();
             (deepest, picked)
         };
 
@@ -1791,12 +1871,8 @@ impl CompactionWorker {
             self.sst_cache.remove(&s.path);
             retire_sst(&s.path);
         }
-        if let Some(ref sender) = self.notif_sender {
-            let evicted: Vec<PathBuf> = batch.iter().map(|s| s.path.clone()).collect();
-            let _ = sender.send(CompactionNotification::Compacted {
-                evicted_paths: evicted,
-            });
-        }
+        let evicted: Vec<PathBuf> = batch.iter().map(|s| s.path.clone()).collect();
+        self.notify_evicted(evicted);
 
         tracing::info!(
             level = level_idx,
@@ -2189,7 +2265,8 @@ mod tests {
 
     /// Output budget invariant: a batch of N inputs must end at ≤ N-1 files
     /// (the tail flush after the mid-stream cuts adds one output). N=2 must
-    /// never split at all.
+    /// never split at all. Stronger goal: at most N/3 cuts so N=8 → ≤3
+    /// outputs (real reduction, not N→N-1 slivers).
     #[test]
     fn test_midstream_cut_budget_guarantees_reduction() {
         for batch in 2..17usize {
@@ -2203,12 +2280,25 @@ mod tests {
                 "batch={batch} allows {cuts} cuts + tail = {} outputs (>= input count)",
                 cuts + 1
             );
+            // At least 2:1 file-count reduction for multi-file batches.
+            if batch >= 3 {
+                assert!(
+                    cuts + 1 <= batch / 2 + 1,
+                    "batch={batch} allows {cuts} cuts + tail = {} outputs (want ≤{})",
+                    cuts + 1,
+                    batch / 2 + 1
+                );
+            }
         }
         // A pair never splits: one output for two inputs.
         assert!(!CompactionWorker::midstream_cut_allowed(0, 2));
         // A triple may cut once at most (1 + tail = 2 < 3).
         assert!(CompactionWorker::midstream_cut_allowed(0, 3));
         assert!(!CompactionWorker::midstream_cut_allowed(1, 3));
+        // 8→≤3: at most 2 mid-stream cuts + tail.
+        assert!(CompactionWorker::midstream_cut_allowed(0, 8));
+        assert!(CompactionWorker::midstream_cut_allowed(1, 8));
+        assert!(!CompactionWorker::midstream_cut_allowed(2, 8));
     }
 
     #[test]
@@ -2281,6 +2371,7 @@ mod tests {
             receiver: rx,
             notif_sender: Some(ntx),
             sst_cache: HashMap::new(),
+            engine_cache: Arc::new(Mutex::new(HashMap::new())),
             cooldown_until: None,
             last_l6_merge: None,
             last_flush_at: None,
@@ -2365,6 +2456,7 @@ mod tests {
             receiver: rx,
             notif_sender: Some(ntx),
             sst_cache: HashMap::new(),
+            engine_cache: Arc::new(Mutex::new(HashMap::new())),
             cooldown_until: None,
             last_l6_merge: None,
             last_flush_at: None,
@@ -2444,6 +2536,7 @@ mod tests {
             receiver: rx,
             notif_sender: Some(ntx),
             sst_cache: HashMap::new(),
+            engine_cache: Arc::new(Mutex::new(HashMap::new())),
             cooldown_until: None,
             last_l6_merge: None,
             last_flush_at: None,
@@ -2545,6 +2638,7 @@ mod tests {
             receiver: rx,
             notif_sender: Some(ntx),
             sst_cache: HashMap::new(),
+            engine_cache: Arc::new(Mutex::new(HashMap::new())),
             cooldown_until: None,
             last_l6_merge: None,
             last_flush_at: None,
@@ -2562,6 +2656,118 @@ mod tests {
             !matches!(w, Some(Some(_))),
             "newer tombstone must beat older put after merge_small_files (got {:?})",
             w
+        );
+    }
+
+    // ── L6 / self-merge liveness (2026-12-18 ontodb_clean: L6 262 files @ 51GB
+    //    frozen, every pass "self-merge no-win" backoff) ──────────────────
+
+    /// Repro shape from `E:\sembio\data\ontodb_clean`: L6 smallest files are
+    /// ~156MB, `MAX_INPUT_BYTES=256MB` allowed only ONE file into the batch,
+    /// `MIN_FILES=2` then rejected it — `merge_last_level_batch` returned
+    /// silently and the caller recorded a no-win. A pair of large files must
+    /// still form a batch (byte cap is a small-file OOM guard, not a reason
+    /// to freeze the deepest level).
+    #[test]
+    fn test_pick_smallest_batch_forms_pair_of_large_files() {
+        // 262 files, median 200MB — the production L6 shape.
+        let sizes: Vec<u64> = (0..262).map(|i| {
+            let mb = 156 + (i % 50) as u64;
+            mb * 1024 * 1024
+        }).collect();
+
+        let picked = CompactionWorker::pick_smallest_batch(
+            &sizes,
+            8,
+            256 * 1024 * 1024,
+            2,
+        );
+        assert!(
+            picked.len() >= 2,
+            "large-file L6 must still form a min_files=2 batch, got {}",
+            picked.len()
+        );
+        assert!(picked.len() <= 8, "max_files must hold");
+        // Smallest first.
+        for w in picked.windows(2) {
+            assert!(sizes[w[0]] <= sizes[w[1]], "batch must stay size-ascending");
+        }
+    }
+
+    /// A single oversized file must not block the batch when more files exist.
+    #[test]
+    fn test_pick_smallest_batch_never_empty_with_enough_files() {
+        let sizes = vec![
+            300 * 1024 * 1024,
+            300 * 1024 * 1024,
+            400 * 1024 * 1024,
+        ];
+        let picked = CompactionWorker::pick_smallest_batch(
+            &sizes,
+            8,
+            256 * 1024 * 1024,
+            2,
+        );
+        assert_eq!(picked.len(), 2, "must pick min_files even over the byte cap");
+    }
+
+    /// Tiny files still honor the byte cap after min_files is met.
+    #[test]
+    fn test_pick_smallest_batch_byte_cap_after_min_files() {
+        let sizes = vec![10u64; 20]; // 20 × 10 B
+        let picked = CompactionWorker::pick_smallest_batch(&sizes, 8, 25, 2);
+        // min_files=2 always taken; then 10+10=20, next 10 would make 30>25.
+        assert_eq!(picked.len(), 2);
+    }
+
+    /// Fewer than min_files available → no batch (same as before).
+    #[test]
+    fn test_pick_smallest_batch_rejects_short_level() {
+        let sizes = vec![100u64];
+        let picked = CompactionWorker::pick_smallest_batch(&sizes, 8, 256 * 1024 * 1024, 2);
+        assert!(picked.is_empty());
+    }
+
+    /// The old `est_outputs = raw/cut + 1` formula ignored the mid-stream
+    /// output budget and skipped every large batch (L2/L5: 8 files @ 764MB
+    /// → est_outputs=8 → skip forever). A budgeted merge of N≥2 always
+    /// reduces count — it must not be pre-skipped.
+    #[test]
+    fn test_self_merge_futility_allows_budgeted_reduction() {
+        // Production no-win line: files=8 disk_mb=764.
+        let disk = 764 * 1024 * 1024u64;
+        assert!(
+            !CompactionWorker::self_merge_futility_skip(8, disk),
+            "8-file 764MB batch must not be futility-skipped; midstream budget guarantees 8→≤7"
+        );
+        assert!(!CompactionWorker::self_merge_futility_skip(2, 500 * 1024 * 1024));
+        assert!(CompactionWorker::self_merge_futility_skip(1, disk), "single file cannot merge");
+        assert!(CompactionWorker::self_merge_futility_skip(0, 0));
+    }
+
+    /// Budget invariant is the real guarantee: N inputs → ≤ N-1 outputs.
+    #[test]
+    fn test_midstream_budget_beats_stale_est_outputs() {
+        // Old formula on the production batch:
+        let batch_len = 8usize;
+        let est_raw = (764 * 1024 * 1024u64).saturating_mul(3);
+        let max_outputs = (batch_len as u64 - 1).max(1);
+        let target = (est_raw / max_outputs).clamp(256 * 1024 * 1024, 320 * 1024 * 1024);
+        let est_outputs = est_raw / target + 1;
+        // The stale check would skip this batch…
+        assert!(
+            est_outputs as usize >= batch_len,
+            "precondition: stale formula treats this batch as futile"
+        );
+        // …but the cut budget still guarantees a win.
+        let mut cuts = 0;
+        while CompactionWorker::midstream_cut_allowed(cuts, batch_len) {
+            cuts += 1;
+        }
+        assert!(
+            cuts + 1 < batch_len,
+            "budgeted merge of {batch_len} must end at ≤ {} outputs",
+            batch_len - 1
         );
     }
 }
