@@ -39,6 +39,7 @@ pub mod options;
 pub mod ptr_guard;
 pub mod tiered_storage;
 pub mod tsm;
+pub(crate) mod zstd_stable;
 pub mod value_meta;
 pub mod vector;
 

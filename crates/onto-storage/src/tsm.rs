@@ -301,69 +301,25 @@ pub fn decode_integers(data: &[u8], count: usize) -> Option<Vec<i64>> {
 // ── Block Compression ──
 
 /// Compress a block using zstd.
+///
+/// Plan ③: goes through `zstd_stable::compress_stable`, whose src/dst scratch
+/// lives in the same thread-local slot as the CCtx (see module docs). The
+/// returned `Vec` is a caller-owned copy and may be freed immediately.
 pub fn compress_block(data: &[u8]) -> Vec<u8> {
-    // CCtx is thread-local and reused (warm workspace) — same rationale and
-    // recycle contract as sstable::flush_block. The DCtx side stays per-call.
-    thread_local! {
-        static COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
-            std::cell::RefCell::new(None);
-        static COMPRESSOR_USES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    }
-    COMPRESSOR.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        const RECYCLE_AFTER: u32 = 32;
-        if slot.is_some() && COMPRESSOR_USES.with(|u| u.get()) >= RECYCLE_AFTER {
-            *slot = None;
-            COMPRESSOR_USES.with(|u| u.set(0));
-        }
-        if slot.is_none() {
-            match zstd::bulk::Compressor::new(3) {
-                Ok(c) => {
-                    *slot = Some(c);
-                    COMPRESSOR_USES.with(|u| u.set(0));
-                }
-                Err(_) => return data.to_vec(),
-            }
-        }
-        COMPRESSOR_USES.with(|u| u.set(u.get() + 1));
-        let compressor = slot.as_mut().expect("just initialized");
-        // Same slack+canary contract as decompress_block / sstable::flush_block:
-        // ZSTD_wildcopy may over-write up to WILDCOPY_OVERLENGTH (32) bytes
-        // past the logical output end. Hand zstd only buf[..bound].
-        let bound = zstd::zstd_safe::compress_bound(data.len());
-        const MARGIN: usize = 64;
-        const CANARY: [u8; 16] = [
-            0xC5, 0x9A, 0x3B, 0x71, 0xE2, 0x4D, 0x88, 0x16, 0x5F, 0xA3, 0x0C, 0xD7, 0x64, 0x29,
-            0xB1, 0x7E,
-        ];
-        let canary_start = bound;
-        let mut buf = vec![
-            0u8;
-            canary_start
-                .saturating_add(MARGIN)
-                .saturating_add(CANARY.len())
-        ];
-        buf[canary_start.saturating_add(MARGIN)..].copy_from_slice(&CANARY);
-        let result = compressor.compress_to_buffer(data, &mut buf[..bound]);
-        if buf[canary_start.saturating_add(MARGIN)..] != CANARY[..] {
+    // Historical note: this site hardcoded level 3 while sstable uses the
+    // configured `compression_level`. Kept at 3 to avoid a silent
+    // compatibility change in on-disk TSM blocks.
+    const TSM_COMPRESSION_LEVEL: i32 = 3;
+    match crate::zstd_stable::compress_stable(data, TSM_COMPRESSION_LEVEL) {
+        Some(compressed) => compressed,
+        None => {
             tracing::warn!(
-                "tsm compress smashed guard canary (src_len={}) — dropping CCtx",
+                "zstd compress failed — storing RAW tsm block (len={})",
                 data.len()
             );
-            *slot = None;
-            return data.to_vec();
+            data.to_vec()
         }
-        match result {
-            Ok(n) if n <= bound => {
-                buf.truncate(n);
-                buf
-            }
-            _ => {
-                *slot = None;
-                data.to_vec()
-            }
-        }
-    })
+    }
 }
 
 /// Decompress a block using zstd.

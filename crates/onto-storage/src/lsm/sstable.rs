@@ -492,78 +492,15 @@ impl SsTableBuilder {
         //
         // CCtx is thread-local and reused (warm workspace): rebuilding the
         // multi-MB cwksp per block saturates a core and made compaction crawl
-        // (a 100-row SELECT took 157s). Recycled every 32 blocks to bound any
-        // stale-state exposure. The DCtx side (decompress) stays per-call —
-        // that is the A/B-convicted corruption source.
+        // (a 100-row SELECT took 157s). Plan ③ keeps compress src/dst scratch
+        // in that same slot so `ZSTD_compress2`'s stable-buffer pins cannot
+        // dangle across calls (see `zstd_stable`). The DCtx side (decompress)
+        // stays per-call — that is the A/B-convicted corruption source.
         let (block_flags, payload) = if self.compression_level > 0 {
-            thread_local! {
-                static COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
-                    std::cell::RefCell::new(None);
-                static COMPRESSOR_USES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-            }
-            let result = COMPRESSOR.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                const RECYCLE_AFTER: u32 = 32;
-                if slot.is_some() && COMPRESSOR_USES.with(|u| u.get()) >= RECYCLE_AFTER {
-                    *slot = None;
-                    COMPRESSOR_USES.with(|u| u.set(0));
-                }
-                if slot.is_none() {
-                    match zstd::bulk::Compressor::new(self.compression_level) {
-                        Ok(c) => {
-                            *slot = Some(c);
-                            COMPRESSOR_USES.with(|u| u.set(0));
-                        }
-                        Err(_) => return None,
-                    }
-                }
-                COMPRESSOR_USES.with(|u| u.set(u.get() + 1));
-                let compressor = slot.as_mut()?;
-                // Same contract as decompress_limited: allocate slack past
-                // `bound`, hand zstd only `buf[..bound]`. ZSTD_wildcopy may
-                // over-write up to WILDCOPY_OVERLENGTH (32) bytes past the
-                // logical output end; without slack that lands in the heap
-                // header and surfaces later as a corrupted free-list bitmap
-                // inside RtlFreeHeap.
-                let bound = zstd::zstd_safe::compress_bound(self.current_block.len());
-                let canary_start = bound;
-                let alloc = canary_start
-                    .saturating_add(ZSTD_WILDCOPY_MARGIN)
-                    .saturating_add(ZSTD_GUARD_CANARY.len());
-                let mut buf = vec![0u8; alloc];
-                buf[canary_start.saturating_add(ZSTD_WILDCOPY_MARGIN)..]
-                    .copy_from_slice(&ZSTD_GUARD_CANARY);
-                let result =
-                    compressor.compress_to_buffer(self.current_block.as_slice(), &mut buf[..bound]);
-                if buf[canary_start.saturating_add(ZSTD_WILDCOPY_MARGIN)..] != ZSTD_GUARD_CANARY[..]
-                {
-                    // Compress wrote past bound+slack. Drop the CCtx and fall
-                    // back to the raw block below.
-                    tracing::warn!(
-                        "zstd compress smashed guard canary (src_len={}) — dropping CCtx",
-                        self.current_block.len()
-                    );
-                    *slot = None;
-                    return None;
-                }
-                match result {
-                    Ok(n) => {
-                        if n > bound {
-                            // Belt-and-suspenders; should be impossible.
-                            *slot = None;
-                            return None;
-                        }
-                        Some(buf[..n].to_vec())
-                    }
-                    Err(_) => {
-                        // Drop the CCtx: a failed compress can leave the
-                        // zstd 1.5.7 workspace in a half-reserved state.
-                        *slot = None;
-                        None
-                    }
-                }
-            });
-            match result {
+            match crate::zstd_stable::compress_stable(
+                self.current_block.as_slice(),
+                self.compression_level,
+            ) {
                 Some(compressed) => (BLOCK_FLAG_COMPRESSED, compressed),
                 None => {
                     // Silent raw fallback ballooned the dataset 49G→70G once
