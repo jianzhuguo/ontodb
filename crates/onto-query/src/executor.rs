@@ -539,7 +539,7 @@ pub struct QueryActor {
     /// Authenticated principal id (RBAC M1): when present and a policy
     /// service is attached, class/namespace grants are enforced in
     /// `prepare_as`. `None` = legacy caller (API key without a principal) —
-    /// keeps the pre-RBAC namespace-ACL behavior.
+/// keeps the pre-RBAC namespace-ACL behavior.
     pub principal_id: Option<String>,
 }
 
@@ -1541,13 +1541,13 @@ impl QueryExecutor {
 
     // ---- RBAC derived-read gate (M2 T4.3, design §7.3) ----------------------
     //
-    // Derived facts are adjudicated per output object ("按输出对象逐条判定，
-    // 含派生递归"): bulk outputs (INFER rows / annotations / infer·chain·path
+    // Derived facts are adjudicated per output object ("按输出对象逐条判定 —
+// 含派生递归"): bulk outputs (INFER rows / annotations / infer·chain·path
     // endpoints) drop denied facts and audit the denial; a single-target
     // explain of a denied derived fact is a hard 403.
 
     /// `ns.cls` → `Class{ns, cls}`; bare `cls` → `Class{_default, cls}` —
-    /// same convention as [`Self::resolve_class_name_in`] / the class PEP.
+/// same convention as [`Self::resolve_class_name_in`] / the class PEP.
     fn policy_class_ref(name: &str) -> onto_core::policy::ObjectRef {
         use onto_core::policy::ObjectRef;
         match name.split_once('.') {
@@ -1888,7 +1888,9 @@ impl QueryExecutor {
                                     hard.extend(w.over.partition_by.iter().cloned());
                                     soft.extend(w.over.order_by.iter().map(|o| o.column.clone()));
                                 }
-                                SelectItem::Expression(e) => Self::value_expr_columns(e, &mut hard),
+                                SelectItem::Expression { expr, .. } => {
+                                    Self::value_expr_columns(expr, &mut hard)
+                                }
                             }
                         }
                     }
@@ -2605,7 +2607,7 @@ impl QueryExecutor {
                     })?;
                 } else {
                     // Property list (design §7.2): one column grant per name —
-                    // the PDP already evaluates Property objects per column.
+// the PDP already evaluates Property objects per column.
                     let onto_core::policy::ObjectRef::Class { ns, class } = object else {
                         return Err(CoreError::InvalidArgument(
                             "property lists are only valid on CLASS grants".to_string(),
@@ -6041,7 +6043,7 @@ impl QueryExecutor {
                 let has_expr = match columns {
                     SelectColumns::Columns(items) => items
                         .iter()
-                        .any(|item| matches!(item, SelectItem::Expression(_))),
+                        .any(|item| matches!(item, SelectItem::Expression { .. })),
                     _ => false,
                 };
 
@@ -6131,10 +6133,12 @@ impl QueryExecutor {
                                             projected.insert(name.to_string(), val.clone());
                                         }
                                     }
-                                    SelectItem::Expression(expr) => {
+                                    SelectItem::Expression { expr, alias } => {
                                         let val =
                                             self.evaluate_value_expr(expr, raw_row, engine)?;
-                                        let name = Self::value_expr_default_name(expr);
+                                        let name = alias.clone().unwrap_or_else(|| {
+                                            Self::value_expr_default_name(expr)
+                                        });
                                         projected.insert(name, val);
                                     }
                                     _ => {}
@@ -6518,8 +6522,8 @@ impl QueryExecutor {
         // For a single `Like(col, %X%)` on an n-gram-indexed column, use the
         // candidate PK set instead of walking the whole key space (at scale a
         // scan is dominated by tombstones/stale versions). Candidate rows run
-        // the exact same per-row tail as the scan below (predicate re-check →
-        // projection → annotate → alias).
+        // the exact same per-row tail as the scan below (predicate re-check —
+// projection →annotate →alias).
         if let Some(pkeys) = self.ngram_candidates_for(engine, &scan_classes, filter)? {
             for pk in &pkeys {
                 if let Ok(Some(val_bytes)) = engine.get(pk) {
@@ -7721,7 +7725,7 @@ impl QueryExecutor {
     ) -> Result<()> {
         let right_alias = join.alias.as_deref().unwrap_or(&join.table);
         // The streamed probe rows keep the consumer's needs plus both ON keys —
-        // slimming below that would drop the probe key before the lookup.
+// slimming below that would drop the probe key before the lookup.
         let mut child_needed_owned = needed.cloned();
         if let Some(s) = child_needed_owned.as_mut() {
             s.insert(Self::col_tail(build_col));
@@ -10241,7 +10245,7 @@ impl QueryExecutor {
                 let has_expr = match columns {
                     SelectColumns::Columns(items) => items
                         .iter()
-                        .any(|item| matches!(item, SelectItem::Expression(_))),
+                        .any(|item| matches!(item, SelectItem::Expression { .. })),
                     _ => false,
                 };
 
@@ -10290,6 +10294,7 @@ impl QueryExecutor {
                         {
                             Some(crate::parser::GroupByClause {
                                 columns: group_by.clone(),
+                                fill: None,
                             })
                         } else {
                             None
@@ -10991,7 +10996,7 @@ impl QueryExecutor {
     /// Lookup uses `scan_prefix` (prefix = full key, then exact-key match)
     /// instead of `engine.get`: `get` can miss rows that `scan_prefix` still
     /// surfaces after flush/compaction (known tombstone view inconsistency —
-    /// same reason `drop_ontology` switched its existence check to scans).
+/// same reason `drop_ontology` switched its existence check to scans).
     fn pk_point_lookup_rows(&self, table: &str, pk: &str) -> Result<Vec<Map<String, Value>>> {
         let engine = self.engine.engine_for_class(table);
         let hierarchy = self.get_class_hierarchy(&engine, table);
@@ -12292,8 +12297,8 @@ impl QueryExecutor {
                 // Fetching a narrowed projection first and THEN filtering
                 // mis-evaluates missing columns: `Eq` on a stripped column is
                 // false (row silently vanishes) and `IsNull` on a stripped
-                // column is true (row wrongly admitted). Fetch projection ∪
-                // filter columns, filter, then strip back to the projection.
+                // column is true (row wrongly admitted). Fetch projection —
+// filter columns, filter, then strip back to the projection.
                 let mut fcols: Vec<String> = Vec::new();
                 if let Some(f) = filter.as_ref() {
                     Self::collect_filter_columns(f, &mut fcols);
@@ -16609,7 +16614,7 @@ impl QueryExecutor {
 
     /// Sorts rows by a column. Tries numeric comparison first, falls back to string.
     /// The column name may carry SQL identifier quotes (`"id"`) from the parser —
-    /// strip them so lookup matches the unquoted keys in the row map. Without
+/// strip them so lookup matches the unquoted keys in the row map. Without
     /// this, `get(col)` is always None and the sort is a silent no-op.
     fn sort_rows(rows: &mut Vec<Map<String, Value>>, col: &str, ascending: bool) {
         let clean = col.trim_matches('"');
@@ -16653,23 +16658,402 @@ impl QueryExecutor {
             SelectColumns::All => false,
             SelectColumns::Columns(items) => items.iter().any(|item| match item {
                 SelectItem::Aggregate(_) => true,
-                SelectItem::Expression(e) => Self::is_ts_aggregate_expr(e),
+                SelectItem::Expression { expr, .. } => Self::is_ts_aggregate_expr(expr),
                 _ => false,
             }),
         }
     }
 
-    /// A TS_* function call whose arguments reference columns is an aggregate
-    /// (collects values across rows); one with only literal args (e.g. an
-    /// array literal) stays a per-row scalar.
+    /// A TS_* / time-series derived function call whose arguments reference
+    /// columns is an aggregate (collects values across rows); one with only
+    /// literal args stays a per-row scalar.
     fn is_ts_aggregate_expr(expr: &ValueExpr) -> bool {
         match expr {
             ValueExpr::Function { name, args } => {
-                name.starts_with("TS_")
+                Self::is_ts_func_name(name)
                     && args.iter().any(|a| matches!(a, ValueExpr::Column(_)))
             }
             _ => false,
         }
+    }
+
+    /// TS_* aggregation functions and time-series derived/rolling operators
+    /// that operate across rows when given column references.
+    fn is_ts_func_name(name: &str) -> bool {
+        name.starts_with("TS_")
+            || name.starts_with("ROLLING_")
+            || matches!(
+                name,
+                "RATE" | "INCREASE" | "DERIVATIVE" | "DELTA" | "LAST" | "FIRST" | "LAST_POINT"
+            )
+    }
+
+    /// Rolling window aggregates (window over the last N points).
+    fn is_rolling_op(name: &str) -> bool {
+        matches!(
+            name,
+            "ROLLING_MEAN" | "ROLLING_SUM" | "ROLLING_MIN" | "ROLLING_MAX"
+        )
+    }
+
+    /// Derived time-series operators that need (ts, v) pairs sorted by ts.
+    fn is_derived_op(name: &str) -> bool {
+        matches!(
+            name,
+            "RATE" | "INCREASE" | "DERIVATIVE" | "DELTA" | "LAST" | "FIRST" | "LAST_POINT"
+        )
+    }
+
+    /// Collect (ts_ns, value) pairs from two columns, sorted by ts.
+    fn collect_ts_value_pairs(
+        rows: &[&Map<String, Value>],
+        ts_col: &str,
+        val_col: &str,
+    ) -> Vec<(i64, f64)> {
+        let mut pairs: Vec<(i64, f64)> = rows
+            .iter()
+            .filter_map(|row| {
+                let ts_str = Self::resolve_column_value(row, ts_col)?;
+                let val_str = Self::resolve_column_value(row, val_col)?;
+                let ts = ts_str.parse::<i64>().ok()?;
+                let v = val_str.parse::<f64>().ok()?;
+                Some((ts, v))
+            })
+            .collect();
+        pairs.sort_by_key(|(ts, _)| *ts);
+        pairs
+    }
+
+    /// Compute a derived time-series operator over sorted (ts, v) pairs.
+    /// ts is in nanoseconds; rates are per second.
+    fn compute_derived_op(name: &str, pairs: &[(i64, f64)]) -> Value {
+        if pairs.is_empty() {
+            return Value::Null;
+        }
+        let first = &pairs[0];
+        let last = &pairs[pairs.len() - 1];
+        match name {
+            "FIRST" => serde_json::json!(first.1),
+            "LAST" => serde_json::json!(last.1),
+            "LAST_POINT" => serde_json::json!({"ts": last.0, "v": last.1}),
+            "INCREASE" | "DELTA" => serde_json::json!(last.1 - first.1),
+            "RATE" => {
+                let dt_sec = (last.0 - first.0) as f64 / 1e9;
+                if dt_sec <= 0.0 {
+                    serde_json::json!(0.0)
+                } else {
+                    serde_json::json!((last.1 - first.1) / dt_sec)
+                }
+            }
+            "DERIVATIVE" => {
+                // Mean rate of change between consecutive points.
+                if pairs.len() < 2 {
+                    return serde_json::json!(0.0);
+                }
+                let mut sum = 0.0;
+                let mut n = 0usize;
+                for w in pairs.windows(2) {
+                    let dt = (w[1].0 - w[0].0) as f64 / 1e9;
+                    if dt > 0.0 {
+                        sum += (w[1].1 - w[0].1) / dt;
+                        n += 1;
+                    }
+                }
+                if n == 0 {
+                    serde_json::json!(0.0)
+                } else {
+                    serde_json::json!(sum / n as f64)
+                }
+            }
+            _ => Value::Null,
+        }
+    }
+
+    /// Convert a JSON array to (ns, v) pairs: plain numbers are unit-spaced
+    /// samples; `[ts, v]` arrays and `{ts, v}` objects carry explicit
+    /// timestamps. Result is sorted by ts.
+    fn array_to_ts_pairs(items: &[Value]) -> Vec<(i64, f64)> {
+        let mut pairs: Vec<(i64, f64)> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            match item {
+                Value::Number(n) => {
+                    if let Some(v) = n.as_f64() {
+                        pairs.push((i as i64 * 1_000_000_000, v));
+                    }
+                }
+                Value::Array(p) if p.len() >= 2 => {
+                    let ts = p[0].as_i64().or_else(|| p[0].as_f64().map(|f| f as i64));
+                    let v = p[1].as_f64();
+                    if let (Some(ts), Some(v)) = (ts, v) {
+                        pairs.push((ts, v));
+                    }
+                }
+                Value::Object(o) => {
+                    let ts = o.get("ts").and_then(|t| t.as_i64());
+                    let v = o.get("v").and_then(|t| t.as_f64());
+                    if let (Some(ts), Some(v)) = (ts, v) {
+                        pairs.push((ts, v));
+                    }
+                }
+                _ => {}
+            }
+        }
+        pairs.sort_by_key(|(ts, _)| *ts);
+        pairs
+    }
+
+    /// Rolling window aggregate over the last `n` points (inclusive).
+    fn compute_rolling_op(name: &str, pairs: &[(i64, f64)], n: usize) -> Value {
+        if pairs.is_empty() {
+            return Value::Null;
+        }
+        let mut out = Vec::with_capacity(pairs.len());
+        for i in 0..pairs.len() {
+            let start = i.saturating_sub(n - 1);
+            let window = &pairs[start..=i];
+            let v = match name {
+                "ROLLING_MEAN" => {
+                    window.iter().map(|p| p.1).sum::<f64>() / window.len() as f64
+                }
+                "ROLLING_SUM" => window.iter().map(|p| p.1).sum::<f64>(),
+                "ROLLING_MIN" => window.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
+                "ROLLING_MAX" => window
+                    .iter()
+                    .map(|p| p.1)
+                    .fold(f64::NEG_INFINITY, f64::max),
+                _ => f64::NAN,
+            };
+            out.push(serde_json::json!(v));
+        }
+        Value::Array(out)
+    }
+
+    /// Heuristic: find a timestamp-like column in the rows (named ts/time/
+    /// timestamp or *_ts/_time/_timestamp), excluding `exclude`.
+    fn find_ts_column(rows: &[&Map<String, Value>], exclude: &str) -> Option<String> {
+        let first = rows.first()?;
+        let clean_exclude = exclude.trim_matches('"');
+        let mut candidates: Vec<(u8, String)> = Vec::new();
+        for key in first.keys() {
+            if key.trim_matches('"').eq_ignore_ascii_case(clean_exclude) {
+                continue;
+            }
+            let kl = key.to_ascii_lowercase();
+            let rank = if kl == "ts" {
+                0u8
+            } else if kl == "time" || kl == "timestamp" {
+                1
+            } else if kl.ends_with("_ts")
+                || kl.ends_with("_time")
+                || kl.ends_with("_timestamp")
+            {
+                2
+            } else {
+                continue;
+            };
+            candidates.push((rank, key.clone()));
+        }
+        candidates.sort_by_key(|(r, k)| (*r, k.clone()));
+        candidates.into_iter().next().map(|(_, k)| k)
+    }
+
+    /// Build (ns, v) pairs assuming 1-second spacing between samples in row order.
+    fn unit_spaced_pairs(rows: &[&Map<String, Value>], col: &str) -> Vec<(i64, f64)> {
+        rows.iter()
+            .filter_map(|row| Self::resolve_column_value(row, col))
+            .filter_map(|s| s.parse::<f64>().ok())
+            .enumerate()
+            .map(|(i, v)| (i as i64 * 1_000_000_000, v))
+            .collect()
+    }
+
+    /// Map expression select-item aliases (lowercased) to their expressions.
+    fn select_alias_map(
+        columns: &SelectColumns,
+    ) -> std::collections::HashMap<String, &ValueExpr> {
+        let mut map = std::collections::HashMap::new();
+        if let SelectColumns::Columns(items) = columns {
+            for item in items {
+                if let SelectItem::Expression {
+                    expr,
+                    alias: Some(a),
+                } = item
+                {
+                    map.insert(a.trim_matches('"').to_ascii_lowercase(), expr);
+                }
+            }
+        }
+        map
+    }
+
+    /// Resolve a GROUP BY reference: 1-based select position (`GROUP BY 1`),
+    /// select-item alias, or raw column.
+    fn resolve_group_key_value(
+        &self,
+        engine: &LsmEngine,
+        row: &Map<String, Value>,
+        col: &str,
+        alias_map: &std::collections::HashMap<String, &ValueExpr>,
+        items: Option<&Vec<SelectItem>>,
+    ) -> Result<Option<Value>> {
+        let clean = col.trim_matches('"');
+        // Positional reference: GROUP BY 1
+        if let Ok(idx) = clean.parse::<usize>() {
+            if idx >= 1 {
+                if let Some(items) = items {
+                    if let Some(item) = items.get(idx - 1) {
+                        return Ok(Some(match item {
+                            SelectItem::Expression { expr, .. } => {
+                                self.evaluate_value_expr(expr, row, engine)?
+                            }
+                            SelectItem::Column(c) => {
+                                let (real, _) = match c.find(" as ") {
+                                    Some(p) => (&c[..p], Some(c[p + 4..].trim())),
+                                    None => (c.as_str(), None),
+                                };
+                                let real = real.trim_matches('"');
+                                Self::resolve_column_value(row, real)
+                                    .map(Value::String)
+                                    .unwrap_or(Value::Null)
+                            }
+                            _ => Value::Null,
+                        }));
+                    }
+                }
+            }
+        }
+        if let Some(expr) = alias_map.get(&clean.to_ascii_lowercase()) {
+            return Ok(Some(self.evaluate_value_expr(expr, row, engine)?));
+        }
+        Ok(Self::resolve_column_value(row, col).map(Value::String))
+    }
+
+    /// Width of the bucketing grid in ns, derived from a TIME_BUCKET /
+    /// DOWNSAMPLE / DATE_BIN expression in the SELECT list.
+    fn bucket_width_ns(columns: &SelectColumns) -> Option<i64> {
+        let items = match columns {
+            SelectColumns::Columns(items) => items,
+            _ => return None,
+        };
+        for item in items {
+            let expr = match item {
+                SelectItem::Expression { expr, .. } => expr,
+                _ => continue,
+            };
+            if let ValueExpr::Function { name, args } = expr {
+                if matches!(name.as_str(), "TIME_BUCKET" | "DOWNSAMPLE" | "DATE_BIN") {
+                    if let Some(ValueExpr::Literal(l)) = args.first() {
+                        let w = match l {
+                            crate::parser::LiteralValue::String(s) => {
+                                onto_core::time_series::Duration::parse(s).map(|d| d.0)
+                            }
+                            crate::parser::LiteralValue::Int(n) => Some(*n),
+                            _ => None,
+                        };
+                        if let Some(w) = w {
+                            if w > 0 {
+                                return Some(w);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Fill missing GROUP BY buckets on the bucketing grid (SQL FILL clause).
+    /// Only numeric bucket keys are filled; without a resolvable grid width
+    /// the rows are returned unchanged.
+    fn apply_group_fill(
+        &self,
+        rows: &mut Vec<Map<String, Value>>,
+        columns: &SelectColumns,
+        bucket_col: &str,
+        strategy: crate::parser::FillStrategy,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let Some(width) = Self::bucket_width_ns(columns) else {
+            return;
+        };
+
+        let mut keyed: Vec<(i64, Map<String, Value>)> = Vec::new();
+        for row in rows.iter() {
+            let key = row.get(bucket_col).and_then(|v| match v {
+                Value::Number(n) => n.as_i64(),
+                Value::String(s) => s.parse::<i64>().ok(),
+                _ => None,
+            });
+            if let Some(k) = key {
+                keyed.push((k, row.clone()));
+            }
+        }
+        if keyed.len() < 2 {
+            return;
+        }
+        keyed.sort_by_key(|(k, _)| *k);
+        let lo = keyed[0].0;
+        let hi = keyed[keyed.len() - 1].0;
+        if hi <= lo {
+            return;
+        }
+
+        let mut measure_cols: Vec<String> = keyed[0]
+            .1
+            .keys()
+            .cloned()
+            .filter(|k| k.as_str() != bucket_col)
+            .collect();
+        measure_cols.sort();
+
+        let mut filled: Vec<Map<String, Value>> = Vec::new();
+        let mut prev: Option<(i64, Map<String, Value>)> = None;
+        let mut present_idx = 0usize;
+        let mut t = lo;
+        while t <= hi {
+            if present_idx < keyed.len() && keyed[present_idx].0 == t {
+                let row = keyed[present_idx].1.clone();
+                present_idx += 1;
+                prev = Some((t, row.clone()));
+                filled.push(row);
+            } else {
+                let mut row = Map::new();
+                row.insert(bucket_col.to_string(), Value::Number(t.into()));
+                for c in &measure_cols {
+                    let val = match strategy {
+                        crate::parser::FillStrategy::Null => Value::Null,
+                        crate::parser::FillStrategy::Constant(v) => serde_json::json!(v),
+                        crate::parser::FillStrategy::Previous => prev
+                            .as_ref()
+                            .and_then(|(_, r)| r.get(c).cloned())
+                            .unwrap_or(Value::Null),
+                        crate::parser::FillStrategy::Linear => {
+                            let prev_ref = prev.as_ref();
+                            let prev_val =
+                                prev_ref.and_then(|(_, r)| r.get(c)).and_then(|v| v.as_f64());
+                            let prev_key = prev_ref.map(|(k, _)| *k);
+                            let next = keyed[present_idx..].iter().find(|(k, _)| *k > t);
+                            let next_val =
+                                next.and_then(|(_, r)| r.get(c)).and_then(|v| v.as_f64());
+                            let next_key = next.map(|(k, _)| *k);
+                            match (prev_key, prev_val, next_key, next_val) {
+                                (Some(pk), Some(pv), Some(nk), Some(nv)) if nk > pk => {
+                                    let frac = (t - pk) as f64 / (nk - pk) as f64;
+                                    serde_json::json!(pv + (nv - pv) * frac)
+                                }
+                                _ => Value::Null,
+                            }
+                        }
+                    };
+                    row.insert(c.clone(), val);
+                }
+                filled.push(row);
+            }
+            t += width;
+        }
+        *rows = filled;
     }
 
     /// Collect one column's values from a group of rows into a JSON array.
@@ -16739,24 +17123,32 @@ impl QueryExecutor {
         order_by: &[crate::parser::OrderBy],
         limit: Option<usize>,
     ) -> Result<QueryResult> {
+        // Map select-item aliases to expressions so GROUP BY can reference
+        // them (`GROUP BY b` where `b` aliases an expression).
+        let alias_map = Self::select_alias_map(columns);
+        let items_vec: Option<&Vec<SelectItem>> = match columns {
+            SelectColumns::Columns(items) => Some(items),
+            _ => None,
+        };
+
         // Group rows by GROUP BY columns (or single group if no GROUP BY)
         // Optimized: use value_to_group_key directly instead of resolve_column_value
         let groups: Vec<(String, Vec<&Map<String, Value>>)> = if let Some(gb) = group_by {
             let mut group_map: std::collections::BTreeMap<String, Vec<&Map<String, Value>>> =
                 std::collections::BTreeMap::new();
             for row in rows {
-                let key = gb
-                    .columns
-                    .iter()
-                    .map(|col| {
-                        Self::value_to_group_key(
-                            Self::resolve_column_value(row, col)
-                                .map(|s| Value::String(s))
-                                .as_ref(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\x00");
+                let mut key_parts: Vec<String> = Vec::new();
+                for col in &gb.columns {
+                    let v = self.resolve_group_key_value(
+                        engine,
+                        row,
+                        col,
+                        &alias_map,
+                        items_vec,
+                    )?;
+                    key_parts.push(Self::value_to_group_key(v.as_ref()));
+                }
+                let key = key_parts.join("\x00");
                 group_map.entry(key).or_default().push(row);
             }
             group_map.into_iter().collect()
@@ -16779,8 +17171,14 @@ impl QueryExecutor {
             // Add GROUP BY columns to result
             if let Some(gb) = group_by {
                 for col in &gb.columns {
-                    if let Some(val) = Self::resolve_column_value(group_rows[0], col) {
-                        result_row.insert(col.trim_matches('"').to_string(), Value::String(val));
+                    if let Some(v) = self.resolve_group_key_value(
+                        engine,
+                        group_rows[0],
+                        col,
+                        &alias_map,
+                        items_vec,
+                    )? {
+                        result_row.insert(col.trim_matches('"').to_string(), v);
                     }
                 }
             }
@@ -16819,12 +17217,15 @@ impl QueryExecutor {
                             // Window functions are handled separately after aggregation
                             // Skip for now in GROUP BY context
                         }
-                        SelectItem::Expression(expr) => {
-                            // TS_* functions with column args are aggregates:
-                            // collect values across group rows and delegate
-                            // to the scalar implementation.
+                        SelectItem::Expression { expr, alias } => {
+                            let out_name = alias.clone().unwrap_or_else(|| {
+                                Self::value_expr_default_name(expr)
+                            });
+                            // Time-series aggregates (TS_* + derived/rolling
+                            // operators) with column args: collect values
+                            // across group rows.
                             if let ValueExpr::Function { name, args } = expr {
-                                if name.starts_with("TS_")
+                                if Self::is_ts_func_name(name)
                                     && args
                                         .iter()
                                         .any(|a| matches!(a, ValueExpr::Column(_)))
@@ -16845,6 +17246,55 @@ impl QueryExecutor {
                                             _ => None,
                                         })
                                         .collect();
+
+                                    // Derived operators and rolling
+                                    // aggregates need (ts, v) pairs.
+                                    if Self::is_derived_op(name)
+                                        || Self::is_rolling_op(name)
+                                    {
+                                        let pairs = if col_names.len() >= 2 {
+                                            Self::collect_ts_value_pairs(
+                                                group_rows,
+                                                col_names[0],
+                                                col_names[1],
+                                            )
+                                        } else {
+                                            // Single column: pair with the
+                                            // row's timestamp column when one
+                                            // is present (ts/time/timestamp
+                                            // heuristic), else unit-spaced.
+                                            match Self::find_ts_column(
+                                                group_rows,
+                                                col_names[0],
+                                            ) {
+                                                Some(ts_col) => {
+                                                    Self::collect_ts_value_pairs(
+                                                        group_rows,
+                                                        &ts_col,
+                                                        col_names[0],
+                                                    )
+                                                }
+                                                None => Self::unit_spaced_pairs(
+                                                    group_rows,
+                                                    col_names[0],
+                                                ),
+                                            }
+                                        };
+                                        let val = if Self::is_rolling_op(name) {
+                                            let n = lit_vals
+                                                .last()
+                                                .and_then(|v| v.as_i64())
+                                                .unwrap_or(2)
+                                                .max(1)
+                                                as usize;
+                                            Self::compute_rolling_op(name, &pairs, n)
+                                        } else {
+                                            Self::compute_derived_op(name, &pairs)
+                                        };
+                                        result_row.insert(out_name, val);
+                                        continue;
+                                    }
+
                                     let mut call_args: Vec<Value> = Vec::new();
                                     if name == "TS_DTW" {
                                         // TS_DTW(a_col, b_col): two sequences.
@@ -16876,13 +17326,17 @@ impl QueryExecutor {
                                         &call_args,
                                     )
                                     .unwrap_or(Value::Null);
-                                    let out_name =
-                                        Self::value_expr_default_name(expr);
                                     result_row.insert(out_name, val);
                                     continue;
                                 }
                             }
-                            // Non-TS expressions are evaluated during projection
+                            // Non-TS expressions (e.g. TIME_BUCKET) are
+                            // constant within a group —evaluate once on the
+                            // first row so GROUP BY aliases project out.
+                            let val = self
+                                .evaluate_value_expr(expr, group_rows[0], engine)
+                                .unwrap_or(Value::Null);
+                            result_row.insert(out_name, val);
                         }
                     }
                 }
@@ -16891,6 +17345,16 @@ impl QueryExecutor {
             // Apply HAVING filter
             if self.matches_filter(engine, &result_row, having) {
                 result_rows.push(result_row);
+            }
+        }
+
+        // Phase 3 FILL: materialize empty GROUP BY buckets on the time grid.
+        if let Some(gb) = group_by {
+            if let Some(strategy) = gb.fill {
+                if !gb.columns.is_empty() {
+                    let bucket_col = gb.columns[0].trim_matches('"').to_string();
+                    self.apply_group_fill(&mut result_rows, columns, &bucket_col, strategy);
+                }
             }
         }
 
@@ -17420,6 +17884,11 @@ impl QueryExecutor {
                 .alias
                 .clone()
                 .unwrap_or_else(|| format!("{:?}()", window.func).to_lowercase());
+            // Idempotent: the WindowFunction plan node may have already
+            // computed this column on the full (pre-projection) rows.
+            if !rows.is_empty() && rows.iter().all(|r| r.contains_key(&alias)) {
+                continue;
+            }
 
             // Partition the rows
             let partitions = Self::partition_rows(rows, &window.over.partition_by);
@@ -17493,11 +17962,36 @@ impl QueryExecutor {
         func: &WindowFunc,
         arg: Option<&str>,
         partition: &[(usize, Map<String, Value>)],
-        _frame: &Option<crate::parser::WindowFrame>,
+        frame: &Option<crate::parser::WindowFrame>,
         order_by: &[crate::parser::WindowOrderBy],
     ) -> Vec<Value> {
+        use crate::parser::WindowFrameBound;
+
         let n = partition.len();
         let mut values: Vec<Value> = Vec::with_capacity(n);
+
+        // Numeric order keys, used by time-based (RANGE) frames.
+        let order_keys: Option<Vec<f64>> = if !order_by.is_empty() {
+            let col = &order_by[0].column;
+            partition
+                .iter()
+                .map(|(_, row)| {
+                    Self::resolve_column_value(row, col).and_then(|s| s.parse::<f64>().ok())
+                })
+                .collect()
+        } else {
+            None
+        };
+
+        // True when the frame is not the default UNBOUNDED PRECEDING..CURRENT
+        // ROW —explicit frames must bound the aggregate.
+        let frame_explicit = match frame {
+            Some(f) => !matches!(
+                (&f.start, &f.end),
+                (WindowFrameBound::UnboundedPreceding, None | Some(WindowFrameBound::CurrentRow))
+            ),
+            None => false,
+        };
 
         for idx in 0..n {
             let val = match func {
@@ -17584,15 +18078,151 @@ impl QueryExecutor {
                         .map(Value::String)
                         .unwrap_or(Value::Null)
                 }
-                WindowFunc::Sum => Self::compute_running_sum(arg.unwrap_or(""), partition, idx),
-                WindowFunc::Avg => Self::compute_running_avg(arg.unwrap_or(""), partition, idx),
-                WindowFunc::Min => Self::compute_running_min(arg.unwrap_or(""), partition, idx),
-                WindowFunc::Max => Self::compute_running_max(arg.unwrap_or(""), partition, idx),
-                WindowFunc::Count => Value::Number(serde_json::Number::from(idx + 1)),
+                WindowFunc::Sum | WindowFunc::Avg | WindowFunc::Min | WindowFunc::Max => {
+                    if frame_explicit {
+                        let idxs = Self::frame_indices(frame, order_keys.as_deref(), n, idx);
+                        Self::aggregate_frame_values(func, arg, partition, &idxs)
+                    } else {
+                        match func {
+                            WindowFunc::Sum => {
+                                Self::compute_running_sum(arg.unwrap_or(""), partition, idx)
+                            }
+                            WindowFunc::Avg => {
+                                Self::compute_running_avg(arg.unwrap_or(""), partition, idx)
+                            }
+                            WindowFunc::Min => {
+                                Self::compute_running_min(arg.unwrap_or(""), partition, idx)
+                            }
+                            WindowFunc::Max => {
+                                Self::compute_running_max(arg.unwrap_or(""), partition, idx)
+                            }
+                            _ => Value::Null,
+                        }
+                    }
+                }
+                WindowFunc::Count => {
+                    if frame_explicit {
+                        let idxs = Self::frame_indices(frame, order_keys.as_deref(), n, idx);
+                        Value::Number(serde_json::Number::from(idxs.len() as u64))
+                    } else {
+                        Value::Number(serde_json::Number::from(idx + 1))
+                    }
+                }
             };
             values.push(val);
         }
         values
+    }
+
+    /// Partition indices falling inside the window frame for the current row.
+    fn frame_indices(
+        frame: &Option<crate::parser::WindowFrame>,
+        order_keys: Option<&[f64]>,
+        n: usize,
+        idx: usize,
+    ) -> Vec<usize> {
+        use crate::parser::WindowFrameBound;
+        let Some(f) = frame else {
+            return (0..=idx).collect();
+        };
+        match (&f.start, &f.end) {
+            // INTERVAL '...' PRECEDING [AND CURRENT ROW] —time range.
+            (WindowFrameBound::PrecedingInterval(ns), None | Some(WindowFrameBound::CurrentRow)) => {
+                if let Some(keys) = order_keys {
+                    let hi = keys[idx];
+                    let lo = hi - *ns as f64;
+                    (0..n).filter(|&i| keys[i] >= lo && keys[i] <= hi).collect()
+                } else {
+                    (0..=idx).collect()
+                }
+            }
+            (WindowFrameBound::FollowingInterval(ns), None | Some(WindowFrameBound::CurrentRow)) => {
+                if let Some(keys) = order_keys {
+                    let lo = keys[idx];
+                    let hi = lo + *ns as f64;
+                    (0..n).filter(|&i| keys[i] >= lo && keys[i] <= hi).collect()
+                } else {
+                    (idx..n).collect()
+                }
+            }
+            // N PRECEDING [AND ...] —row-count range.
+            (WindowFrameBound::Preceding(k), end) => {
+                let lo = idx.saturating_sub(*k as usize);
+                let hi = match end {
+                    Some(WindowFrameBound::Following(m)) => (idx + *m as usize).min(n - 1),
+                    Some(WindowFrameBound::UnboundedFollowing) => n - 1,
+                    _ => idx,
+                };
+                (lo..=hi).collect()
+            }
+            (WindowFrameBound::UnboundedPreceding, end) => {
+                let hi = match end {
+                    Some(WindowFrameBound::Following(m)) => (idx + *m as usize).min(n - 1),
+                    Some(WindowFrameBound::FollowingInterval(_)) => n - 1,
+                    Some(WindowFrameBound::UnboundedFollowing) | None => n - 1,
+                    _ => idx,
+                };
+                (0..=hi).collect()
+            }
+            (WindowFrameBound::CurrentRow, end) => {
+                let hi = match end {
+                    Some(WindowFrameBound::Following(m)) => (idx + *m as usize).min(n - 1),
+                    Some(WindowFrameBound::UnboundedFollowing) => n - 1,
+                    _ => idx,
+                };
+                (idx..=hi).collect()
+            }
+            _ => (0..=idx).collect(),
+        }
+    }
+
+    /// Aggregate the argument column over the frame's rows.
+    fn aggregate_frame_values(
+        func: &WindowFunc,
+        arg: Option<&str>,
+        partition: &[(usize, Map<String, Value>)],
+        indices: &[usize],
+    ) -> Value {
+        let col = arg.unwrap_or("");
+        let vals: Vec<f64> = indices
+            .iter()
+            .filter_map(|&i| Self::resolve_column_value(&partition[i].1, col))
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        let num = |v: f64| -> Value {
+            if v.fract() == 0.0 && v.abs() < 9.0e15 {
+                Value::Number(serde_json::Number::from(v as i64))
+            } else {
+                serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null)
+            }
+        };
+        match func {
+            WindowFunc::Sum => num(vals.iter().sum()),
+            WindowFunc::Avg => {
+                if vals.is_empty() {
+                    Value::Null
+                } else {
+                    num(vals.iter().sum::<f64>() / vals.len() as f64)
+                }
+            }
+            WindowFunc::Min => {
+                if vals.is_empty() {
+                    Value::Null
+                } else {
+                    num(vals.iter().cloned().fold(f64::INFINITY, f64::min))
+                }
+            }
+            WindowFunc::Max => {
+                if vals.is_empty() {
+                    Value::Null
+                } else {
+                    num(vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max))
+                }
+            }
+            _ => Value::Null,
+        }
     }
 
     /// Computes running sum up to and including the current row.
@@ -19797,7 +20427,7 @@ impl QueryExecutor {
                     Ok(Value::Null)
                 }
             }
-            "TIME_BUCKET" => {
+            "TIME_BUCKET" | "DOWNSAMPLE" => {
                 // ---- TIME_BUCKET(width, ts) -> start of the width-sized
                 //      bucket containing ts. width is '1 minute' / '5s' or
                 //      an integer number of nanoseconds. Origin is Unix epoch.
@@ -20354,6 +20984,33 @@ impl QueryExecutor {
                     Ok(Value::Null)
                 }
             }
+            "RATE" | "INCREASE" | "DERIVATIVE" | "DELTA" | "LAST" | "FIRST" | "LAST_POINT" => {
+                // Array form: plain numbers are unit-spaced samples; [ts, v]
+                // pairs (or {ts, v} objects) carry explicit timestamps.
+                match args.first() {
+                    Some(Value::Array(items)) => {
+                        let pairs = Self::array_to_ts_pairs(items);
+                        let uname = name.to_uppercase();
+                        Ok(Self::compute_derived_op(&uname, &pairs))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+            "ROLLING_MEAN" | "ROLLING_SUM" | "ROLLING_MIN" | "ROLLING_MAX" => {
+                match args.first() {
+                    Some(Value::Array(items)) => {
+                        let pairs = Self::array_to_ts_pairs(items);
+                        let n = args
+                            .get(1)
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(2)
+                            .max(1) as usize;
+                        let uname = name.to_uppercase();
+                        Ok(Self::compute_rolling_op(&uname, &pairs, n))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
             _ => Err(CoreError::InvalidArgument(format!(
                 "unknown function: {}",
                 name
@@ -20450,10 +21107,18 @@ impl QueryExecutor {
                         SelectItem::Aggregate(_) => {
                             // Aggregates are handled by execute_aggregation
                         }
-                        SelectItem::WindowFunction(_) => {
-                            // Window functions are handled separately
+                        SelectItem::WindowFunction(w) => {
+                            // Window values were computed by the WindowFunction
+                            // plan node on the full rows — carry them through.
+                            let name = w
+                                .alias
+                                .clone()
+                                .unwrap_or_else(|| format!("{:?}()", w.func).to_lowercase());
+                            if let Some(val) = doc.get(&name) {
+                                result.insert(name, val.clone());
+                            }
                         }
-                        SelectItem::Expression(_expr) => {
+                        SelectItem::Expression { .. } => {
                             // Evaluate the expression against the current row
                             // We need engine access, but project_columns doesn't have it
                             // This is handled in the Projection plan node before calling project_columns
@@ -20473,7 +21138,7 @@ impl QueryExecutor {
     /// Validates serialized rows against the class schema before a bulk write
     /// (COPY/IMPORT). The class's ontology is resolved once and applied to
     /// every row; a violation fails the whole batch with its row number —
-    /// matching INSERT/UPDATE strictness, so bad source data is fixed instead
+/// matching INSERT/UPDATE strictness, so bad source data is fixed instead
     /// of silently dropped.
     fn validate_rows(
         &self,
@@ -21230,7 +21895,7 @@ impl QueryExecutor {
     ///
     /// Unlike [`Self::eval_exists`], this demands *evidence of ordering*, so a
     /// row that cannot be placed in time (no usable `ts`) is not a witness —
-    /// and the absence of any witness rejects. Otherwise a row written without
+/// and the absence of any witness rejects. Otherwise a row written without
     /// `ts` would silently disable every `BEFORE` guard pointing at it.
     ///
     /// `ts` is the fixed ordering key (the ExecOnt convention that
@@ -22062,11 +22727,12 @@ fn coerce_timestamp(v: &Value) -> Option<onto_core::time_series::Timestamp> {
                     // ≥ 1e15 → nanoseconds
                     Some(Timestamp::from_nanos(i))
                 } else if abs < 1_000_000_000_000 {
-                    // < 1e12 → seconds
-                    Some(Timestamp::from_secs(i))
+                    // < 1e12 → seconds (checked: a large seconds value would
+                    // overflow the ns conversion — treat as unusable).
+                    i.checked_mul(1_000_000_000).map(Timestamp::from_nanos)
                 } else {
                     // 1e12 ..= 1e15 → milliseconds
-                    Some(Timestamp::from_millis(i))
+                    i.checked_mul(1_000_000).map(Timestamp::from_nanos)
                 }
             } else {
                 n.as_f64().map(|f| Timestamp::from_nanos(f as i64))
@@ -22966,7 +23632,7 @@ mod tests {
     /// parent class covers its whole subclass line through the PEP, `ONLY`
     /// stops the expansion, and an explicit `REVOKE` carves the subtree out
     /// of the inherited allow set. Acceptance anchor: 继承闭包与推理物化一致 —
-    /// the closure the PDP uses is the ontology's own `get_all_subclasses`
+/// the closure the PDP uses is the ontology's own `get_all_subclasses`
     /// view, refreshed on every ontology change.
     #[test]
     fn policy_is_a_inheritance_and_carve_out() {
@@ -23080,7 +23746,7 @@ mod tests {
 
     /// M2 T4.3 derived-read amplification (design §7.3 A/B/C). Reading a
     /// derived fact requires clearance for its premises under A (default) —
-    /// a dark premise must not amplify through inference. B reads on the
+/// a dark premise must not amplify through inference. B reads on the
     /// conclusion class alone; C is the per-rule `GRANT INFER ON RULE`
     /// exemption that walks B for that one rule. Bulk outputs filter denied
     /// facts (per output object) and audit the denial; explain chains keep
@@ -23270,7 +23936,7 @@ mod tests {
         );
 
         // Calling the infer surface at all needs the INFER capability —
-        // a plain reader gets a hard deny at the statement gate.
+// a plain reader gets a hard deny at the statement gate.
         run("CREATE ROLE reader").unwrap();
         run("CREATE USER bob WITH PASSWORD 'pw'").unwrap();
         run("GRANT ROLE reader TO bob").unwrap();
@@ -25688,7 +26354,7 @@ mod tests {
     }
 
     /// Without an index on the filter column, SeqScan is the only option —
-    /// assert we still produce a coherent plan (and don't pretend to use one).
+/// assert we still produce a coherent plan (and don't pretend to use one).
     #[test]
     fn test_explain_update_without_index_falls_back_to_seq_scan() {
         let (executor, _dir) = setup();
@@ -25963,7 +26629,7 @@ mod tests {
         }
 
         // ORDER BY on the indexed column (the streaming ordered path) —
-        // this is the exact shape that dropped smiles in production.
+// this is the exact shape that dropped smiles in production.
         let ast = QueryParser::parse(
             "SELECT name, price FROM Product WHERE name > 'A' AND price > 800 ORDER BY name",
         )
@@ -30286,6 +30952,438 @@ mod tests {
         assert_eq!(rows.len(), 1);
         // Identical sequences → DTW distance 0.
         assert_eq!(rows[0]["ts_dtw"].as_f64(), Some(0.0), "got {rows:?}");
+    }
+
+    // ---- Phase 3: derived operators, fill, windows ------------------------
+
+    /// Helper: create Sensor table with (ts, v) and dev columns.
+    fn setup_sensor(executor: &QueryExecutor) {
+        let ast = QueryParser::parse(
+            "CREATE ONTOLOGY tsdb (CLASS Sensor, PROPERTY ts DOMAIN Sensor RANGE TIMESTAMP, PROPERTY v DOMAIN Sensor RANGE FLOAT64, PROPERTY dev DOMAIN Sensor RANGE STRING)",
+        ).unwrap();
+        executor.execute(&ast).unwrap();
+    }
+
+    /// Helper: insert (ts_ns, v, dev) rows and flush.
+    fn insert_sensor(executor: &QueryExecutor, rows: &[(i64, f64, &str)]) {
+        for (ts, v, dev) in rows {
+            let ast = QueryAst::Insert {
+                class: "Sensor".to_string(),
+                columns: vec!["ts".to_string(), "v".to_string(), "dev".to_string()],
+                values: vec![
+                    LiteralValue::Int(*ts),
+                    LiteralValue::Float(*v),
+                    LiteralValue::String(dev.to_string()),
+                ],
+            };
+            executor.execute(&ast).unwrap();
+        }
+        executor.engine().flush_all().unwrap();
+    }
+
+    /// Helper: run SQL and return rows.
+    fn run_sql(executor: &QueryExecutor, sql: &str) -> Vec<serde_json::Map<String, serde_json::Value>> {
+        let ast = QueryParser::parse(sql).unwrap();
+        match executor.execute(&ast).unwrap() {
+            QueryResult::Rows(rows) => rows,
+            other => panic!("expected Rows for {sql}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_derived_ops_rate_increase() {
+        let (executor, _dir) = setup();
+        setup_sensor(&executor);
+        // 10s span, v goes 0→00 →rate = 10/s, increase = 100.
+        insert_sensor(&executor, &[
+            (1_000_000_000, 0.0, "a"),
+            (6_000_000_000, 50.0, "a"),
+            (11_000_000_000, 100.0, "a"),
+        ]);
+
+        let rows = run_sql(&executor, "SELECT RATE(ts, v) FROM Sensor");
+        assert_eq!(rows.len(), 1);
+        let rate = rows[0]["rate"].as_f64().expect("rate must be f64");
+        assert!((rate - 10.0).abs() < 1e-9, "rate={rate}");
+
+        let rows = run_sql(&executor, "SELECT INCREASE(ts, v) FROM Sensor");
+        let inc = rows[0]["increase"].as_f64().expect("increase must be f64");
+        assert!((inc - 100.0).abs() < 1e-9, "increase={inc}");
+
+        let rows = run_sql(&executor, "SELECT DELTA(ts, v) FROM Sensor");
+        let delta = rows[0]["delta"].as_f64().expect("delta must be f64");
+        assert!((delta - 100.0).abs() < 1e-9, "delta={delta}");
+    }
+
+    #[test]
+    fn test_derived_ops_derivative() {
+        let (executor, _dir) = setup();
+        setup_sensor(&executor);
+        // Consecutive rates: (10-0)/5=2, (20-10)/5=2 →derivative = 2.
+        insert_sensor(&executor, &[
+            (1_000_000_000, 0.0, "a"),
+            (6_000_000_000, 10.0, "a"),
+            (11_000_000_000, 20.0, "a"),
+        ]);
+
+        let rows = run_sql(&executor, "SELECT DERIVATIVE(ts, v) FROM Sensor");
+        let d = rows[0]["derivative"].as_f64().expect("derivative must be f64");
+        assert!((d - 2.0).abs() < 1e-9, "derivative={d}");
+    }
+
+    #[test]
+    fn test_derived_ops_first_last() {
+        let (executor, _dir) = setup();
+        setup_sensor(&executor);
+        // Out-of-order insert —first/last must respect ts order.
+        insert_sensor(&executor, &[
+            (3_000_000_000, 30.0, "a"),
+            (1_000_000_000, 10.0, "a"),
+            (2_000_000_000, 20.0, "a"),
+        ]);
+
+        let rows = run_sql(&executor, "SELECT FIRST(ts, v) FROM Sensor");
+        assert_eq!(rows[0]["first"].as_f64(), Some(10.0), "got {rows:?}");
+
+        let rows = run_sql(&executor, "SELECT LAST(ts, v) FROM Sensor");
+        assert_eq!(rows[0]["last"].as_f64(), Some(30.0), "got {rows:?}");
+
+        let rows = run_sql(&executor, "SELECT LAST_POINT(ts, v) FROM Sensor");
+        let lp = &rows[0]["last_point"];
+        assert_eq!(lp["ts"].as_i64(), Some(3_000_000_000));
+        assert_eq!(lp["v"].as_f64(), Some(30.0));
+    }
+
+    #[test]
+    fn test_derived_ops_with_group_by() {
+        let (executor, _dir) = setup();
+        setup_sensor(&executor);
+        insert_sensor(&executor, &[
+            (1_000_000_000, 0.0, "a"),
+            (6_000_000_000, 10.0, "a"),
+            (1_000_000_000, 100.0, "b"),
+            (11_000_000_000, 200.0, "b"),
+        ]);
+
+        let rows = run_sql(&executor, "SELECT dev, RATE(ts, v) FROM Sensor GROUP BY dev");
+        assert_eq!(rows.len(), 2, "got {rows:?}");
+        // dev=a: rate = 10/5 = 2/s; dev=b: rate = 100/10 = 10/s.
+        let rates: Vec<f64> = rows.iter().filter_map(|r| r["rate"].as_f64()).collect();
+        assert!(rates.iter().any(|r| (r - 2.0).abs() < 1e-9), "rates={rates:?}");
+        assert!(rates.iter().any(|r| (r - 10.0).abs() < 1e-9), "rates={rates:?}");
+    }
+
+    #[test]
+    fn test_hopping_window_library() {
+        use onto_core::time_series::{
+            Aggregation, DataPoint, Duration, TimeSeries, Timestamp,
+        };
+        let mut ts = TimeSeries::new("test");
+        for i in 0..6 {
+            ts.push(DataPoint::new(Timestamp::from_secs(i * 10), i as f64));
+        }
+        // size=20s hop=10s →windows [0,20),[10,30),[20,40),[30,50),[40,60),[50,70)
+        let result = onto_core::time_series::hopping_window(
+            &ts,
+            Duration::from_secs(20),
+            Duration::from_secs(10),
+            Aggregation::Mean,
+        );
+        assert_eq!(result.len(), 6, "got {:?}", result.points);
+    }
+
+    #[test]
+    fn test_session_window_library() {
+        use onto_core::time_series::{
+            Aggregation, DataPoint, Duration, TimeSeries, Timestamp,
+        };
+        let mut ts = TimeSeries::new("test");
+        // Session 1: points at 0, 5, 10s (gaps of 5s).
+        // Session 2: points at 100, 105s (gap of 90s from previous).
+        ts.push(DataPoint::new(Timestamp::from_secs(0), 1.0));
+        ts.push(DataPoint::new(Timestamp::from_secs(5), 2.0));
+        ts.push(DataPoint::new(Timestamp::from_secs(10), 3.0));
+        ts.push(DataPoint::new(Timestamp::from_secs(100), 10.0));
+        ts.push(DataPoint::new(Timestamp::from_secs(105), 20.0));
+
+        let result = onto_core::time_series::session_window(
+            &ts,
+            Duration::from_secs(30),
+            Aggregation::Mean,
+        );
+        assert_eq!(result.len(), 2, "got {:?}", result.points);
+        // Session 1 mean: (1+2+3)/3 = 2.0; Session 2 mean: (10+20)/2 = 15.0.
+        assert_eq!(result.points[0].value, 2.0);
+        assert_eq!(result.points[1].value, 15.0);
+    }
+
+    #[test]
+    fn test_fill_gaps_library() {
+        use onto_core::time_series::{
+            DataPoint, Duration, FillStrategy, TimeSeries, Timestamp,
+        };
+        let mut ts = TimeSeries::new("test");
+        ts.push(DataPoint::new(Timestamp::from_secs(0), 1.0));
+        ts.push(DataPoint::new(Timestamp::from_secs(10), 5.0));
+
+        // Fill at 5s interval with linear interpolation.
+        let result = onto_core::time_series::fill_gaps(
+            &ts,
+            Duration::from_secs(5),
+            FillStrategy::Linear,
+        );
+        assert_eq!(result.len(), 3, "got {:?}", result.points);
+        assert_eq!(result.points[0].value, 1.0);
+        assert!((result.points[1].value - 3.0).abs() < 1e-9, "mid={}", result.points[1].value);
+        assert_eq!(result.points[2].value, 5.0);
+
+        // Fill with zero.
+        let result = onto_core::time_series::fill_gaps(
+            &ts,
+            Duration::from_secs(5),
+            FillStrategy::Zero,
+        );
+        assert_eq!(result.points[1].value, 0.0);
+    }
+
+    // ---- Phase 3: single-column derived ops, FILL, OVER RANGE, rolling ----
+
+    #[test]
+    fn test_derived_ops_single_column_ts_heuristic() {
+        let (executor, _dir) = setup();
+        setup_sensor(&executor);
+        // RATE(v) without explicit ts column: engine finds the `ts` column.
+        insert_sensor(&executor, &[
+            (1_000_000_000, 0.0, "a"),
+            (6_000_000_000, 50.0, "a"),
+            (11_000_000_000, 100.0, "a"),
+        ]);
+
+        let rows = run_sql(&executor, "SELECT RATE(v) FROM Sensor");
+        assert_eq!(rows.len(), 1);
+        let rate = rows[0]["rate"].as_f64().expect("rate must be f64");
+        assert!((rate - 10.0).abs() < 1e-9, "rate={rate}");
+    }
+
+    #[test]
+    fn test_derived_ops_unit_spaced_without_ts_column() {
+        let (executor, _dir) = setup();
+        let ast = QueryParser::parse(
+            "CREATE ONTOLOGY tsdb (CLASS Plain, PROPERTY v DOMAIN Plain RANGE FLOAT64)",
+        )
+        .unwrap();
+        executor.execute(&ast).unwrap();
+        for v in [0.0, 5.0, 10.0] {
+            let ast = QueryAst::Insert {
+                class: "Plain".to_string(),
+                columns: vec!["v".to_string()],
+                values: vec![LiteralValue::Float(v)],
+            };
+            executor.execute(&ast).unwrap();
+        }
+        executor.engine().flush_all().unwrap();
+
+        // No timestamp column: samples are unit-spaced (1s apart).
+        let rows = run_sql(&executor, "SELECT INCREASE(v) FROM Plain");
+        assert_eq!(rows[0]["increase"].as_f64(), Some(10.0), "got {rows:?}");
+        let rows = run_sql(&executor, "SELECT RATE(v) FROM Plain");
+        // (10 - 0) / 2 units = 5 per unit.
+        assert_eq!(rows[0]["rate"].as_f64(), Some(5.0), "got {rows:?}");
+    }
+
+    #[test]
+    fn test_derived_ops_array_form() {
+        // eval_builtin_function array form: unit-spaced numbers and [ts, v] pairs.
+        let arr = serde_json::json!([0.0, 5.0, 10.0]);
+        let v = QueryExecutor::eval_builtin_function("RATE", &[Value::Array(arr.as_array().unwrap().clone())])
+            .unwrap();
+        assert_eq!(v.as_f64(), Some(5.0), "got {v:?}");
+
+        let pairs = serde_json::json!([[1_000_000_000i64, 0.0], [11_000_000_000i64, 100.0]]);
+        let v = QueryExecutor::eval_builtin_function(
+            "INCREASE",
+            &[Value::Array(pairs.as_array().unwrap().clone())],
+        )
+        .unwrap();
+        assert_eq!(v.as_f64(), Some(100.0), "got {v:?}");
+    }
+
+    #[test]
+    fn test_rolling_mean_over_points() {
+        let (executor, _dir) = setup();
+        setup_sensor(&executor);
+        insert_sensor(&executor, &[
+            (1_000_000_000, 1.0, "a"),
+            (2_000_000_000, 2.0, "a"),
+            (3_000_000_000, 3.0, "a"),
+        ]);
+
+        let rows = run_sql(&executor, "SELECT ROLLING_MEAN(ts, v, 2) FROM Sensor");
+        let arr = rows[0]["rolling_mean"].as_array().expect("array");
+        // Windows: [1], [1,2], [2,3]
+        assert_eq!(arr.len(), 3, "got {arr:?}");
+        assert_eq!(arr[0].as_f64(), Some(1.0));
+        assert_eq!(arr[1].as_f64(), Some(1.5));
+        assert_eq!(arr[2].as_f64(), Some(2.5));
+    }
+
+    #[test]
+    fn test_p3_acceptance_time_bucket_rate_group_by() {
+        let (executor, _dir) = setup();
+        setup_sensor(&executor);
+        // Realistic ns timestamps on a 1-minute grid (b0 % 60e9 == 0).
+        // Two populated buckets: [b0, b0+60s) and [b0+120s, b0+180s).
+        let b0 = 1_699_999_980_000_000_000i64;
+        insert_sensor(&executor, &[
+            (b0 + 1_000_000_000, 10.0, "a"),
+            (b0 + 31_000_000_000, 30.0, "a"),
+            (b0 + 59_000_000_000, 50.0, "a"),
+            (b0 + 125_000_000_000, 100.0, "a"),
+            (b0 + 175_000_000_000, 140.0, "a"),
+        ]);
+
+        let rows = run_sql(
+            &executor,
+            "SELECT TIME_BUCKET('1m', ts) b, TS_MEAN(v), RATE(v) FROM Sensor GROUP BY b",
+        );
+        assert_eq!(rows.len(), 2, "got {rows:?}");
+        let mut by_bucket = std::collections::HashMap::new();
+        for r in &rows {
+            let b = r["b"].as_i64().expect("bucket key must be numeric");
+            let mean = r["ts_mean"].as_f64().expect("ts_mean");
+            let rate = r["rate"].as_f64().expect("rate");
+            by_bucket.insert(b, (mean, rate));
+        }
+        // Bucket b0: mean(10,30,50) = 30; rate = (50-10)/58s.
+        let (mean, rate) = by_bucket[&b0];
+        assert!((mean - 30.0).abs() < 1e-9, "mean={mean}");
+        assert!((rate - 40.0 / 58.0).abs() < 1e-9, "rate={rate}");
+        // Bucket b0+120s: mean(100,140) = 120; rate = (140-100)/50s = 0.8.
+        let (mean, rate) = by_bucket[&(b0 + 120_000_000_000)];
+        assert!((mean - 120.0).abs() < 1e-9, "mean={mean}");
+        assert!((rate - 0.8).abs() < 1e-9, "rate={rate}");
+    }
+
+    #[test]
+    fn test_fill_clause_previous() {
+        let (executor, _dir) = setup();
+        setup_sensor(&executor);
+        // Buckets b0 and b0+120s present; b0+60s empty.
+        let b0 = 1_699_999_980_000_000_000i64;
+        insert_sensor(&executor, &[
+            (b0 + 5_000_000_000, 10.0, "a"),
+            (b0 + 25_000_000_000, 20.0, "a"),
+            (b0 + 125_000_000_000, 40.0, "a"),
+        ]);
+
+        let rows = run_sql(
+            &executor,
+            "SELECT TIME_BUCKET('1m', ts) b, TS_MEAN(v) FROM Sensor GROUP BY b FILL(PREVIOUS)",
+        );
+        assert_eq!(rows.len(), 3, "got {rows:?}");
+        // FILL rebuilds the grid in numeric bucket order.
+        assert_eq!(rows[0]["b"].as_i64(), Some(b0), "got {rows:?}");
+        assert_eq!(rows[1]["b"].as_i64(), Some(b0 + 60_000_000_000), "got {rows:?}");
+        assert_eq!(rows[2]["b"].as_i64(), Some(b0 + 120_000_000_000), "got {rows:?}");
+        assert_eq!(rows[0]["ts_mean"].as_f64(), Some(15.0), "got {rows:?}");
+        // Empty bucket carries the previous value.
+        assert_eq!(rows[1]["ts_mean"].as_f64(), Some(15.0), "got {rows:?}");
+        assert_eq!(rows[2]["ts_mean"].as_f64(), Some(40.0), "got {rows:?}");
+    }
+
+    #[test]
+    fn test_fill_clause_linear_and_constant() {
+        let (executor, _dir) = setup();
+        setup_sensor(&executor);
+        let b0 = 1_699_999_980_000_000_000i64;
+        insert_sensor(&executor, &[
+            (b0 + 5_000_000_000, 10.0, "a"),
+            (b0 + 25_000_000_000, 20.0, "a"),
+            (b0 + 125_000_000_000, 40.0, "a"),
+        ]);
+
+        // FILL(LINEAR): interpolate 15 -> 40 across the empty bucket.
+        let rows = run_sql(
+            &executor,
+            "SELECT TIME_BUCKET('1m', ts) b, TS_MEAN(v) FROM Sensor GROUP BY b FILL(LINEAR)",
+        );
+        assert_eq!(rows.len(), 3, "got {rows:?}");
+        let mid = rows[1]["ts_mean"].as_f64().expect("mid");
+        assert!((mid - 27.5).abs() < 1e-9, "mid={mid}, rows={rows:?}");
+
+        // Bare INTERPOLATE is FILL(LINEAR).
+        let rows = run_sql(
+            &executor,
+            "SELECT TIME_BUCKET('1m', ts) b, TS_MEAN(v) FROM Sensor GROUP BY b INTERPOLATE",
+        );
+        assert_eq!(rows.len(), 3, "got {rows:?}");
+        let mid = rows[1]["ts_mean"].as_f64().expect("mid");
+        assert!((mid - 27.5).abs() < 1e-9, "mid={mid}, rows={rows:?}");
+
+        // FILL(0): constant zero fill.
+        let rows = run_sql(
+            &executor,
+            "SELECT TIME_BUCKET('1m', ts) b, TS_MEAN(v) FROM Sensor GROUP BY b FILL(0)",
+        );
+        assert_eq!(rows.len(), 3, "got {rows:?}");
+        assert_eq!(rows[1]["ts_mean"].as_f64(), Some(0.0), "got {rows:?}");
+    }
+
+    #[test]
+    fn test_over_range_interval_rolling_avg() {
+        let (executor, _dir) = setup();
+        setup_sensor(&executor);
+        insert_sensor(&executor, &[
+            (1_000_000_000, 10.0, "a"),
+            (101_000_000_000, 20.0, "a"),
+            (201_000_000_000, 30.0, "a"),
+        ]);
+
+        // 5-minute lookback covers all points up to the current row.
+        let rows = run_sql(
+            &executor,
+            "SELECT ts, v, AVG(v) OVER (ORDER BY ts RANGE INTERVAL '5 minutes' PRECEDING) AS r FROM Sensor",
+        );
+        assert_eq!(rows.len(), 3, "got {rows:?}");
+        let mut by_ts = std::collections::HashMap::new();
+        for r in &rows {
+            by_ts.insert(r["ts"].as_i64().expect("ts"), r["r"].as_f64().expect("r"));
+        }
+        assert_eq!(by_ts[&1_000_000_000], 10.0);
+        assert_eq!(by_ts[&101_000_000_000], 15.0);
+        assert_eq!(by_ts[&201_000_000_000], 20.0);
+
+        // Tight lookback of 50s: only the current point falls in the frame.
+        let rows = run_sql(
+            &executor,
+            "SELECT ts, AVG(v) OVER (ORDER BY ts RANGE INTERVAL '50 seconds' PRECEDING) AS r FROM Sensor",
+        );
+        let mut by_ts = std::collections::HashMap::new();
+        for r in &rows {
+            by_ts.insert(r["ts"].as_i64().expect("ts"), r["r"].as_f64().expect("r"));
+        }
+        assert_eq!(by_ts[&1_000_000_000], 10.0);
+        assert_eq!(by_ts[&101_000_000_000], 20.0, "100s gap exceeds 50s window");
+        assert_eq!(by_ts[&201_000_000_000], 30.0);
+    }
+
+    #[test]
+    fn test_group_by_positional_and_downsample_alias() {
+        let (executor, _dir) = setup();
+        setup_sensor(&executor);
+        let b0 = 1_699_999_980_000_000_000i64;
+        insert_sensor(&executor, &[
+            (b0 + 1_000_000_000, 10.0, "a"),
+            (b0 + 31_000_000_000, 30.0, "a"),
+            (b0 + 125_000_000_000, 100.0, "a"),
+        ]);
+
+        // GROUP BY 1 = first select item (the DOWNSAMPLE expression).
+        let rows = run_sql(
+            &executor,
+            "SELECT DOWNSAMPLE('1m', ts) b, TS_MEAN(v) FROM Sensor GROUP BY 1",
+        );
+        assert_eq!(rows.len(), 2, "got {rows:?}");
     }
 
     // ---- Phase 23: Transaction command tests -----------------------------

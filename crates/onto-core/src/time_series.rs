@@ -553,6 +553,141 @@ pub fn tumbling_window(ts: &TimeSeries, window_size: Duration, agg: Aggregation)
     result
 }
 
+/// Apply a hopping (sliding) window aggregation.
+/// Windows of `size` advance by `hop`, so they may overlap when hop < size
+/// or leave gaps when hop > size.
+pub fn hopping_window(
+    ts: &TimeSeries,
+    size: Duration,
+    hop: Duration,
+    agg: Aggregation,
+) -> TimeSeries {
+    if ts.points.is_empty() || size.0 <= 0 || hop.0 <= 0 {
+        return TimeSeries::new(format!("{}_hopping", ts.name));
+    }
+
+    let mut result = TimeSeries::new(format!("{}_hopping", ts.name));
+    let start = ts.points[0].timestamp;
+    let end = ts.points[ts.points.len() - 1].timestamp;
+
+    let mut win_start = start;
+    while win_start.as_nanos() <= end.as_nanos() {
+        let win_end = win_start.add(size);
+        let values: Vec<f64> = ts
+            .points
+            .iter()
+            .filter(|p| p.timestamp.as_nanos() >= win_start.as_nanos() && p.timestamp.as_nanos() < win_end.as_nanos())
+            .map(|p| p.value)
+            .collect();
+        if !values.is_empty() {
+            result.push(DataPoint::new(win_start, aggregate(&values, &agg)));
+        }
+        win_start = win_start.add(hop);
+    }
+
+    result
+}
+
+/// Apply a session window aggregation.
+/// Points separated by more than `gap` start a new session.
+pub fn session_window(ts: &TimeSeries, gap: Duration, agg: Aggregation) -> TimeSeries {
+    if ts.points.is_empty() {
+        return TimeSeries::new(format!("{}_session", ts.name));
+    }
+
+    let mut result = TimeSeries::new(format!("{}_session", ts.name));
+    let mut session_values = vec![ts.points[0].value];
+    let mut session_start = ts.points[0].timestamp;
+
+    for w in ts.points.windows(2) {
+        let gap_ns = w[1].timestamp.as_nanos() - w[0].timestamp.as_nanos();
+        if gap_ns > gap.0 {
+            // Emit current session
+            result.push(DataPoint::new(session_start, aggregate(&session_values, &agg)));
+            session_values.clear();
+            session_start = w[1].timestamp;
+        }
+        session_values.push(w[1].value);
+    }
+
+    // Last session
+    if !session_values.is_empty() {
+        result.push(DataPoint::new(session_start, aggregate(&session_values, &agg)));
+    }
+
+    result
+}
+
+/// Fill gaps in a time series at regular intervals.
+/// `interval` sets the grid; `strategy` determines the fill value.
+pub fn fill_gaps(ts: &TimeSeries, interval: Duration, strategy: FillStrategy) -> TimeSeries {
+    if ts.points.is_empty() || interval.0 <= 0 {
+        return ts.clone();
+    }
+
+    let mut result = TimeSeries::new(format!("{}_filled", ts.name));
+    let start = ts.points[0].timestamp;
+    let end = ts.points[ts.points.len() - 1].timestamp;
+    let mut idx = 0;
+
+    let mut t = start;
+    while t.as_nanos() <= end.as_nanos() {
+        // Advance idx to the first point >= t
+        while idx < ts.points.len() && ts.points[idx].timestamp.as_nanos() < t.as_nanos() {
+            idx += 1;
+        }
+        if idx < ts.points.len() && ts.points[idx].timestamp.as_nanos() == t.as_nanos() {
+            result.push(DataPoint::new(t, ts.points[idx].value));
+            idx += 1;
+        } else {
+            let fill_val = match strategy {
+                FillStrategy::Null => f64::NAN,
+                FillStrategy::Zero => 0.0,
+                FillStrategy::Previous => {
+                    if result.points.is_empty() {
+                        f64::NAN
+                    } else {
+                        result.points[result.points.len() - 1].value
+                    }
+                }
+                FillStrategy::Linear => {
+                    let prev_val = if result.points.is_empty() {
+                        f64::NAN
+                    } else {
+                        result.points[result.points.len() - 1].value
+                    };
+                    let next_val = if idx < ts.points.len() {
+                        ts.points[idx].value
+                    } else {
+                        f64::NAN
+                    };
+                    if prev_val.is_nan() || next_val.is_nan() {
+                        f64::NAN
+                    } else {
+                        let prev_t = result.points[result.points.len() - 1].timestamp.as_nanos();
+                        let next_t = ts.points[idx].timestamp.as_nanos();
+                        let frac = (t.as_nanos() - prev_t) as f64 / (next_t - prev_t) as f64;
+                        prev_val + (next_val - prev_val) * frac
+                    }
+                }
+            };
+            result.push(DataPoint::new(t, fill_val));
+        }
+        t = t.add(interval);
+    }
+
+    result
+}
+
+/// Gap-fill strategy for missing time-series points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillStrategy {
+    Null,
+    Zero,
+    Previous,
+    Linear,
+}
+
 /// Aggregation function.
 #[derive(Debug, Clone)]
 pub enum Aggregation {

@@ -1198,8 +1198,12 @@ pub enum SelectItem {
     Aggregate(AggregateExpr),
     /// A window function: `ROW_NUMBER() OVER (...)`
     WindowFunction(WindowExpr),
-    /// A general expression: CASE WHEN, scalar subquery, arithmetic
-    Expression(ValueExpr),
+    /// A general expression: CASE WHEN, scalar subquery, arithmetic,
+    /// or a built-in function call, with an optional output alias.
+    Expression {
+        expr: ValueExpr,
+        alias: Option<String>,
+    },
 }
 
 /// An aggregate function in SELECT: COUNT(*), COUNT(DISTINCT col), SUM(col), AVG(col), MIN(col), MAX(col)
@@ -1338,12 +1342,16 @@ pub enum WindowFrameType {
 pub enum WindowFrameBound {
     /// UNBOUNDED PRECEDING
     UnboundedPreceding,
-    /// N PRECEDING
+    /// N PRECEDING (row count)
     Preceding(u64),
+    /// INTERVAL '...' PRECEDING (time offset in nanoseconds)
+    PrecedingInterval(i64),
     /// CURRENT ROW
     CurrentRow,
-    /// N FOLLOWING
+    /// N FOLLOWING (row count)
     Following(u64),
+    /// INTERVAL '...' FOLLOWING (time offset in nanoseconds)
+    FollowingInterval(i64),
     /// UNBOUNDED FOLLOWING
     UnboundedFollowing,
 }
@@ -1352,6 +1360,21 @@ pub enum WindowFrameBound {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupByClause {
     pub columns: Vec<String>,
+    /// Optional FILL(...) / INTERPOLATE strategy for empty groups (Phase 3).
+    pub fill: Option<FillStrategy>,
+}
+
+/// Gap-fill strategy for missing GROUP BY buckets (SQL `FILL(...)` clause).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum FillStrategy {
+    /// FILL(NULL) — leave missing buckets as NULL.
+    Null,
+    /// FILL(PREVIOUS) — carry the previous bucket's value forward.
+    Previous,
+    /// FILL(LINEAR) / INTERPOLATE — linear interpolation between neighbours.
+    Linear,
+    /// FILL(<number>) — constant fill value.
+    Constant(f64),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2704,8 +2727,10 @@ impl QueryParser {
             let pos = find_unquoted_ignore_ascii_case(&rest, "GROUP BY")
                 .ok_or_else(|| CoreError::InvalidArgument("expected 'GROUP BY'".to_string()))?;
             let rest = safe_slice_from(&rest, pos + 8).trim();
-            let (cols_str, rest) =
-                Self::consume_until_keywords(rest, &["HAVING", "ORDER BY", "LIMIT"]);
+            let (cols_str, rest) = Self::consume_until_keywords(
+                rest,
+                &["HAVING", "ORDER BY", "LIMIT", "FILL", "INTERPOLATE"],
+            );
             // Quoted identifiers ("col") are identifier quoting, not part of the
             // name - the OntoQL round-trip emits GROUP BY cols quoted, and the
             // executor resolves against unquoted row keys.
@@ -2714,7 +2739,35 @@ impl QueryParser {
                 .map(|s| s.trim().trim_matches('"').to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            (Some(GroupByClause { columns }), rest.to_string())
+            // Optional FILL(...) or bare INTERPOLATE for empty-bucket filling.
+            let rest_trimmed = rest.trim_start();
+            let (fill, rest) = if starts_with_ignore_ascii_case(rest_trimmed, "FILL") {
+                let after = safe_slice_from(rest_trimmed, 4).trim_start();
+                if !after.starts_with('(') {
+                    return Err(CoreError::InvalidArgument(
+                        "expected '(' after FILL".to_string(),
+                    ));
+                }
+                // find_matching_paren_simple expects a string starting at '('.
+                let close = Self::find_matching_paren_simple(after)?;
+                let strat_str = safe_slice(&after, 1, close).trim();
+                let strategy = Self::parse_fill_strategy(strat_str)?;
+                (Some(strategy), safe_slice_from(after, close + 1).to_string())
+            } else if starts_with_ignore_ascii_case(rest_trimmed, "INTERPOLATE") {
+                (
+                    Some(FillStrategy::Linear),
+                    safe_slice_from(rest_trimmed, 11).to_string(),
+                )
+            } else {
+                (None, rest.to_string())
+            };
+            (
+                Some(GroupByClause {
+                    columns,
+                    fill,
+                }),
+                rest,
+            )
         } else {
             (None, rest)
         };
@@ -3011,15 +3064,23 @@ impl QueryParser {
                 // Check for alias after END
                 let expr = if let Some(end_pos) = find_ignore_ascii_case(part, " END") {
                     let after_end = safe_slice_from(part, end_pos + 4).trim();
-                    if starts_with_ignore_ascii_case(after_end, "AS ") {
-                        let _alias = after_end[3..].trim().to_string();
-                        SelectItem::Expression(case_expr)
+                    let alias = if starts_with_ignore_ascii_case(after_end, "AS ") {
+                        Some(after_end[3..].trim().to_string())
+                    } else if !after_end.is_empty() {
+                        Some(after_end.to_string())
                     } else {
-                        SelectItem::Expression(case_expr)
+                        None
+                    };
+                    SelectItem::Expression {
+                        expr: case_expr,
+                        alias,
                     }
                 } else {
                     // No END found — treat the whole expression as-is
-                    SelectItem::Expression(case_expr)
+                    SelectItem::Expression {
+                        expr: case_expr,
+                        alias: None,
+                    }
                 };
                 items.push(expr);
                 continue;
@@ -3051,6 +3112,7 @@ impl QueryParser {
                 "EXTRACT",
                 "DATE_BIN",
                 "TIME_BUCKET",
+                "DOWNSAMPLE",
                 "TO_TIMESTAMP",
                 "TO_CHAR",
                 "TO_DATE",
@@ -3067,6 +3129,19 @@ impl QueryParser {
                 "TS_PERCENTILE",
                 "TS_ANOMALY_DETECT",
                 "TS_DTW",
+                // Time-series derived operators (Phase 3).
+                "RATE",
+                "INCREASE",
+                "DERIVATIVE",
+                "DELTA",
+                "LAST_POINT",
+                "LAST",
+                "FIRST",
+                // Rolling window aggregates (Phase 3).
+                "ROLLING_MEAN",
+                "ROLLING_SUM",
+                "ROLLING_MIN",
+                "ROLLING_MAX",
             ];
             let mut is_builtin = false;
             for func_name in &builtin_funcs {
@@ -3074,8 +3149,26 @@ impl QueryParser {
                     && part.len() > func_name.len()
                     && part.as_bytes()[func_name.len()] == b'('
                 {
-                    let value_expr = Self::parse_value_expr(part)?;
-                    items.push(SelectItem::Expression(value_expr));
+                    // Split trailing alias: `FUNC(...) [AS] alias`.
+                    let open = func_name.len();
+                    let close =
+                        Self::find_matching_paren_simple(safe_slice_from(part, open))? + open;
+                    let tail = safe_slice_from(part, close + 1).trim();
+                    let (fn_src, alias) = if tail.is_empty() {
+                        (part.to_string(), None)
+                    } else if starts_with_ignore_ascii_case(tail, "AS ") {
+                        (safe_slice(part, 0, close + 1).to_string(), Some(tail[3..].trim().to_string()))
+                    } else if tail.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                        (safe_slice(part, 0, close + 1).to_string(), Some(tail.to_string()))
+                    } else {
+                        // Arithmetic tail like `FUNC(a) + INTERVAL '1 h'` — not an alias.
+                        (part.to_string(), None)
+                    };
+                    let value_expr = Self::parse_value_expr(&fn_src)?;
+                    items.push(SelectItem::Expression {
+                        expr: value_expr,
+                        alias,
+                    });
                     is_builtin = true;
                     break;
                 }
@@ -3202,25 +3295,24 @@ impl QueryParser {
         })?;
 
         let func_part = safe_slice(input, 0, over_pos).trim();
-        let over_part = safe_slice_from(input, over_pos + 6).trim();
+        let after_over = safe_slice_from(input, over_pos + 6);
 
         // Parse function name and argument
         let (func, arg) = Self::parse_window_func_name(func_part)?;
 
-        // Parse OVER clause
-        let over = Self::parse_window_spec(over_part)?;
-
-        // Check for alias after OVER clause
-        let after_over = &safe_slice_from(input, over_pos + 6);
+        // Split trailing alias first so parse_window_spec sees only `(...)`.
         let close_paren = Self::find_matching_paren(after_over)?;
         let after = safe_slice_from(after_over, close_paren + 1).trim();
-        let alias = if starts_with_ignore_ascii_case(after, "AS") {
-            Some(after[2..].trim().to_string())
+        let alias = if starts_with_ignore_ascii_case(after, "AS ") {
+            Some(after[3..].trim().to_string())
         } else if !after.is_empty() {
             Some(after.to_string())
         } else {
             None
         };
+
+        // Parse OVER clause
+        let over = Self::parse_window_spec(safe_slice(after_over, 0, close_paren + 1))?;
 
         Ok(WindowExpr {
             func,
@@ -3371,12 +3463,46 @@ impl QueryParser {
         Ok(result)
     }
 
+    /// Parse a FILL strategy: NULL | PREVIOUS | LINEAR | <number>.
+    fn parse_fill_strategy(input: &str) -> Result<FillStrategy> {
+        let input = input.trim();
+        if input.eq_ignore_ascii_case("NULL") {
+            Ok(FillStrategy::Null)
+        } else if input.eq_ignore_ascii_case("PREVIOUS") {
+            Ok(FillStrategy::Previous)
+        } else if input.eq_ignore_ascii_case("LINEAR") {
+            Ok(FillStrategy::Linear)
+        } else {
+            input
+                .parse::<f64>()
+                .map(FillStrategy::Constant)
+                .map_err(|_| {
+                    CoreError::InvalidArgument(format!("invalid FILL strategy: {}", input))
+                })
+        }
+    }
+
     /// Parse window frame specification.
     fn parse_window_frame(input: &str, frame_type: WindowFrameType) -> Result<WindowFrame> {
-        // Parse: ROWS BETWEEN <start> AND <end>
-        let between_pos = find_unquoted_ignore_ascii_case(input, "BETWEEN").ok_or_else(|| {
-            CoreError::InvalidArgument("expected 'BETWEEN' in window frame".to_string())
-        })?;
+        // Short form without BETWEEN: `RANGE INTERVAL '5 minutes' PRECEDING`
+        // (implicit AND CURRENT ROW).
+        let between_pos = match find_unquoted_ignore_ascii_case(input, "BETWEEN") {
+            Some(p) => p,
+            None => {
+                let mut rest = input.trim();
+                if starts_with_ignore_ascii_case(rest, "ROWS") {
+                    rest = safe_slice_from(rest, 4).trim_start();
+                } else if starts_with_ignore_ascii_case(rest, "RANGE") {
+                    rest = safe_slice_from(rest, 5).trim_start();
+                }
+                let start = Self::parse_frame_bound(rest)?;
+                return Ok(WindowFrame {
+                    frame_type,
+                    start,
+                    end: Some(WindowFrameBound::CurrentRow),
+                });
+            }
+        };
         let frame_str = safe_slice_from(input, between_pos + 7).trim();
 
         // Find AND separator
@@ -3406,6 +3532,36 @@ impl QueryParser {
             Ok(WindowFrameBound::UnboundedFollowing)
         } else if input.eq_ignore_ascii_case("CURRENT ROW") {
             Ok(WindowFrameBound::CurrentRow)
+        } else if starts_with_ignore_ascii_case(input, "INTERVAL ") {
+            // INTERVAL '<duration>' PRECEDING|FOLLOWING — time-based frame bound.
+            let rest = input[9..].trim();
+            let quoted = rest.trim_start();
+            if !quoted.starts_with('\'') {
+                return Err(CoreError::InvalidArgument(
+                    "expected quoted duration after INTERVAL".to_string(),
+                ));
+            }
+            let end_quote = quoted[1..]
+                .find('\'')
+                .ok_or_else(|| CoreError::InvalidArgument("unterminated INTERVAL".to_string()))?
+                + 1;
+            let dur_str = &quoted[1..end_quote];
+            let ns = onto_core::time_series::Duration::parse(dur_str)
+                .map(|d| d.0)
+                .ok_or_else(|| {
+                    CoreError::InvalidArgument(format!("invalid INTERVAL duration: {}", dur_str))
+                })?;
+            let tail = safe_slice_from(quoted, end_quote + 1).trim();
+            if tail.eq_ignore_ascii_case("PRECEDING") {
+                Ok(WindowFrameBound::PrecedingInterval(ns))
+            } else if tail.eq_ignore_ascii_case("FOLLOWING") {
+                Ok(WindowFrameBound::FollowingInterval(ns))
+            } else {
+                Err(CoreError::InvalidArgument(format!(
+                    "invalid frame bound: {}",
+                    input
+                )))
+            }
         } else if input.len() >= 9
             && safe_slice_from(input, input.len() - 9).eq_ignore_ascii_case("PRECEDING")
         {
@@ -5196,6 +5352,7 @@ impl QueryParser {
             "EXTRACT",
             "DATE_BIN",
             "TIME_BUCKET",
+            "DOWNSAMPLE",
             "TO_TIMESTAMP",
             "TO_CHAR",
             "TO_DATE",
@@ -5212,6 +5369,19 @@ impl QueryParser {
             "TS_PERCENTILE",
             "TS_ANOMALY_DETECT",
             "TS_DTW",
+            // Time-series derived operators (Phase 3).
+            "RATE",
+            "INCREASE",
+            "DERIVATIVE",
+            "DELTA",
+            "LAST_POINT",
+            "LAST",
+            "FIRST",
+            // Rolling window aggregates (Phase 3).
+            "ROLLING_MEAN",
+            "ROLLING_SUM",
+            "ROLLING_MIN",
+            "ROLLING_MAX",
         ];
         for func_name in &func_names {
             if starts_with_ignore_ascii_case(input, func_name)
