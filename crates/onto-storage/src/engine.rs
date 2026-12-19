@@ -523,6 +523,7 @@ impl LsmEngine {
         let ts_migration_interval = options.ts_migration_interval_secs;
         let tiered_config = crate::tiered_storage::TieredConfig {
             data_dir: options.data_dir.join("tiered"),
+            retention_secs: options.ts_retention_secs,
             ..Default::default()
         };
         let tiered = crate::tiered_storage::TieredStorage::new(tiered_config)

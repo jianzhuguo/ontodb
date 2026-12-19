@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::tsm::{TsPoint, TsmReader, TsmWriter};
+use crate::tsm::{TsPoint, TsValue, TsmReader, TsmWriter};
 
 // ── Configuration ──
 
@@ -34,6 +34,10 @@ pub struct TieredConfig {
     pub hot_max_bytes: usize,
     /// Maximum warm tier size in bytes (triggers migration to cold).
     pub warm_max_bytes: usize,
+    /// Retention window: time-series files whose data lies entirely before
+    /// `now - retention` are deleted by the background tick. None keeps data
+    /// forever.
+    pub retention_secs: Option<u64>,
 }
 
 impl Default for TieredConfig {
@@ -44,6 +48,7 @@ impl Default for TieredConfig {
             warm_to_cold_secs: 86400 * 7,       // 7 days
             hot_max_bytes: 100 * 1024 * 1024,   // 100MB
             warm_max_bytes: 1024 * 1024 * 1024, // 1GB
+            retention_secs: None,               // keep forever
         }
     }
 }
@@ -74,6 +79,8 @@ pub struct TieredStorage {
     warm_writer: TsmWriter,
     /// Monotonic counter making warm-tier file names unique across flushes.
     file_counter: u64,
+    /// Continuous queries (rollups) run by the background tick.
+    cq: ContinuousQueryEngine,
     /// Statistics.
     stats: TieredStats,
 }
@@ -89,6 +96,7 @@ pub struct TieredStats {
     pub cold_bytes: usize,
     pub flushes_to_warm: u64,
     pub migrations_to_cold: u64,
+    pub expired_files: u64,
 }
 
 impl TieredStorage {
@@ -126,6 +134,7 @@ impl TieredStorage {
             hot_bytes: 0,
             warm_writer: TsmWriter::new(),
             file_counter,
+            cq: ContinuousQueryEngine::new(),
             stats: TieredStats::default(),
         })
     }
@@ -308,11 +317,144 @@ impl TieredStorage {
         Ok(())
     }
 
-    /// Run one migration tick: drain the hot buffer into warm TSM files,
-    /// then archive warm files older than `warm_to_cold_secs` to the cold tier.
+    /// Run one background housekeeping tick: drain the hot buffer into warm
+    /// TSM files, archive aged warm files to the cold tier, delete files past
+    /// the retention cutoff, then materialize any due continuous queries.
     pub fn run_migration_tick(&mut self) -> Result<(), String> {
         self.flush_hot_to_warm()?;
-        self.migrate_warm_to_cold()
+        self.migrate_warm_to_cold()?;
+        self.purge_expired()?;
+        self.run_continuous_queries();
+        Ok(())
+    }
+
+    /// Delete warm/cold TSM files whose points all predate the retention
+    /// cutoff. Chunk-granular: a file is kept until its newest point expires.
+    pub fn purge_expired(&mut self) -> Result<(), String> {
+        let retention_secs = match self.config.retention_secs {
+            Some(r) => r,
+            None => return Ok(()),
+        };
+        let cutoff = now_nanos() - (retention_secs as i64).saturating_mul(1_000_000_000);
+        for tier in ["warm", "cold"] {
+            let dir = self.config.data_dir.join(tier);
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("tsm") {
+                    continue;
+                }
+                let data = match std::fs::read(&path) {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                };
+                let index = match TsmReader::decode_index(&data) {
+                    Some(i) => i,
+                    None => continue,
+                };
+                let file_max = index.entries.iter().map(|e| e.max_timestamp).max();
+                if matches!(file_max, Some(max) if max < cutoff) {
+                    if std::fs::remove_file(&path).is_ok() {
+                        self.stats.expired_files += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Register a continuous query (rollup) for the background tick to run.
+    pub fn register_continuous_query(&mut self, query: ContinuousQuery) {
+        self.cq.register(query);
+    }
+
+    /// Materialize due continuous queries: bucket each matching series point
+    /// into closed `window_secs` windows past the query's watermark, aggregate
+    /// per window, and write one point per window to the target series.
+    /// Late points for already-emitted windows are dropped.
+    pub fn run_continuous_queries(&mut self) {
+        let now = now_nanos();
+        let due: Vec<ContinuousQuery> = self.cq.pending_queries().into_iter().cloned().collect();
+        for query in due {
+            let window_ns = (query.window_secs as i64).saturating_mul(1_000_000_000);
+            if window_ns <= 0 {
+                self.cq.mark_run(&query.name);
+                continue;
+            }
+            let watermark = self.cq.watermark(&query.name);
+
+            // Bucket matching points from every tier (owned, so we can write
+            // afterwards without fighting the borrow checker).
+            let mut buckets: HashMap<i64, Vec<f64>> = HashMap::new();
+            let mut collect = |series_key: &str, timestamp: i64, value: &TsValue| {
+                if !series_matches(&query.source_pattern, series_key) || timestamp < watermark {
+                    return;
+                }
+                if let Some(v) = ts_value_as_f64(value) {
+                    buckets
+                        .entry(timestamp.div_euclid(window_ns) * window_ns)
+                        .or_default()
+                        .push(v);
+                }
+            };
+            for (series_key, points) in &self.hot_buffer {
+                for p in points {
+                    collect(series_key, p.timestamp, &p.value);
+                }
+            }
+            for tier in ["warm", "cold"] {
+                let dir = self.config.data_dir.join(tier);
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("tsm") {
+                        continue;
+                    }
+                    let data = match std::fs::read(&path) {
+                        Ok(d) => d,
+                        Err(_) => continue,
+                    };
+                    let blocks = match TsmReader::decode_blocks(&data) {
+                        Some(b) => b,
+                        None => continue,
+                    };
+                    for block in &blocks {
+                        for (ts, val) in block.timestamps.iter().zip(block.values.iter()) {
+                            collect(&block.series_key, *ts, val);
+                        }
+                    }
+                }
+            }
+
+            // Emit one aggregate per closed window, in order.
+            let mut next_watermark = watermark;
+            let mut ordered: Vec<(i64, Vec<f64>)> = buckets.into_iter().collect();
+            ordered.sort_by_key(|(bucket, _)| *bucket);
+            for (bucket, values) in ordered {
+                if bucket + window_ns > now {
+                    continue; // window still open
+                }
+                let agg = ContinuousQueryEngine::aggregate(&values, &query.aggregation);
+                let _ = self.write(
+                    query.target_series.clone(),
+                    TsPoint {
+                        timestamp: bucket,
+                        value: TsValue::Float(agg),
+                    },
+                );
+                next_watermark = bucket + window_ns;
+            }
+            if next_watermark > watermark {
+                self.cq.advance_watermark(&query.name, next_watermark);
+            }
+            self.cq.mark_run(&query.name);
+        }
     }
 
     /// Get storage statistics.
@@ -352,6 +494,32 @@ impl TieredStorage {
 
 // ── Continuous Query Engine ──
 
+/// Current wall-clock time in nanoseconds since the Unix epoch.
+fn now_nanos() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as i64
+}
+
+/// Match a series key against a source pattern: exact match, or prefix
+/// match when the pattern ends with `*` ("cpu.*" matches "cpu.usage").
+fn series_matches(pattern: &str, key: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => key.starts_with(prefix),
+        None => pattern == key,
+    }
+}
+
+/// Numeric view of a time-series value for aggregation purposes.
+fn ts_value_as_f64(value: &TsValue) -> Option<f64> {
+    match value {
+        TsValue::Float(f) => Some(*f),
+        TsValue::Integer(i) => Some(*i as f64),
+        _ => None,
+    }
+}
+
 /// A continuous query that runs periodically on time series data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContinuousQuery {
@@ -386,6 +554,8 @@ pub struct ContinuousQueryEngine {
     queries: Vec<ContinuousQuery>,
     /// Last run time for each query.
     last_run: HashMap<String, u64>,
+    /// Per-query high-water mark: next unemitted window start (ns).
+    watermarks: HashMap<String, i64>,
 }
 
 impl Default for ContinuousQueryEngine {
@@ -399,6 +569,7 @@ impl ContinuousQueryEngine {
         Self {
             queries: Vec::new(),
             last_run: HashMap::new(),
+            watermarks: HashMap::new(),
         }
     }
 
@@ -430,6 +601,16 @@ impl ContinuousQueryEngine {
             .unwrap_or_default()
             .as_secs();
         self.last_run.insert(query_name.to_string(), now);
+    }
+
+    /// Next unemitted window start (ns) for a query; 0 when never run.
+    pub fn watermark(&self, query_name: &str) -> i64 {
+        self.watermarks.get(query_name).copied().unwrap_or(0)
+    }
+
+    /// Advance a query's high-water mark past the last emitted window.
+    pub fn advance_watermark(&mut self, query_name: &str, timestamp: i64) {
+        self.watermarks.insert(query_name.to_string(), timestamp);
     }
 
     /// Apply aggregation to a set of values.
@@ -768,5 +949,177 @@ mod tests {
             "points from every flush must survive; got {}",
             pts.len()
         );
+    }
+
+    #[test]
+    fn test_purge_expired_deletes_only_expired_files() {
+        let dir = tempfile::tempdir().expect("should be valid");
+        let config = TieredConfig {
+            data_dir: dir.path().to_path_buf(),
+            retention_secs: Some(7 * 86_400),
+            ..Default::default()
+        };
+        let mut storage = TieredStorage::new(config).expect("should be valid");
+
+        let now = now_nanos();
+        let day_ns = 86_400_000_000_000i64;
+
+        // Ancient chunk: entirely older than the 7-day cutoff.
+        for i in 0..3 {
+            storage
+                .write(
+                    "old.metric".to_string(),
+                    TsPoint {
+                        timestamp: now - 10 * day_ns + i,
+                        value: TsValue::Float(1.0),
+                    },
+                )
+                .expect("should be valid");
+        }
+        storage.flush_hot_to_warm().expect("should be valid");
+
+        // Fresh chunk.
+        for i in 0..3 {
+            storage
+                .write(
+                    "new.metric".to_string(),
+                    TsPoint {
+                        timestamp: now - i,
+                        value: TsValue::Float(2.0),
+                    },
+                )
+                .expect("should be valid");
+        }
+        storage.flush_hot_to_warm().expect("should be valid");
+
+        storage.purge_expired().expect("should be valid");
+
+        assert!(
+            storage.query("old.metric", 0, i64::MAX).is_empty(),
+            "points past the retention cutoff must be purged"
+        );
+        assert_eq!(
+            storage.query("new.metric", 0, i64::MAX).len(),
+            3,
+            "fresh points must survive the purge"
+        );
+        assert_eq!(storage.stats().expired_files, 1);
+    }
+
+    #[test]
+    fn test_continuous_query_rollup() {
+        let dir = tempfile::tempdir().expect("should be valid");
+        let config = TieredConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mut storage = TieredStorage::new(config).expect("should be valid");
+        storage.register_continuous_query(ContinuousQuery {
+            name: "cpu_1m".to_string(),
+            interval_secs: 0,
+            source_pattern: "raw.cpu.*".to_string(),
+            target_series: "rollup.cpu.avg".to_string(),
+            aggregation: AggregationType::Mean,
+            window_secs: 60,
+        });
+
+        let sec_ns = 1_000_000_000i64;
+        let window_ns = 60 * sec_ns;
+        let now = now_nanos();
+        // Two full closed, window-aligned 60s buckets in the past.
+        let base = now.div_euclid(window_ns) * window_ns - 300 * sec_ns;
+        for i in 0..120 {
+            storage
+                .write(
+                    "raw.cpu.usage".to_string(),
+                    TsPoint {
+                        timestamp: base + i * sec_ns,
+                        value: TsValue::Float(i as f64),
+                    },
+                )
+                .expect("should be valid");
+        }
+
+        storage.run_continuous_queries();
+
+        let pts = storage.query("rollup.cpu.avg", 0, i64::MAX);
+        assert_eq!(
+            pts.len(),
+            2,
+            "one aggregate per closed window; got {}",
+            pts.len()
+        );
+        match pts[0].value {
+            TsValue::Float(f) => assert!((f - 29.5).abs() < 1e-9, "window 0 mean, got {f}"),
+            _ => panic!("expected Float"),
+        }
+        match pts[1].value {
+            TsValue::Float(f) => assert!((f - 89.5).abs() < 1e-9, "window 1 mean, got {f}"),
+            _ => panic!("expected Float"),
+        }
+
+        // The watermark must stop a re-run from re-emitting old windows.
+        storage.run_continuous_queries();
+        assert_eq!(
+            storage.query("rollup.cpu.avg", 0, i64::MAX).len(),
+            2,
+            "re-run must not duplicate aggregates"
+        );
+    }
+
+    #[test]
+    fn test_continuous_query_layered_rollup() {
+        // 1s raw points -> 1min means -> 5min sums, chained in one tick.
+        let dir = tempfile::tempdir().expect("should be valid");
+        let config = TieredConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mut storage = TieredStorage::new(config).expect("should be valid");
+        storage.register_continuous_query(ContinuousQuery {
+            name: "to_1m".to_string(),
+            interval_secs: 0,
+            source_pattern: "raw.*".to_string(),
+            target_series: "agg.1m".to_string(),
+            aggregation: AggregationType::Mean,
+            window_secs: 60,
+        });
+        storage.register_continuous_query(ContinuousQuery {
+            name: "to_5m".to_string(),
+            interval_secs: 0,
+            source_pattern: "agg.1m".to_string(), // exact match: no feedback
+            target_series: "agg.5m".to_string(),
+            aggregation: AggregationType::Sum,
+            window_secs: 300,
+        });
+
+        let sec_ns = 1_000_000_000i64;
+        let window_ns = 300 * sec_ns;
+        let now = now_nanos();
+        // One closed, 5m-aligned bucket of 300 one-second points.
+        let base = now.div_euclid(window_ns) * window_ns - 2 * window_ns;
+        for i in 0..300 {
+            storage
+                .write(
+                    "raw.sensor".to_string(),
+                    TsPoint {
+                        timestamp: base + i * sec_ns,
+                        value: TsValue::Float(i as f64),
+                    },
+                )
+                .expect("should be valid");
+        }
+
+        storage.run_continuous_queries();
+
+        let per_minute = storage.query("agg.1m", 0, i64::MAX);
+        assert_eq!(per_minute.len(), 5, "five 1-minute rollups");
+        let per_five = storage.query("agg.5m", 0, i64::MAX);
+        assert_eq!(per_five.len(), 1, "one 5-minute rollup");
+        // 5min sum of the per-minute means: 29.5+89.5+149.5+209.5+269.5.
+        match per_five[0].value {
+            TsValue::Float(f) => assert!((f - 747.5).abs() < 1e-9, "5m sum, got {f}"),
+            _ => panic!("expected Float"),
+        }
     }
 }

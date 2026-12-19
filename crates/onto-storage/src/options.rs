@@ -76,6 +76,11 @@ pub struct StorageOptions {
     /// (flush hot buffer to warm TSM files, then archive old warm files to
     /// the cold tier). 0 disables the background scheduler.
     pub ts_migration_interval_secs: u64,
+
+    /// Time-series retention window: files whose points all predate
+    /// `now - retention` are deleted by the background tick. None keeps
+    /// time-series data forever.
+    pub ts_retention_secs: Option<u64>,
 }
 
 impl Default for StorageOptions {
@@ -97,6 +102,7 @@ impl Default for StorageOptions {
             value_scorer_enabled: false,                  // Disabled by default, must opt-in
             defer_compaction_until_rebuild_done: false, // Server opts in; tests keep immediate compaction
             ts_migration_interval_secs: 300,            // 5-minute migration tick
+            ts_retention_secs: None,                    // Keep time-series forever
         }
     }
 }

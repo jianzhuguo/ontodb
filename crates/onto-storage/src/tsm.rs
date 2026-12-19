@@ -985,7 +985,7 @@ impl TsmReader {
             let series_key = String::from_utf8(data[pos..pos + key_len].to_vec()).ok()?;
             pos += key_len;
 
-            if pos + 32 > len - 12 {
+            if pos + 28 > len - 12 {
                 return None;
             }
             let min_timestamp = i64::from_le_bytes(data[pos..pos + 8].try_into().ok()?);
@@ -1109,6 +1109,33 @@ impl TsmStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_tsm_index_roundtrip() {
+        let mut writer = TsmWriter::new();
+        writer.write(
+            "cpu.usage".to_string(),
+            TsPoint {
+                timestamp: 1000,
+                value: TsValue::Float(1.0),
+            },
+        );
+        writer.write(
+            "cpu.usage".to_string(),
+            TsPoint {
+                timestamp: 2000,
+                value: TsValue::Float(2.0),
+            },
+        );
+        let blocks = writer.flush();
+        let encoded = TsmWriter::encode_blocks(&blocks);
+
+        let index = TsmReader::decode_index(&encoded).expect("footer index must decode");
+        assert_eq!(index.entries.len(), 1);
+        assert_eq!(index.entries[0].series_key, "cpu.usage");
+        assert_eq!(index.entries[0].min_timestamp, 1000);
+        assert_eq!(index.entries[0].max_timestamp, 2000);
+    }
 
     #[test]
     fn test_timestamp_encoding() {
