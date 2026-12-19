@@ -181,6 +181,9 @@ pub struct LsmEngine {
     /// into the single `immutable_memtable` slot and the loser's entries are
     /// silently dropped (observed as lost UPDATEs/DELETEs under bulk load).
     flush_lock: Mutex<()>,
+
+    /// TSM store for time-series data routed from memtable flush.
+    ts_store: Arc<Mutex<crate::tsm::TsmStore>>,
 }
 
 /// Temporary helper for loading WAL + SSTables before spawning the compaction worker.
@@ -513,6 +516,7 @@ impl LsmEngine {
             ),
         );
 
+        let ts_data_dir = options.data_dir.join("tsm");
         let engine = LsmEngine {
             write_state: Arc::new(FairRwLock::new(pre_engine.write_state)),
             sst_cache,
@@ -534,6 +538,7 @@ impl LsmEngine {
             shutdown: Arc::new(AtomicBool::new(false)),
             wal_sync_handle: Mutex::new(None),
             flush_lock: Mutex::new(()),
+            ts_store: Arc::new(Mutex::new(crate::tsm::TsmStore::new(ts_data_dir))),
         };
 
         // Spawn background WAL sync thread
@@ -2991,6 +2996,9 @@ impl LsmEngine {
 
         self.persist_immutable_to_sst()?;
 
+        // Flush any TSM data written directly via put_ts_point.
+        self.flush_ts();
+
         // Notify the background compaction worker
         let _ = self
             .compaction_sender
@@ -3004,6 +3012,50 @@ impl LsmEngine {
         }
 
         Ok(())
+    }
+
+    /// Parse a time-series memtable entry into (series_key, TsPoint).
+    ///
+    /// Key layout: `ts:` + series_key + `:` + decimal timestamp
+    /// Value layout: 8-byte LE f64
+    fn parse_ts_entry(key: &[u8], value: &[u8]) -> Option<(String, crate::tsm::TsPoint)> {
+        let key_str = std::str::from_utf8(key).ok()?;
+        let rest = key_str.strip_prefix("ts:")?;
+        let (series_key, ts_str) = rest.rsplit_once(':')?;
+        let timestamp: i64 = ts_str.parse().ok()?;
+        if value.len() < 8 {
+            return None;
+        }
+        let f = f64::from_le_bytes(value[0..8].try_into().ok()?);
+        Some((
+            series_key.to_string(),
+            crate::tsm::TsPoint {
+                timestamp,
+                value: crate::tsm::TsValue::Float(f),
+            },
+        ))
+    }
+
+    /// Query time-series points from TSM storage.
+    ///
+    /// Returns points for `series_key` with timestamps in `[start_ts, end_ts]`
+    /// (inclusive), sorted by timestamp.
+    pub fn query_ts(&self, series_key: &str, start_ts: i64, end_ts: i64) -> Vec<crate::tsm::TsPoint> {
+        let ts = self.ts_store.lock().unwrap_or_else(|e| e.into_inner());
+        ts.query(series_key, start_ts, end_ts)
+    }
+
+    /// Write a time-series point directly to the TSM store (bypasses memtable).
+    /// Useful for bulk-loading time-series data without polluting the general KV path.
+    pub fn put_ts_point(&self, series_key: &str, timestamp: i64, value: crate::tsm::TsValue) {
+        let mut ts = self.ts_store.lock().unwrap_or_else(|e| e.into_inner());
+        ts.write_point(series_key.to_string(), crate::tsm::TsPoint { timestamp, value });
+    }
+
+    /// Flush any pending TSM data to disk.
+    pub fn flush_ts(&self) {
+        let mut ts = self.ts_store.lock().unwrap_or_else(|e| e.into_inner());
+        ts.flush_to_file();
     }
 
     /// Builds an SST from the current immutable memtable, installs it, clears
@@ -3036,6 +3088,40 @@ impl LsmEngine {
             return Ok(());
         }
 
+        // Partition: time-series entries (key prefix `ts:`) route to TSM,
+        // everything else goes to SST.
+        //
+        // Time-series key layout:  `ts:` + series_key + `:` + decimal timestamp
+        // Time-series value layout: 8-byte LE f64 (Float)
+        let mut ts_entries: Vec<(String, crate::tsm::TsPoint)> = Vec::new();
+        let mut sst_entries: Vec<(Vec<u8>, Vec<u8>, u64, onto_core::EntryKind)> = Vec::new();
+        for (key, value, seq_no, kind) in entries_snapshot {
+            if key.starts_with(b"ts:") {
+                if let Some(pt) = Self::parse_ts_entry(&key, &value) {
+                    ts_entries.push(pt);
+                }
+                // Time-series entries do not go to SST.
+                continue;
+            }
+            sst_entries.push((key, value, seq_no, kind));
+        }
+
+        // Route time-series points to the TSM store.
+        if !ts_entries.is_empty() {
+            let mut ts = self.ts_store.lock().unwrap_or_else(|e| e.into_inner());
+            for (series_key, point) in ts_entries {
+                ts.write_point(series_key, point);
+            }
+            ts.flush_to_file();
+        }
+
+        // Build SST from non-time-series entries. If none remain, skip SST.
+        if sst_entries.is_empty() {
+            let mut ws = self.write_state.write();
+            ws.immutable_memtable = None;
+            return Ok(());
+        }
+
         // Build SSTable from snapshot OUTSIDE the lock (disk I/O).
         //
         // Sort by user key (then seq descending) before adding to the builder.
@@ -3045,21 +3131,21 @@ impl LsmEngine {
         // after the longer key's next byte, so `entries()` is not user-key
         // sorted. The SST builder/lookup assume user-key order and silently
         // miss keys in the middle (observed as lost rows after flush).
-        entries_snapshot.sort_by(|a, b| {
+        sst_entries.sort_by(|a, b| {
             a.0.cmp(&b.0).then(b.2.cmp(&a.2)) // user key asc, seq desc
         });
-        let min_key = entries_snapshot
+        let min_key = sst_entries
             .first()
             .map(|(k, _, _, _)| k.clone())
             .unwrap_or_default();
-        let max_key = entries_snapshot
+        let max_key = sst_entries
             .last()
             .map(|(k, _, _, _)| k.clone())
             .unwrap_or_default();
         // Use add_owned + into_iter to avoid cloning key/value a second time.
-        let mut builder = SsTableBuilder::with_expected_entries(entries_snapshot.len());
+        let mut builder = SsTableBuilder::with_expected_entries(sst_entries.len());
         builder.set_compression_level(self.options.compression_level);
-        for (key, value, seq_no, kind) in entries_snapshot {
+        for (key, value, seq_no, kind) in sst_entries {
             builder.add_owned(Entry {
                 key,
                 value,
@@ -8520,5 +8606,131 @@ mod tests {
             "scan_prefix (SELECT path) resurrected {} deleted rows",
             scanned.len()
         );
+    }
+
+    // ── TSM integration tests (Phase 4.4) ──
+
+    fn ts_key(series: &str, ts: i64) -> Vec<u8> {
+        format!("ts:{}:{}", series, ts).into_bytes()
+    }
+
+    fn ts_val(v: f64) -> Vec<u8> {
+        v.to_le_bytes().to_vec()
+    }
+
+    #[test]
+    fn test_ts_point_direct_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(StorageOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        engine.put_ts_point("cpu.usage", 1000, crate::tsm::TsValue::Float(0.5));
+        engine.put_ts_point("cpu.usage", 2000, crate::tsm::TsValue::Float(0.7));
+        engine.put_ts_point("cpu.usage", 3000, crate::tsm::TsValue::Float(0.9));
+        engine.flush_ts();
+
+        let pts = engine.query_ts("cpu.usage", 0, 10000);
+        assert_eq!(pts.len(), 3);
+        assert_eq!(pts[0].timestamp, 1000);
+        assert_eq!(pts[1].timestamp, 2000);
+        assert_eq!(pts[2].timestamp, 3000);
+
+        let pts = engine.query_ts("cpu.usage", 1500, 2500);
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].timestamp, 2000);
+    }
+
+    #[test]
+    fn test_ts_flush_via_memtable() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(StorageOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Write time-series entries through the normal put path.
+        engine
+            .put(ts_key("mem.used", 100), ts_val(1.0))
+            .unwrap();
+        engine
+            .put(ts_key("mem.used", 200), ts_val(2.0))
+            .unwrap();
+        engine
+            .put(ts_key("mem.used", 300), ts_val(3.0))
+            .unwrap();
+        // Also write a regular KV entry.
+        engine.put(b"regular_key".to_vec(), b"regular_val".to_vec()).unwrap();
+
+        engine.flush().unwrap();
+
+        // Time-series entries should be in TSM.
+        let pts = engine.query_ts("mem.used", 0, 10000);
+        assert_eq!(pts.len(), 3);
+        match &pts[0].value {
+            crate::tsm::TsValue::Float(f) => assert!((f - 1.0).abs() < 1e-10),
+            _ => panic!("expected Float"),
+        }
+
+        // Regular entry should still be in SST.
+        let val = engine.get(b"regular_key").unwrap();
+        assert_eq!(val, Some(b"regular_val".to_vec()));
+    }
+
+    #[test]
+    fn test_ts_mixed_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(StorageOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Mix time-series and regular entries.
+        for i in 0..5 {
+            engine
+                .put(ts_key("cpu", i * 100), ts_val(i as f64))
+                .unwrap();
+            engine
+                .put(format!("doc_{}", i).into_bytes(), format!("val_{}", i).into_bytes())
+                .unwrap();
+        }
+
+        engine.flush().unwrap();
+
+        // Time-series readable from TSM.
+        let pts = engine.query_ts("cpu", 0, 10000);
+        assert_eq!(pts.len(), 5);
+
+        // Regular entries readable from SST.
+        for i in 0..5 {
+            let val = engine.get(&format!("doc_{}", i).into_bytes()).unwrap();
+            assert_eq!(val, Some(format!("val_{}", i).into_bytes()));
+        }
+    }
+
+    #[test]
+    fn test_ts_tsm_file_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(StorageOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        engine.put_ts_point("x", 1, crate::tsm::TsValue::Float(1.0));
+        engine.flush_ts();
+
+        let tsm_dir = dir.path().join("tsm");
+        assert!(tsm_dir.exists(), "tsm dir should exist");
+        let files: Vec<_> = std::fs::read_dir(&tsm_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().map_or(false, |ext| ext == "tsm"))
+            .collect();
+        assert!(!files.is_empty(), "should have at least one .tsm file");
     }
 }

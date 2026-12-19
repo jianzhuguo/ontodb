@@ -1007,6 +1007,103 @@ impl TsmReader {
     }
 }
 
+// ── TsmStore: file-level TSM management for engine integration ──
+
+/// Manages TSM files on disk and an in-memory writer.
+///
+/// Time-series entries (detected by a `ts:` key prefix in the memtable) are
+/// routed here during flush. Points accumulate in a `TsmWriter`; when the
+/// block limit is reached or an explicit flush occurs, the writer encodes
+/// blocks to a `.tsm` file under `data_dir`.
+pub struct TsmStore {
+    /// Directory that holds `.tsm` files.
+    data_dir: std::path::PathBuf,
+    /// Current in-memory writer.
+    writer: TsmWriter,
+    /// File ID counter.
+    file_counter: u64,
+    /// Paths of all TSM files written so far.
+    files: Vec<std::path::PathBuf>,
+}
+
+impl TsmStore {
+    pub fn new(data_dir: std::path::PathBuf) -> Self {
+        Self {
+            data_dir,
+            writer: TsmWriter::new(),
+            file_counter: 0,
+            files: Vec::new(),
+        }
+    }
+
+    /// Write a single time-series point.
+    pub fn write_point(&mut self, series_key: String, point: TsPoint) {
+        self.writer.write(series_key, point);
+    }
+
+    /// Flush the in-memory writer to a `.tsm` file if it has data.
+    /// Returns the file path written, or `None` if there was nothing to flush.
+    pub fn flush_to_file(&mut self) -> Option<std::path::PathBuf> {
+        let blocks = self.writer.flush();
+        if blocks.is_empty() {
+            return None;
+        }
+        let encoded = TsmWriter::encode_blocks(&blocks);
+        self.file_counter += 1;
+        let path = self.data_dir.join(format!("tsm_{:06}.tsm", self.file_counter));
+        std::fs::create_dir_all(&self.data_dir).ok()?;
+        std::fs::write(&path, &encoded).ok()?;
+        self.files.push(path.clone());
+        Some(path)
+    }
+
+    /// Query points for a series within `[start_ts, end_ts]` (inclusive).
+    /// Scans all TSM files; results are sorted by timestamp.
+    pub fn query(
+        &self,
+        series_key: &str,
+        start_ts: i64,
+        end_ts: i64,
+    ) -> Vec<TsPoint> {
+        let mut result = Vec::new();
+        for path in &self.files {
+            let data = match std::fs::read(path) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            let blocks = match TsmReader::decode_blocks(&data) {
+                Some(b) => b,
+                None => continue,
+            };
+            for block in &blocks {
+                if block.series_key != series_key {
+                    continue;
+                }
+                for (ts, val) in block.timestamps.iter().zip(block.values.iter()) {
+                    if *ts >= start_ts && *ts <= end_ts {
+                        result.push(TsPoint {
+                            timestamp: *ts,
+                            value: val.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        result.sort_by_key(|p| p.timestamp);
+        result
+    }
+
+    /// Paths of all TSM files on disk.
+    pub fn file_paths(&self) -> &[std::path::PathBuf] {
+        &self.files
+    }
+
+    /// Number of TSM files.
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+}
+
 // ── Tests ──
 
 #[cfg(test)]
