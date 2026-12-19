@@ -176,6 +176,8 @@ pub struct LsmEngine {
 
     /// Handle to the background WAL sync thread for graceful shutdown.
     wal_sync_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Handle to the background time-series migration thread for graceful shutdown.
+    ts_migration_handle: Mutex<Option<JoinHandle<()>>>,
 
     /// Serializes flush_memtable. Without it, two concurrent flushes both swap
     /// into the single `immutable_memtable` slot and the loser's entries are
@@ -518,6 +520,7 @@ impl LsmEngine {
 
         let ts_data_dir = options.data_dir.join("tsm");
         let _ = ts_data_dir; // TsmStore replaced by TieredStorage
+        let ts_migration_interval = options.ts_migration_interval_secs;
         let tiered_config = crate::tiered_storage::TieredConfig {
             data_dir: options.data_dir.join("tiered"),
             ..Default::default()
@@ -544,6 +547,7 @@ impl LsmEngine {
             memory_manager,
             shutdown: Arc::new(AtomicBool::new(false)),
             wal_sync_handle: Mutex::new(None),
+            ts_migration_handle: Mutex::new(None),
             flush_lock: Mutex::new(()),
             tiered: Arc::new(Mutex::new(tiered)),
         };
@@ -589,6 +593,36 @@ impl LsmEngine {
                 .unwrap_or_else(|e| e.into_inner()) = Some(h);
         }
 
+        // Spawn background time-series migration thread. Every
+        // ts_migration_interval_secs it drains the hot buffer into warm TSM
+        // files and archives aged warm files to the cold tier.
+        if ts_migration_interval > 0 {
+            let mig_tiered = engine.tiered.clone();
+            let mig_shutdown = engine.shutdown.clone();
+            let mig_handle = std::thread::Builder::new()
+                .name("ontodb-ts-migration".into())
+                .spawn(move || {
+                    let due = ts_migration_interval.saturating_mul(10); // 100ms ticks
+                    let mut ticks: u64 = 0;
+                    while !mig_shutdown.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        ticks = ticks.wrapping_add(1);
+                        if ticks >= due {
+                            ticks = 0;
+                            let mut ts = mig_tiered.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = ts.run_migration_tick();
+                        }
+                    }
+                })
+                .ok();
+            if let Some(h) = mig_handle {
+                *engine
+                    .ts_migration_handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(h);
+            }
+        }
+
         // Index rebuild is deferred to on-demand or background thread by caller.
         // This keeps startup fast (~1s) even with millions of index entries.
         // Indexes will be rebuilt on first query that needs them.
@@ -625,6 +659,18 @@ impl LsmEngine {
         {
             let _ = handle.join();
         }
+
+        // Wait for the time-series migration thread, then persist any
+        // buffered direct-API points still sitting in the tiered hot buffer.
+        if let Some(handle) = self
+            .ts_migration_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+        self.flush_ts();
 
         // Persist any dirty HNSW nodes before exiting so in-flight vector
         // inserts land in the file snapshot (documents remain the recovery
@@ -2942,6 +2988,18 @@ impl Drop for LsmEngine {
         {
             let _ = handle.join();
         }
+
+        // Stop the time-series migration thread and persist any buffered
+        // direct-API points left in the tiered hot buffer.
+        if let Some(handle) = self
+            .ts_migration_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+        self.flush_ts();
 
         // Flush any remaining WAL buffer to OS cache
         if let Some(mut ws) = self
@@ -8717,6 +8775,72 @@ mod tests {
             let val = engine.get(&format!("doc_{}", i).into_bytes()).unwrap();
             assert_eq!(val, Some(format!("val_{}", i).into_bytes()));
         }
+    }
+
+    #[test]
+    fn test_ts_points_survive_clean_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine = LsmEngine::open(StorageOptions {
+                data_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            })
+            .unwrap();
+            engine.put_ts_point("cpu.usage", 1000, crate::tsm::TsValue::Float(0.5));
+            engine.put_ts_point("cpu.usage", 2000, crate::tsm::TsValue::Float(0.7));
+            engine.shutdown();
+        }
+
+        let engine = LsmEngine::open(StorageOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let pts = engine.query_ts("cpu.usage", 0, 10_000);
+        assert_eq!(
+            pts.len(),
+            2,
+            "direct-API points must survive a clean shutdown"
+        );
+    }
+
+    #[test]
+    fn test_engine_migration_scheduler_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = LsmEngine::open(StorageOptions {
+            data_dir: dir.path().to_path_buf(),
+            ts_migration_interval_secs: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        engine.put_ts_point("cpu.usage", 1000, crate::tsm::TsValue::Float(0.5));
+        engine.put_ts_point("cpu.usage", 2000, crate::tsm::TsValue::Float(0.7));
+
+        // No explicit flush_ts: the scheduler must drain hot points into warm.
+        let warm_dir = dir.path().join("tiered").join("warm");
+        let mut flushed = false;
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let has_tsm = warm_dir.exists()
+                && std::fs::read_dir(&warm_dir)
+                    .map(|it| {
+                        it.filter_map(|e| e.ok())
+                            .any(|e| e.path().extension().map_or(false, |ext| ext == "tsm"))
+                    })
+                    .unwrap_or(false);
+            if has_tsm {
+                flushed = true;
+                break;
+            }
+        }
+        assert!(
+            flushed,
+            "migration scheduler should flush hot points to the warm tier"
+        );
+
+        let pts = engine.query_ts("cpu.usage", 0, 10_000);
+        assert_eq!(pts.len(), 2);
     }
 
     #[test]

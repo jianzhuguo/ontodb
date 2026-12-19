@@ -6,7 +6,9 @@
 //! Implements hot/warm/cold data tiering:
 //! - **Hot**: MemTable (in memory) — recent data, fast reads/writes
 //! - **Warm**: TSM files (SSD) — older data, compressed columnar format
-//! - **Cold**: Parquet files (HDD/object storage) — archived data, highly compressed
+//! - **Cold**: archived TSM files (capacity storage) — data is moved aside as-is.
+//!   Explicitly a TSM archive, not Parquet: the workspace carries no
+//!   parquet/arrow dependency, so the cold tier is a plain-file archive.
 //!
 //! Data automatically migrates between tiers based on age thresholds.
 //! Queries transparently read from all tiers.
@@ -55,7 +57,7 @@ pub enum Tier {
     Hot,
     /// TSM files on disk (SSD).
     Warm,
-    /// Parquet files (HDD/object storage).
+    /// Archived TSM files (capacity storage).
     Cold,
 }
 
@@ -304,6 +306,13 @@ impl TieredStorage {
         }
 
         Ok(())
+    }
+
+    /// Run one migration tick: drain the hot buffer into warm TSM files,
+    /// then archive warm files older than `warm_to_cold_secs` to the cold tier.
+    pub fn run_migration_tick(&mut self) -> Result<(), String> {
+        self.flush_hot_to_warm()?;
+        self.migrate_warm_to_cold()
     }
 
     /// Get storage statistics.
@@ -687,6 +696,45 @@ mod tests {
         assert_eq!(pts.len(), 5, "query must merge hot and warm points");
         let ts: Vec<i64> = pts.iter().map(|p| p.timestamp).collect();
         assert_eq!(ts, vec![1000, 1005, 1010, 1015, 1020], "merged results sorted by timestamp");
+    }
+
+    #[test]
+    fn test_migration_tick_flushes_and_migrates() {
+        let dir = tempfile::tempdir().expect("should be valid");
+        let config = TieredConfig {
+            data_dir: dir.path().to_path_buf(),
+            warm_to_cold_secs: 0, // every warm file qualifies for cold migration
+            ..Default::default()
+        };
+        let mut storage = TieredStorage::new(config).expect("should be valid");
+
+        for i in 0..5 {
+            storage
+                .write(
+                    "cpu.usage".to_string(),
+                    TsPoint {
+                        timestamp: 1000 + i,
+                        value: TsValue::Float(i as f64),
+                    },
+                )
+                .expect("should be valid");
+        }
+
+        storage.run_migration_tick().expect("should be valid");
+
+        // One tick drains hot into warm, then archives warm into cold.
+        let warm_files: Vec<_> = std::fs::read_dir(dir.path().join("warm"))
+            .expect("should be valid")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().map_or(false, |ext| ext == "tsm"))
+            .collect();
+        assert!(
+            warm_files.is_empty(),
+            "warm tier should be empty after a tick with warm_to_cold_secs=0"
+        );
+
+        let pts = storage.query("cpu.usage", 0, 10_000);
+        assert_eq!(pts.len(), 5, "tick must preserve all points in the cold tier");
     }
 
     #[test]

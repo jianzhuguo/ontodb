@@ -19,7 +19,7 @@
 //! - Each TSM file contains blocks of (timestamp, value) pairs for a single field
 //! - Blocks are sorted by time and compressed
 //! - An index at the end of the file maps (series_key, time_range) → block_offset
-//! - Hot data lives in MemTable, warm data in TSM files, cold data in Parquet
+//! - Hot data lives in MemTable, warm data in TSM files, cold data in archived TSM files
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

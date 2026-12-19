@@ -71,6 +71,11 @@ pub struct StorageOptions {
     /// in at startup: rebuild scans the whole keyspace for tens of minutes
     /// and must not compete with merge churn for disk and CPU.
     pub defer_compaction_until_rebuild_done: bool,
+
+    /// Interval in seconds between time-series migration ticks
+    /// (flush hot buffer to warm TSM files, then archive old warm files to
+    /// the cold tier). 0 disables the background scheduler.
+    pub ts_migration_interval_secs: u64,
 }
 
 impl Default for StorageOptions {
@@ -91,6 +96,7 @@ impl Default for StorageOptions {
             default_lambda: crate::value_meta::LAMBDA_2Y, // 2-year half-life by default
             value_scorer_enabled: false,                  // Disabled by default, must opt-in
             defer_compaction_until_rebuild_done: false, // Server opts in; tests keep immediate compaction
+            ts_migration_interval_secs: 300,            // 5-minute migration tick
         }
     }
 }
