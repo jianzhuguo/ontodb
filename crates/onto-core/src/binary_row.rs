@@ -20,6 +20,13 @@
 //! - String: [len: u32 LE] [utf8 bytes]
 //! - Object: [len: u32 LE] [nested binary row bytes]
 //! - Array: [len: u32 LE] [element_count: u32 LE] [elements...]
+//! - Timestamp: 8 bytes big-endian i64 (Unix nanoseconds) — same layout as Int,
+//!   distinct tag so time semantics survive serialization.
+//! - Date: [len: u32 LE] [utf8 `YYYY-MM-DD`] — same layout as String, distinct tag.
+//!
+//! Decoding maps Timestamp/Date back to the canonical JSON forms (ns i64 number /
+//! `YYYY-MM-DD` string) so downstream code keeps its existing representation;
+//! the tag itself carries the type metadata for fast-path consumers.
 
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -34,6 +41,23 @@ pub const TAG_FLOAT: u8 = 3;
 pub const TAG_STRING: u8 = 4;
 pub const TAG_OBJECT: u8 = 5;
 pub const TAG_ARRAY: u8 = 6;
+pub const TAG_TIMESTAMP: u8 = 7;
+pub const TAG_DATE: u8 = 8;
+
+/// Schema hint naming a temporal property at encode time, so the row tag
+/// preserves time semantics instead of collapsing to Int/String.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeHint {
+    /// UTC nanoseconds i64 (`DataType::Timestamp` canonical storage form).
+    Timestamp,
+    /// `YYYY-MM-DD` string (`DataType::Date` canonical storage form).
+    Date,
+}
+
+/// True when the tag carries temporal semantics (Timestamp or Date).
+pub fn is_temporal_tag(tag: u8) -> bool {
+    tag == TAG_TIMESTAMP || tag == TAG_DATE
+}
 
 /// A row stored in compact binary format. Wraps raw bytes with accessor methods.
 pub struct BinaryRow<'a> {
@@ -95,8 +119,8 @@ impl<'a> BinaryRow<'a> {
             let value_size = match type_tag {
                 TAG_NULL => 0,
                 TAG_BOOL => 1,
-                TAG_INT | TAG_FLOAT => 8,
-                TAG_STRING | TAG_OBJECT | TAG_ARRAY => {
+                TAG_INT | TAG_FLOAT | TAG_TIMESTAMP => 8,
+                TAG_STRING | TAG_OBJECT | TAG_ARRAY | TAG_DATE => {
                     if value_offset + 4 > data.len() {
                         return None;
                     }
@@ -251,12 +275,12 @@ impl<'a> BinaryRow<'a> {
         binary_to_serde_value(tag, raw)
     }
 
-    /// Get field as f64 (Int or Float). Returns None if not numeric.
+    /// Get field as f64 (Int, Timestamp or Float). Returns None if not numeric.
     pub fn get_f64(&self, name: &str) -> Option<f64> {
         let idx = self.find_field(name)?;
         let (tag, raw) = self.field_value_raw(idx);
         match tag {
-            TAG_INT => {
+            TAG_INT | TAG_TIMESTAMP => {
                 let arr: [u8; 8] = raw.try_into().ok()?;
                 Some(i64::from_be_bytes(arr) as f64)
             }
@@ -268,11 +292,11 @@ impl<'a> BinaryRow<'a> {
         }
     }
 
-    /// Get field as i64. Returns None if not an integer.
+    /// Get field as i64 (Int or Timestamp ns). Returns None if not an integer.
     pub fn get_i64(&self, name: &str) -> Option<i64> {
         let idx = self.find_field(name)?;
         let (tag, raw) = self.field_value_raw(idx);
-        if tag == TAG_INT {
+        if tag == TAG_INT || tag == TAG_TIMESTAMP {
             let arr: [u8; 8] = raw.try_into().ok()?;
             Some(i64::from_be_bytes(arr))
         } else {
@@ -280,11 +304,24 @@ impl<'a> BinaryRow<'a> {
         }
     }
 
-    /// Get field as string slice. Returns None if not a string.
+    /// Get a temporal field as Unix nanoseconds. Accepts `TAG_TIMESTAMP` and,
+    /// for legacy rows, `TAG_INT`.
+    pub fn get_ts_nanos(&self, name: &str) -> Option<i64> {
+        let idx = self.find_field(name)?;
+        let (tag, raw) = self.field_value_raw(idx);
+        if tag == TAG_TIMESTAMP || tag == TAG_INT {
+            let arr: [u8; 8] = raw.try_into().ok()?;
+            Some(i64::from_be_bytes(arr))
+        } else {
+            None
+        }
+    }
+
+    /// Get field as string slice. Returns None if not a string or date.
     pub fn get_str(&self, name: &str) -> Option<&str> {
         let idx = self.find_field(name)?;
         let (tag, raw) = self.field_value_raw(idx);
-        if tag == TAG_STRING {
+        if tag == TAG_STRING || tag == TAG_DATE {
             parse_string_value(raw)
         } else {
             None
@@ -371,7 +408,7 @@ pub fn binary_bytes_to_map(data: &[u8]) -> Option<Map<String, Value>> {
                 }
                 Value::Bool(data[value_offset] != 0)
             }
-            TAG_INT => {
+            TAG_INT | TAG_TIMESTAMP => {
                 if value_offset + 8 > data.len() {
                     return None;
                 }
@@ -389,7 +426,7 @@ pub fn binary_bytes_to_map(data: &[u8]) -> Option<Map<String, Value>> {
                     Value::Number(n)
                 }
             }
-            TAG_STRING => {
+            TAG_STRING | TAG_DATE => {
                 if value_offset + 4 > data.len() {
                     return None;
                 }
@@ -434,8 +471,8 @@ pub fn binary_bytes_to_map(data: &[u8]) -> Option<Map<String, Value>> {
         let value_size = match type_tag {
             TAG_NULL => 0,
             TAG_BOOL => 1,
-            TAG_INT | TAG_FLOAT => 8,
-            TAG_STRING | TAG_OBJECT | TAG_ARRAY => {
+            TAG_INT | TAG_FLOAT | TAG_TIMESTAMP => 8,
+            TAG_STRING | TAG_OBJECT | TAG_ARRAY | TAG_DATE => {
                 if value_offset + 4 > data.len() {
                     return None;
                 }
@@ -452,8 +489,15 @@ pub fn binary_bytes_to_map(data: &[u8]) -> Option<Map<String, Value>> {
 
 // ─── Conversion: JSON Map → Binary ───────────────────────────────────────
 
-/// Convert a `Map<String, Value>` to binary row bytes.
+/// Convert a `Map<String, Value>` to binary row bytes (schema-less).
 pub fn map_to_binary(map: &Map<String, Value>) -> Vec<u8> {
+    map_to_binary_typed(map, &HashMap::new())
+}
+
+/// Convert a `Map<String, Value>` to binary row bytes, applying `hints` so
+/// temporal properties keep their time semantics (`TAG_TIMESTAMP`/`TAG_DATE`)
+/// instead of collapsing to Int/String. Unhinted fields encode as before.
+pub fn map_to_binary_typed(map: &Map<String, Value>, hints: &HashMap<String, TimeHint>) -> Vec<u8> {
     let num_fields = map.len();
     let mut out = Vec::with_capacity(64 + num_fields * 20);
 
@@ -471,7 +515,10 @@ pub fn map_to_binary(map: &Map<String, Value>) -> Vec<u8> {
         name_lens.push(name.len() as u16);
         name_bytes.extend_from_slice(name);
 
-        let (tag, vbytes) = serde_value_to_binary(val);
+        let (tag, vbytes) = match hints.get(key.as_str()) {
+            Some(hint) => serde_value_to_binary_temporal(val, *hint),
+            None => serde_value_to_binary(val),
+        };
         type_tags.push(tag);
         value_bytes.extend_from_slice(&vbytes);
     }
@@ -488,6 +535,52 @@ pub fn map_to_binary(map: &Map<String, Value>) -> Vec<u8> {
     out.extend_from_slice(&value_bytes);
 
     out
+}
+
+/// Encode a temporal value under a schema hint, coercing to the canonical
+/// storage form (`Timestamp` → ns i64, `Date` → `YYYY-MM-DD`). Falls back to
+/// the untyped encoding when the value cannot be coerced; the write gate
+/// (`validate_value_type`) rejects those values separately.
+fn serde_value_to_binary_temporal(val: &Value, hint: TimeHint) -> (u8, Vec<u8>) {
+    match hint {
+        TimeHint::Timestamp => {
+            let ns = match val {
+                // Canonical form: already Unix nanoseconds.
+                Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+                Value::String(s) => {
+                    crate::time_series::Timestamp::parse_iso(s).map(|t| t.as_nanos())
+                }
+                _ => None,
+            };
+            match ns {
+                Some(v) => (TAG_TIMESTAMP, v.to_be_bytes().to_vec()),
+                None => serde_value_to_binary(val),
+            }
+        }
+        TimeHint::Date => {
+            // `parse_iso` accepts bare `YYYY-MM-DD` as well as full datetimes.
+            let ymd = match val {
+                Value::String(s) => {
+                    crate::time_series::Timestamp::parse_iso(s).map(|t| t.to_date())
+                }
+                Value::Number(n) => {
+                    let ns = n.as_i64().or_else(|| n.as_f64().map(|f| f as i64));
+                    ns.map(|v| crate::time_series::Timestamp::from_nanos(v).to_date())
+                }
+                _ => None,
+            };
+            match ymd {
+                Some(v) => {
+                    let b = v.as_bytes();
+                    let mut bytes = Vec::with_capacity(4 + b.len());
+                    bytes.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                    bytes.extend_from_slice(b);
+                    (TAG_DATE, bytes)
+                }
+                None => serde_value_to_binary(val),
+            }
+        }
+    }
 }
 
 /// Serialize a serde_json::Value to binary format. Returns (tag, bytes).
@@ -544,7 +637,7 @@ pub fn binary_to_serde_value(tag: u8, raw: &[u8]) -> Option<Value> {
     match tag {
         TAG_NULL => Some(Value::Null),
         TAG_BOOL => Some(Value::Bool(raw.first().is_some_and(|b| *b != 0))),
-        TAG_INT => {
+        TAG_INT | TAG_TIMESTAMP => {
             let arr: [u8; 8] = raw.get(..8)?.try_into().ok()?;
             Some(Value::Number(serde_json::Number::from(i64::from_be_bytes(
                 arr,
@@ -555,7 +648,7 @@ pub fn binary_to_serde_value(tag: u8, raw: &[u8]) -> Option<Value> {
             let f = f64::from_be_bytes(arr);
             serde_json::Number::from_f64(f).map(Value::Number)
         }
-        TAG_STRING => {
+        TAG_STRING | TAG_DATE => {
             let s = parse_string_value(raw)?;
             Some(Value::String(s.to_string()))
         }
@@ -626,12 +719,23 @@ pub fn binary_value_eq_serde(tag: u8, raw: &[u8], lit: &Value) -> bool {
         (TAG_NULL, _) => false,
         (_, Value::Null) => false,
         (TAG_BOOL, Value::Bool(b)) => raw.first().is_some_and(|v| (*v != 0) == *b),
-        (TAG_INT, Value::Number(n)) => {
+        (TAG_INT | TAG_TIMESTAMP, Value::Number(n)) => {
             if let Ok(arr) = raw.try_into() as Result<[u8; 8], _> {
                 let v = i64::from_be_bytes(arr);
                 (n.as_i64() == Some(v)) || (n.as_f64() == Some(v as f64))
             } else {
                 false
+            }
+        }
+        // Time-aware: compare a Timestamp field against an ISO literal in ns space.
+        (TAG_TIMESTAMP, Value::String(s)) => {
+            let Some(v) = raw.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()) else {
+                return false;
+            };
+            let stored = i64::from_be_bytes(v);
+            match crate::time_series::Timestamp::parse_iso(s) {
+                Some(t) => t.as_nanos() == stored,
+                None => false,
             }
         }
         (TAG_FLOAT, Value::Number(n)) => {
@@ -643,6 +747,15 @@ pub fn binary_value_eq_serde(tag: u8, raw: &[u8], lit: &Value) -> bool {
             }
         }
         (TAG_STRING, Value::String(s)) => parse_string_value(raw) == Some(s.as_str()),
+        (TAG_DATE, Value::String(s)) => {
+            let Some(stored) = parse_string_value(raw) else {
+                return false;
+            };
+            match crate::time_series::Timestamp::parse_iso(s) {
+                Some(t) => t.to_date() == stored,
+                None => stored == s.as_str(),
+            }
+        }
         _ => false,
     }
 }
@@ -651,7 +764,7 @@ pub fn binary_value_eq_serde(tag: u8, raw: &[u8], lit: &Value) -> bool {
 /// Returns Some(Ordering) or None if incomparable.
 pub fn binary_value_ord_serde(tag: u8, raw: &[u8], lit: &Value) -> Option<std::cmp::Ordering> {
     match (tag, lit) {
-        (TAG_INT, Value::Number(n)) => {
+        (TAG_INT | TAG_TIMESTAMP, Value::Number(n)) => {
             let arr: [u8; 8] = raw.try_into().ok()?;
             let v = i64::from_be_bytes(arr);
             if let Some(ni) = n.as_i64() {
@@ -661,6 +774,13 @@ pub fn binary_value_ord_serde(tag: u8, raw: &[u8], lit: &Value) -> Option<std::c
             } else {
                 None
             }
+        }
+        // Time-aware: order a Timestamp field against an ISO literal in ns space.
+        (TAG_TIMESTAMP, Value::String(s)) => {
+            let arr: [u8; 8] = raw.try_into().ok()?;
+            let v = i64::from_be_bytes(arr);
+            let t = crate::time_series::Timestamp::parse_iso(s)?;
+            Some(v.cmp(&t.as_nanos()))
         }
         (TAG_FLOAT, Value::Number(n)) => {
             let arr: [u8; 8] = raw.try_into().ok()?;
@@ -674,6 +794,13 @@ pub fn binary_value_ord_serde(tag: u8, raw: &[u8], lit: &Value) -> Option<std::c
             }
         }
         (TAG_STRING, Value::String(s)) => parse_string_value(raw).map(|v| v.cmp(s.as_str())),
+        (TAG_DATE, Value::String(s)) => {
+            let stored = parse_string_value(raw)?;
+            let rhs = crate::time_series::Timestamp::parse_iso(s)
+                .map(|t| t.to_date())
+                .unwrap_or_else(|| s.clone());
+            Some(stored.cmp(rhs.as_str()))
+        }
         _ => None,
     }
 }
@@ -775,5 +902,133 @@ mod tests {
         let (tag, raw) = row.field_value_raw(0);
         assert!(binary_value_eq_serde(tag, raw, &Value::Number(42.into())));
         assert!(!binary_value_eq_serde(tag, raw, &Value::Number(99.into())));
+    }
+
+    #[test]
+    fn temporal_tags_roundtrip_canonical_forms() {
+        // Canonical storage: Timestamp = ns i64, Date = "YYYY-MM-DD".
+        let mut hints = HashMap::new();
+        hints.insert("ts".to_string(), TimeHint::Timestamp);
+        hints.insert("d".to_string(), TimeHint::Date);
+
+        let mut map = Map::new();
+        map.insert("ts".into(), Value::Number(1_700_000_000_000_000_000i64.into()));
+        map.insert("d".into(), Value::String("2024-01-01".into()));
+        let binary = map_to_binary_typed(&map, &hints);
+        let row = BinaryRow::parse(&binary).unwrap();
+
+        // Tags carry the time semantics.
+        let ts_idx = row.find_field("ts").unwrap();
+        assert_eq!(row.field_type(ts_idx), TAG_TIMESTAMP);
+        let d_idx = row.find_field("d").unwrap();
+        assert_eq!(row.field_type(d_idx), TAG_DATE);
+        assert!(is_temporal_tag(row.field_type(ts_idx)));
+        assert!(is_temporal_tag(row.field_type(d_idx)));
+
+        // Decoded representation stays canonical (backward compatible).
+        let back = row.to_map().unwrap();
+        assert_eq!(back["ts"], map["ts"]);
+        assert_eq!(back["d"], map["d"]);
+
+        // Accessors see through the tags.
+        assert_eq!(row.get_ts_nanos("ts"), Some(1_700_000_000_000_000_000i64));
+        assert_eq!(row.get_i64("ts"), Some(1_700_000_000_000_000_000i64));
+        assert_eq!(row.get_str("d"), Some("2024-01-01"));
+    }
+
+    #[test]
+    fn temporal_typed_encode_coerces_iso_and_numbers() {
+        let mut hints = HashMap::new();
+        hints.insert("ts".to_string(), TimeHint::Timestamp);
+        hints.insert("d".to_string(), TimeHint::Date);
+
+        let mut map = Map::new();
+        // ISO string → ns i64 under the Timestamp tag.
+        map.insert("ts".into(), Value::String("2024-01-01T00:00:00Z".into()));
+        // Full datetime string → calendar date under the Date tag.
+        map.insert("d".into(), Value::String("2024-03-15T12:30:00Z".into()));
+        let binary = map_to_binary_typed(&map, &hints);
+        let row = BinaryRow::parse(&binary).unwrap();
+
+        let expected_ns = crate::time_series::Timestamp::parse_iso("2024-01-01T00:00:00Z")
+            .unwrap()
+            .as_nanos();
+        assert_eq!(row.field_type(row.find_field("ts").unwrap()), TAG_TIMESTAMP);
+        assert_eq!(row.get_ts_nanos("ts"), Some(expected_ns));
+        assert_eq!(row.field_type(row.find_field("d").unwrap()), TAG_DATE);
+        assert_eq!(row.get_str("d"), Some("2024-03-15"));
+    }
+
+    #[test]
+    fn temporal_typed_encode_falls_back_when_uncoercible() {
+        let mut hints = HashMap::new();
+        hints.insert("ts".to_string(), TimeHint::Timestamp);
+        hints.insert("d".to_string(), TimeHint::Date);
+
+        let mut map = Map::new();
+        map.insert("ts".into(), Value::Bool(true)); // not coercible
+        map.insert("d".into(), Value::String("not-a-date".into()));
+        let binary = map_to_binary_typed(&map, &hints);
+        let row = BinaryRow::parse(&binary).unwrap();
+
+        // Untyped fallback: Bool/String tags, values unchanged.
+        assert_eq!(row.field_type(row.find_field("ts").unwrap()), TAG_BOOL);
+        assert_eq!(row.field_type(row.find_field("d").unwrap()), TAG_STRING);
+        assert_eq!(row.get_str("d"), Some("not-a-date"));
+    }
+
+    #[test]
+    fn temporal_untyped_encode_still_works() {
+        // Schema-less path keeps old behavior (Int/String tags).
+        let mut map = Map::new();
+        map.insert("ts".into(), Value::Number(123i64.into()));
+        let binary = map_to_binary(&map);
+        let row = BinaryRow::parse(&binary).unwrap();
+        assert_eq!(row.field_type(row.find_field("ts").unwrap()), TAG_INT);
+        assert_eq!(row.get_i64("ts"), Some(123));
+    }
+
+    #[test]
+    fn temporal_value_eq_ord_time_aware() {
+        let mut hints = HashMap::new();
+        hints.insert("ts".to_string(), TimeHint::Timestamp);
+        hints.insert("d".to_string(), TimeHint::Date);
+
+        let mut map = Map::new();
+        map.insert("ts".into(), Value::String("2024-06-01T12:00:00Z".into()));
+        map.insert("d".into(), Value::String("2024-06-01".into()));
+        let binary = map_to_binary_typed(&map, &hints);
+        let row = BinaryRow::parse(&binary).unwrap();
+
+        let (ts_tag, ts_raw) = row.field_value_raw(row.find_field("ts").unwrap());
+        assert!(binary_value_eq_serde(
+            ts_tag,
+            ts_raw,
+            &Value::String("2024-06-01T12:00:00Z".into())
+        ));
+        assert!(!binary_value_eq_serde(
+            ts_tag,
+            ts_raw,
+            &Value::String("2024-06-01T12:00:01Z".into())
+        ));
+        let ord = binary_value_ord_serde(
+            ts_tag,
+            ts_raw,
+            &Value::String("2024-06-01T11:00:00Z".into()),
+        );
+        assert_eq!(ord, Some(std::cmp::Ordering::Greater));
+
+        let (d_tag, d_raw) = row.field_value_raw(row.find_field("d").unwrap());
+        assert!(binary_value_eq_serde(
+            d_tag,
+            d_raw,
+            &Value::String("2024-06-01".into())
+        ));
+        // A full datetime literal also matches its calendar date.
+        assert!(binary_value_eq_serde(
+            d_tag,
+            d_raw,
+            &Value::String("2024-06-01T15:45:00Z".into())
+        ));
     }
 }

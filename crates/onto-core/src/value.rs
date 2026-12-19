@@ -18,6 +18,11 @@ pub enum OntoValue {
     Bytes(Vec<u8>),
     Array(Vec<OntoValue>),
     Object(Vec<(String, OntoValue)>),
+    /// UTC timestamp as Unix nanoseconds (canonical `DataType::Timestamp` form).
+    /// Distinct from `Int64` so time semantics survive serialization.
+    Timestamp(i64),
+    /// Calendar date as `YYYY-MM-DD` (canonical `DataType::Date` form).
+    Date(String),
 }
 
 impl OntoValue {
@@ -32,6 +37,8 @@ impl OntoValue {
             OntoValue::Bytes(_) => "bytes",
             OntoValue::Array(_) => "array",
             OntoValue::Object(_) => "object",
+            OntoValue::Timestamp(_) => "timestamp",
+            OntoValue::Date(_) => "date",
         }
     }
 
@@ -76,6 +83,12 @@ impl From<&str> for OntoValue {
     }
 }
 
+impl From<crate::time_series::Timestamp> for OntoValue {
+    fn from(t: crate::time_series::Timestamp) -> Self {
+        OntoValue::Timestamp(t.as_nanos())
+    }
+}
+
 impl From<serde_json::Value> for OntoValue {
     fn from(v: serde_json::Value) -> Self {
         match v {
@@ -117,6 +130,28 @@ mod tests {
         assert_eq!(OntoValue::Bytes(vec![1, 2]).type_name(), "bytes");
         assert_eq!(OntoValue::Array(vec![]).type_name(), "array");
         assert_eq!(OntoValue::Object(vec![]).type_name(), "object");
+        assert_eq!(OntoValue::Timestamp(0).type_name(), "timestamp");
+        assert_eq!(OntoValue::Date("2024-01-01".into()).type_name(), "date");
+    }
+
+    #[test]
+    fn test_temporal_variants_roundtrip() {
+        let ts = crate::time_series::Timestamp::from_nanos(1_700_000_000_000_000_000);
+        let vals = vec![
+            OntoValue::from(ts),
+            OntoValue::Timestamp(-1),
+            OntoValue::Date("2024-01-01".into()),
+        ];
+        for val in vals {
+            let bytes = val.to_bytes();
+            let restored = OntoValue::from_bytes(&bytes).expect("should be valid");
+            assert_eq!(val, restored);
+            // Time semantics survive: not collapsed to Int64/String.
+            match &restored {
+                OntoValue::Timestamp(_) | OntoValue::Date(_) => {}
+                other => panic!("temporal variant lost: {:?}", other),
+            }
+        }
     }
 
     #[test]

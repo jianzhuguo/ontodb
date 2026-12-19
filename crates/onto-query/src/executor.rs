@@ -216,29 +216,30 @@ fn eval_binary_filter(row: &BinaryRow, expr: &FilterExpr) -> Option<bool> {
 /// Compare binary field value with a LiteralValue for equality.
 fn binary_lit_eq(tag: u8, raw: &[u8], lit: &LiteralValue) -> bool {
     use onto_core::binary_row::{
-        parse_string_value, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_STRING,
+        parse_string_value, TAG_BOOL, TAG_DATE, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_STRING,
+        TAG_TIMESTAMP,
     };
     match (tag, lit) {
         (TAG_NULL, LiteralValue::Null) => true,
         (TAG_NULL, _) => false,
         (_, LiteralValue::Null) => false,
         (TAG_BOOL, LiteralValue::Bool(b)) => raw.first().is_some_and(|v| (*v != 0) == *b),
-        (TAG_INT, LiteralValue::Int(n)) => {
+        (TAG_INT | TAG_TIMESTAMP, LiteralValue::Int(n)) => {
             if let Ok(arr) = <[u8; 8]>::try_from(raw) {
                 i64::from_be_bytes(arr) == *n
             } else {
                 false
             }
         }
-        (TAG_INT, LiteralValue::Float(n)) => {
+        (TAG_INT | TAG_TIMESTAMP, LiteralValue::Float(n)) => {
             if let Ok(arr) = <[u8; 8]>::try_from(raw) {
                 (i64::from_be_bytes(arr) as f64) == *n
             } else {
                 false
             }
         }
-        // ---- Cross-type: TAG_INT vs Stringtry parsing string as number -------
-        (TAG_INT, LiteralValue::String(s)) => {
+        // ---- Cross-type: TAG_INT/TAG_TIMESTAMP vs String-----------------------
+        (TAG_INT | TAG_TIMESTAMP, LiteralValue::String(s)) => {
             if let Ok(arr) = <[u8; 8]>::try_from(raw) {
                 let int_val = i64::from_be_bytes(arr);
                 // Try parsing string as i64, then as f64
@@ -285,7 +286,7 @@ fn binary_lit_eq(tag: u8, raw: &[u8], lit: &LiteralValue) -> bool {
         }
         (TAG_STRING, LiteralValue::String(s)) => parse_string_value(raw) == Some(s.as_str()),
         // ---- Cross-type: TAG_STRING vs Intcompare string representation ------
-        (TAG_STRING, LiteralValue::Int(n)) => {
+        (TAG_STRING | TAG_DATE, LiteralValue::Int(n)) => {
             if let Some(s) = parse_string_value(raw) {
                 s == n.to_string()
             } else {
@@ -293,11 +294,21 @@ fn binary_lit_eq(tag: u8, raw: &[u8], lit: &LiteralValue) -> bool {
             }
         }
         // ---- Cross-type: TAG_STRING vs Floatcompare string representation ----
-        (TAG_STRING, LiteralValue::Float(n)) => {
+        (TAG_STRING | TAG_DATE, LiteralValue::Float(n)) => {
             if let Some(s) = parse_string_value(raw) {
                 s == n.to_string()
             } else {
                 false
+            }
+        }
+        // ---- Time-aware: TAG_DATE vs String (calendar-date normalization) ----
+        (TAG_DATE, LiteralValue::String(s)) => {
+            let Some(stored) = parse_string_value(raw) else {
+                return false;
+            };
+            match onto_core::time_series::Timestamp::parse_iso(s) {
+                Some(t) => t.to_date() == stored,
+                None => stored == s.as_str(),
             }
         }
         _ => false,
@@ -306,18 +317,18 @@ fn binary_lit_eq(tag: u8, raw: &[u8], lit: &LiteralValue) -> bool {
 
 /// Compare binary field value with a LiteralValue for ordering.
 fn binary_lit_ord(tag: u8, raw: &[u8], lit: &LiteralValue) -> Option<std::cmp::Ordering> {
-    use onto_core::binary_row::{parse_string_value, TAG_FLOAT, TAG_INT, TAG_STRING};
+    use onto_core::binary_row::{parse_string_value, TAG_DATE, TAG_FLOAT, TAG_INT, TAG_STRING, TAG_TIMESTAMP};
     match (tag, lit) {
-        (TAG_INT, LiteralValue::Int(n)) => {
+        (TAG_INT | TAG_TIMESTAMP, LiteralValue::Int(n)) => {
             let arr: [u8; 8] = raw.try_into().ok()?;
             Some(i64::from_be_bytes(arr).cmp(n))
         }
-        (TAG_INT, LiteralValue::Float(n)) => {
+        (TAG_INT | TAG_TIMESTAMP, LiteralValue::Float(n)) => {
             let arr: [u8; 8] = raw.try_into().ok()?;
             (i64::from_be_bytes(arr) as f64).partial_cmp(n)
         }
-        // ---- Cross-type: TAG_INT vs Stringparse string as number -------------
-        (TAG_INT, LiteralValue::String(s)) => {
+        // ---- Cross-type: TAG_INT/TAG_TIMESTAMP vs String-----------------------
+        (TAG_INT | TAG_TIMESTAMP, LiteralValue::String(s)) => {
             let arr: [u8; 8] = raw.try_into().ok()?;
             let int_val = i64::from_be_bytes(arr);
             if let Ok(n) = s.parse::<i64>() {
@@ -351,14 +362,22 @@ fn binary_lit_ord(tag: u8, raw: &[u8], lit: &LiteralValue) -> Option<std::cmp::O
         }
         (TAG_STRING, LiteralValue::String(s)) => parse_string_value(raw).map(|v| v.cmp(s.as_str())),
         // ---- Cross-type: TAG_STRING vs Intcompare as strings -----------------
-        (TAG_STRING, LiteralValue::Int(n)) => {
+        (TAG_STRING | TAG_DATE, LiteralValue::Int(n)) => {
             let s = parse_string_value(raw)?;
             Some(s.cmp(&n.to_string()))
         }
         // ---- Cross-type: TAG_STRING vs Floatcompare as strings ---------------
-        (TAG_STRING, LiteralValue::Float(n)) => {
+        (TAG_STRING | TAG_DATE, LiteralValue::Float(n)) => {
             let s = parse_string_value(raw)?;
             Some(s.cmp(&n.to_string()))
+        }
+        // ---- Time-aware: TAG_DATE vs String (calendar-date normalization) ----
+        (TAG_DATE, LiteralValue::String(s)) => {
+            let stored = parse_string_value(raw)?;
+            let rhs = onto_core::time_series::Timestamp::parse_iso(s)
+                .map(|t| t.to_date())
+                .unwrap_or_else(|| s.clone());
+            Some(stored.cmp(rhs.as_str()))
         }
         _ => None,
     }
@@ -367,6 +386,37 @@ fn binary_lit_ord(tag: u8, raw: &[u8], lit: &LiteralValue) -> Option<std::cmp::O
 /// Convert a document to storage bytes. Uses binary format for fast scan/filter.
 fn doc_to_storage_bytes(doc: &Map<String, Value>) -> Vec<u8> {
     onto_core::binary_row::map_to_binary(doc)
+}
+
+/// Convert a document to storage bytes with schema temporal hints, so
+/// Timestamp/Date properties keep their type tags (`TAG_TIMESTAMP`/`TAG_DATE`)
+/// instead of collapsing to Int/String.
+fn doc_to_storage_bytes_typed(
+    doc: &Map<String, Value>,
+    hints: &HashMap<String, onto_core::binary_row::TimeHint>,
+) -> Vec<u8> {
+    onto_core::binary_row::map_to_binary_typed(doc, hints)
+}
+
+/// Collect `TimeHint`s for the temporal properties of a class from its
+/// ontology property list. Non-temporal properties are ignored.
+fn temporal_hints_from_props(
+    props: &[&onto_ontology::Property],
+) -> HashMap<String, onto_core::binary_row::TimeHint> {
+    use onto_core::binary_row::TimeHint;
+    let mut hints = HashMap::new();
+    for p in props {
+        match p.range {
+            onto_ontology::DataType::Timestamp => {
+                hints.insert(p.name.clone(), TimeHint::Timestamp);
+            }
+            onto_ontology::DataType::Date => {
+                hints.insert(p.name.clone(), TimeHint::Date);
+            }
+            _ => {}
+        }
+    }
+    hints
 }
 
 /// Parse storage bytes back to a Map. Handles both binary and legacy JSON formats.
@@ -16146,7 +16196,8 @@ impl QueryExecutor {
                                     doc.insert(col.clone(), self.literal_to_json(assign_val));
                                 }
                                 let doc = self.validate_document(engine, class, &doc)?;
-                                let new_value = doc_to_storage_bytes(&doc);
+                                let hints = self.temporal_hints_for(engine, class);
+                                let new_value = doc_to_storage_bytes_typed(&doc, &hints);
                                 engine.txn_put(txn_id, key, new_value)?;
                                 return Ok(QueryResult::Success(
                                     "1 row updated (upsert)".to_string(),
@@ -16211,7 +16262,8 @@ impl QueryExecutor {
                                         doc.insert(col.clone(), self.literal_to_json(assign_val));
                                     }
                                     let doc = self.validate_document(engine, class, &doc)?;
-                                    let new_value = doc_to_storage_bytes(&doc);
+                                    let hints = self.temporal_hints_for(engine, class);
+                                    let new_value = doc_to_storage_bytes_typed(&doc, &hints);
                                     engine.txn_put(txn_id, key, new_value)?;
                                     total += 1;
                                     continue;
@@ -16486,7 +16538,8 @@ impl QueryExecutor {
                             doc.insert(col.clone(), json_val);
                         }
                         let doc = self.validate_document(engine, class, &doc)?;
-                        let new_value = doc_to_storage_bytes(&doc);
+                        let hints = self.temporal_hints_for(engine, class);
+                        let new_value = doc_to_storage_bytes_typed(&doc, &hints);
                         engine.txn_put(txn_id, pk.as_bytes().to_vec(), new_value)?;
                         updated += 1;
                     }
@@ -18582,7 +18635,8 @@ impl QueryExecutor {
         self.validate_unique_constraints(engine, class, &doc)?;
 
         doc.remove("__pk__"); // Don't persist the virtual pk column
-        let value = doc_to_storage_bytes(&doc);
+        let hints = self.temporal_hints_for(engine, class);
+        let value = doc_to_storage_bytes_typed(&doc, &hints);
 
         // Sync to graph store (unified entity anchor)
         if let Some(ref graph) = self.graph {
@@ -18698,7 +18752,7 @@ impl QueryExecutor {
             ImportFormat::Csv => self.parse_csv_to_entries(class, &content)?,
             ImportFormat::Json => self.parse_json_to_entries(class, &content)?,
         };
-        self.validate_rows(engine, class, &entries)?;
+        let entries = self.validate_rows(engine, class, &entries)?;
 
         // Use transaction for atomic COPY with crash recovery
         let txn_id = engine.begin_txn();
@@ -18909,7 +18963,7 @@ impl QueryExecutor {
         }
 
         // Batch insert into transaction buffer
-        self.validate_rows(engine, class, &batch)?;
+        let batch = self.validate_rows(engine, class, &batch)?;
         let imported = engine
             .txn_put_batch(txn_id, batch)
             .map_err(|e| CoreError::InvalidArgument(format!("batch insert error: {}", e)))?
@@ -19013,7 +19067,7 @@ impl QueryExecutor {
             }
         }
 
-        self.validate_rows(engine, class, &batch)?;
+        let batch = self.validate_rows(engine, class, &batch)?;
         let imported = engine
             .txn_put_batch(txn_id, batch)
             .map_err(|e| CoreError::InvalidArgument(format!("batch insert error: {}", e)))?
@@ -19066,7 +19120,7 @@ impl QueryExecutor {
             }
         }
 
-        self.validate_rows(engine, class, &batch)?;
+        let batch = self.validate_rows(engine, class, &batch)?;
         let imported = engine
             .txn_put_batch(txn_id, batch)
             .map_err(|e| CoreError::InvalidArgument(format!("batch insert error: {}", e)))?
@@ -21138,28 +21192,41 @@ impl QueryExecutor {
     /// Validates serialized rows against the class schema before a bulk write
     /// (COPY/IMPORT). The class's ontology is resolved once and applied to
     /// every row; a violation fails the whole batch with its row number —
-/// matching INSERT/UPDATE strictness, so bad source data is fixed instead
+    /// matching INSERT/UPDATE strictness, so bad source data is fixed instead
     /// of silently dropped.
+    ///
+    /// Returns the batch with values re-encoded under temporal hints, so
+    /// Timestamp/Date columns keep their type tags in storage (rows are also
+    /// normalized to canonical temporal forms here).
     fn validate_rows(
         &self,
         engine: &LsmEngine,
         class: &str,
         rows: &[(Vec<u8>, Vec<u8>)],
-    ) -> Result<()> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         if rows.is_empty() {
-            return Ok(());
+            return Ok(rows.to_vec());
         }
         let ontology = self
             .ontology_store
             .find_ontology_for_class_global(engine, class)?;
-        for (i, (_key, value)) in rows.iter().enumerate() {
+        let hints = match &ontology {
+            Some(o) => temporal_hints_from_props(&o.get_class_properties(class)),
+            None => HashMap::new(),
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (i, (key, value)) in rows.iter().enumerate() {
             let Some(doc) = storage_bytes_to_doc(value) else {
+                // Leave undecodable rows untouched; the read path handles them.
+                out.push((key.clone(), value.clone()));
                 continue;
             };
-            self.validate_document_with(engine, class, &doc, ontology.as_ref())
-                .map_err(|e| CoreError::InvalidArgument(format!("row {}: {}", i + 1, e)))?;
+            let normalized =
+                self.validate_document_with(engine, class, &doc, ontology.as_ref())
+                    .map_err(|e| CoreError::InvalidArgument(format!("row {}: {}", i + 1, e)))?;
+            out.push((key.clone(), doc_to_storage_bytes_typed(&normalized, &hints)));
         }
-        Ok(())
+        Ok(out)
     }
 
     /// Checks: class exists, required fields present, type compatibility.
@@ -21175,6 +21242,25 @@ impl QueryExecutor {
             .ontology_store
             .find_ontology_for_class_global(engine, class)?;
         self.validate_document_with(engine, class, doc, ontology.as_ref())
+    }
+
+    /// Resolve temporal type hints for a class from its ontology (empty if
+    /// the class has no ontology or no temporal properties). Used at write
+    /// time so BinaryRow tags preserve Timestamp/Date semantics.
+    fn temporal_hints_for(
+        &self,
+        engine: &LsmEngine,
+        class: &str,
+    ) -> HashMap<String, onto_core::binary_row::TimeHint> {
+        let ontology = self
+            .ontology_store
+            .find_ontology_for_class_global(engine, class)
+            .ok()
+            .flatten();
+        match ontology {
+            Some(o) => temporal_hints_from_props(&o.get_class_properties(class)),
+            None => HashMap::new(),
+        }
     }
 
     /// [`Self::validate_document`] with a pre-resolved ontology. Bulk write
