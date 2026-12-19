@@ -16651,10 +16651,74 @@ impl QueryExecutor {
     fn columns_have_aggregates(columns: &SelectColumns) -> bool {
         match columns {
             SelectColumns::All => false,
-            SelectColumns::Columns(items) => items
-                .iter()
-                .any(|item| matches!(item, SelectItem::Aggregate(_))),
+            SelectColumns::Columns(items) => items.iter().any(|item| match item {
+                SelectItem::Aggregate(_) => true,
+                SelectItem::Expression(e) => Self::is_ts_aggregate_expr(e),
+                _ => false,
+            }),
         }
+    }
+
+    /// A TS_* function call whose arguments reference columns is an aggregate
+    /// (collects values across rows); one with only literal args (e.g. an
+    /// array literal) stays a per-row scalar.
+    fn is_ts_aggregate_expr(expr: &ValueExpr) -> bool {
+        match expr {
+            ValueExpr::Function { name, args } => {
+                name.starts_with("TS_")
+                    && args.iter().any(|a| matches!(a, ValueExpr::Column(_)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Collect one column's values from a group of rows into a JSON array.
+    fn collect_column_values(rows: &[&Map<String, Value>], col: &str) -> Value {
+        Value::Array(
+            rows.iter()
+                .filter_map(|row| Self::resolve_column_value(row, col))
+                .map(|s| {
+                    // Try numeric first so downstream f64 extraction works.
+                    if let Ok(i) = s.parse::<i64>() {
+                        Value::Number(i.into())
+                    } else if let Ok(f) = s.parse::<f64>() {
+                        serde_json::Number::from_f64(f)
+                            .map(Value::Number)
+                            .unwrap_or(Value::String(s.clone()))
+                    } else {
+                        Value::String(s.clone())
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Collect two columns in parallel, sort by the first (ts), return second (value).
+    fn collect_ts_sorted_values(
+        rows: &[&Map<String, Value>],
+        ts_col: &str,
+        val_col: &str,
+    ) -> Value {
+        let mut pairs: Vec<(f64, Value)> = rows
+            .iter()
+            .filter_map(|row| {
+                let ts_str = Self::resolve_column_value(row, ts_col)?;
+                let val_str = Self::resolve_column_value(row, val_col)?;
+                let ts = ts_str.parse::<f64>().ok()?;
+                let val = if let Ok(i) = val_str.parse::<i64>() {
+                    Value::Number(i.into())
+                } else if let Ok(f) = val_str.parse::<f64>() {
+                    serde_json::Number::from_f64(f)
+                        .map(Value::Number)
+                        .unwrap_or(Value::String(val_str.clone()))
+                } else {
+                    Value::String(val_str.clone())
+                };
+                Some((ts, val))
+            })
+            .collect();
+        pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        Value::Array(pairs.into_iter().map(|(_, v)| v).collect())
     }
 
     /// Check if a column list contains both "source" and "target" (relation table pattern).
@@ -16755,8 +16819,70 @@ impl QueryExecutor {
                             // Window functions are handled separately after aggregation
                             // Skip for now in GROUP BY context
                         }
-                        SelectItem::Expression(_expr) => {
-                            // Expressions are evaluated during projection
+                        SelectItem::Expression(expr) => {
+                            // TS_* functions with column args are aggregates:
+                            // collect values across group rows and delegate
+                            // to the scalar implementation.
+                            if let ValueExpr::Function { name, args } = expr {
+                                if name.starts_with("TS_")
+                                    && args
+                                        .iter()
+                                        .any(|a| matches!(a, ValueExpr::Column(_)))
+                                {
+                                    let col_names: Vec<&str> = args
+                                        .iter()
+                                        .filter_map(|a| match a {
+                                            ValueExpr::Column(c) => Some(c.as_str()),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    let lit_vals: Vec<Value> = args
+                                        .iter()
+                                        .filter_map(|a| match a {
+                                            ValueExpr::Literal(l) => {
+                                                Some(Self::literal_to_json_static(l))
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    let mut call_args: Vec<Value> = Vec::new();
+                                    if name == "TS_DTW" {
+                                        // TS_DTW(a_col, b_col): two sequences.
+                                        for c in &col_names {
+                                            call_args.push(
+                                                Self::collect_column_values(group_rows, c),
+                                            );
+                                        }
+                                    } else if col_names.len() >= 2 {
+                                        // TS_X(ts_col, value_col, …):
+                                        // sort by ts_col before computing.
+                                        call_args.push(
+                                            Self::collect_ts_sorted_values(
+                                                group_rows,
+                                                col_names[0],
+                                                col_names[1],
+                                            ),
+                                        );
+                                    } else {
+                                        // Single column: collect values.
+                                        call_args.push(Self::collect_column_values(
+                                            group_rows,
+                                            col_names[0],
+                                        ));
+                                    }
+                                    call_args.extend(lit_vals);
+                                    let val = Self::eval_builtin_function(
+                                        name,
+                                        &call_args,
+                                    )
+                                    .unwrap_or(Value::Null);
+                                    let out_name =
+                                        Self::value_expr_default_name(expr);
+                                    result_row.insert(out_name, val);
+                                    continue;
+                                }
+                            }
+                            // Non-TS expressions are evaluated during projection
                         }
                     }
                 }
@@ -29968,6 +30094,198 @@ mod tests {
         // Sanity: the ontology really typed these fields.
         let dt = DataType::from_str("TIMESTAMP");
         assert_eq!(dt, Some(DataType::Timestamp));
+    }
+
+    // ---- Phase 2: TS_* function wiring (parser → executor) ---------------
+
+    /// Helper: insert (ts, v) rows and flush.
+    fn insert_ts_rows(executor: &QueryExecutor, rows: &[(i64, f64)]) {
+        for (ts, v) in rows {
+            let ast = QueryAst::Insert {
+                class: "Sensor".to_string(),
+                columns: vec!["ts".to_string(), "v".to_string()],
+                values: vec![LiteralValue::Int(*ts), LiteralValue::Float(*v)],
+            };
+            executor.execute(&ast).unwrap();
+        }
+        executor.engine().flush_all().unwrap();
+    }
+
+    #[test]
+    fn test_ts_functions_parse_in_select() {
+        // All TS_* names must be accepted by the parser (not "unknown function").
+        let fns = [
+            "TS_MEAN", "TS_STDDEV", "TS_MIN", "TS_MAX", "TS_COUNT", "TS_SUM",
+            "TS_MEDIAN", "TS_PERCENTILE", "TS_ANOMALY_DETECT", "TS_DTW",
+        ];
+        for f in &fns {
+            let sql = format!("SELECT {f}(v) FROM Sensor");
+            let ast = QueryParser::parse(&sql);
+            assert!(ast.is_ok(), "{f} should parse: {ast:?}");
+        }
+    }
+
+    #[test]
+    fn test_ts_aggregate_single_column() {
+        let (executor, _dir) = setup();
+        let ast = QueryParser::parse(
+            "CREATE ONTOLOGY tsdb (CLASS Sensor, PROPERTY ts DOMAIN Sensor RANGE TIMESTAMP, PROPERTY v DOMAIN Sensor RANGE FLOAT64)",
+        ).unwrap();
+        executor.execute(&ast).unwrap();
+        insert_ts_rows(&executor, &[(1_000_000_000, 1.0), (2_000_000_000, 2.0), (3_000_000_000, 3.0)]);
+
+        let run = |sql: &str| -> Vec<serde_json::Map<String, serde_json::Value>> {
+            let ast = QueryParser::parse(sql).unwrap();
+            match executor.execute(&ast).unwrap() {
+                QueryResult::Rows(rows) => rows,
+                other => panic!("expected Rows for {sql}, got {other:?}"),
+            }
+        };
+
+        // TS_MEAN(v) aggregates across all rows.
+        // Output column name = function name lowercased (value_expr_default_name).
+        let rows = run("SELECT TS_MEAN(v) FROM Sensor");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["ts_mean"].as_f64(), Some(2.0), "got {rows:?}");
+
+        // TS_SUM(v)
+        let rows = run("SELECT TS_SUM(v) FROM Sensor");
+        assert_eq!(rows[0]["ts_sum"].as_f64(), Some(6.0), "got {rows:?}");
+
+        // TS_MIN / TS_MAX
+        let rows = run("SELECT TS_MIN(v) FROM Sensor");
+        assert_eq!(rows[0]["ts_min"].as_f64(), Some(1.0), "got {rows:?}");
+        let rows = run("SELECT TS_MAX(v) FROM Sensor");
+        assert_eq!(rows[0]["ts_max"].as_f64(), Some(3.0), "got {rows:?}");
+
+        // TS_COUNT
+        let rows = run("SELECT TS_COUNT(v) FROM Sensor");
+        assert_eq!(rows[0]["ts_count"].as_i64(), Some(3), "got {rows:?}");
+
+        // TS_MEDIAN
+        let rows = run("SELECT TS_MEDIAN(v) FROM Sensor");
+        assert_eq!(rows[0]["ts_median"].as_f64(), Some(2.0), "got {rows:?}");
+    }
+
+    #[test]
+    fn test_ts_aggregate_two_column_sorted() {
+        let (executor, _dir) = setup();
+        let ast = QueryParser::parse(
+            "CREATE ONTOLOGY tsdb (CLASS Sensor, PROPERTY ts DOMAIN Sensor RANGE TIMESTAMP, PROPERTY v DOMAIN Sensor RANGE FLOAT64)",
+        ).unwrap();
+        executor.execute(&ast).unwrap();
+        // Insert out of order — two-column form must sort by ts.
+        insert_ts_rows(&executor, &[(3_000_000_000, 30.0), (1_000_000_000, 10.0), (2_000_000_000, 20.0)]);
+
+        let run = |sql: &str| -> Vec<serde_json::Map<String, serde_json::Value>> {
+            let ast = QueryParser::parse(sql).unwrap();
+            match executor.execute(&ast).unwrap() {
+                QueryResult::Rows(rows) => rows,
+                other => panic!("expected Rows for {sql}, got {other:?}"),
+            }
+        };
+
+        // TS_MEAN(ts, v): sorted by ts then averaged.
+        let rows = run("SELECT TS_MEAN(ts, v) FROM Sensor");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["ts_mean"].as_f64(), Some(20.0), "got {rows:?}");
+
+        // TS_MEDIAN(ts, v) with 3 values → middle after sort.
+        let rows = run("SELECT TS_MEDIAN(ts, v) FROM Sensor");
+        assert_eq!(rows[0]["ts_median"].as_f64(), Some(20.0), "got {rows:?}");
+    }
+
+    #[test]
+    fn test_ts_aggregate_with_group_by() {
+        let (executor, _dir) = setup();
+        let ast = QueryParser::parse(
+            "CREATE ONTOLOGY tsdb (CLASS Sensor, PROPERTY ts DOMAIN Sensor RANGE TIMESTAMP, PROPERTY v DOMAIN Sensor RANGE FLOAT64, PROPERTY dev DOMAIN Sensor RANGE STRING)",
+        ).unwrap();
+        executor.execute(&ast).unwrap();
+        // Two groups: dev=a and dev=b.
+        for (ts, v, dev) in [
+            (1_000_000_000i64, 1.0f64, "a"),
+            (2_000_000_000, 2.0, "a"),
+            (3_000_000_000, 3.0, "a"),
+            (6_000_000_000, 10.0, "b"),
+            (7_000_000_000, 20.0, "b"),
+        ] {
+            let ast = QueryAst::Insert {
+                class: "Sensor".to_string(),
+                columns: vec!["ts".to_string(), "v".to_string(), "dev".to_string()],
+                values: vec![
+                    LiteralValue::Int(ts),
+                    LiteralValue::Float(v),
+                    LiteralValue::String(dev.to_string()),
+                ],
+            };
+            executor.execute(&ast).unwrap();
+        }
+        executor.engine().flush_all().unwrap();
+
+        let ast = QueryParser::parse(
+            "SELECT dev, TS_MEAN(v) FROM Sensor GROUP BY dev",
+        ).unwrap();
+        let result = executor.execute(&ast).unwrap();
+        let rows = match result {
+            QueryResult::Rows(rows) => rows,
+            other => panic!("expected Rows, got {other:?}"),
+        };
+        assert_eq!(rows.len(), 2, "expected 2 groups, got {rows:?}");
+        // dev=a: mean(1,2,3) = 2.0; dev=b: mean(10,20) = 15.0.
+        let means: Vec<f64> = rows
+            .iter()
+            .filter_map(|r| r.get("ts_mean").and_then(|v| v.as_f64()))
+            .collect();
+        assert!(means.contains(&2.0), "dev=a mean: {means:?}");
+        assert!(means.contains(&15.0), "dev=b mean: {means:?}");
+    }
+
+    #[test]
+    fn test_ts_array_literal_backward_compat() {
+        // eval_builtin_function's array form (Value::Array) must keep working
+        // for programmatic callers even though SQL has no array literal syntax.
+        let arr = Value::Array(vec![json!(1.0), json!(2.0), json!(3.0)]);
+        let v = QueryExecutor::eval_builtin_function("TS_MEAN", &[arr.clone()]).unwrap();
+        assert_eq!(v.as_f64(), Some(2.0));
+        let v = QueryExecutor::eval_builtin_function("TS_MEDIAN", &[arr]).unwrap();
+        assert_eq!(v.as_f64(), Some(2.0));
+    }
+
+    #[test]
+    fn test_ts_dtw_two_columns() {
+        let (executor, _dir) = setup();
+        let ast = QueryParser::parse(
+            "CREATE ONTOLOGY tsdb (CLASS Sensor, PROPERTY ts DOMAIN Sensor RANGE TIMESTAMP, PROPERTY a DOMAIN Sensor RANGE FLOAT64, PROPERTY b DOMAIN Sensor RANGE FLOAT64)",
+        ).unwrap();
+        executor.execute(&ast).unwrap();
+        for (ts, a, b) in [
+            (1_000_000_000i64, 1.0f64, 1.0f64),
+            (2_000_000_000, 2.0, 2.0),
+            (3_000_000_000, 3.0, 3.0),
+        ] {
+            let ast = QueryAst::Insert {
+                class: "Sensor".to_string(),
+                columns: vec!["ts".to_string(), "a".to_string(), "b".to_string()],
+                values: vec![
+                    LiteralValue::Int(ts),
+                    LiteralValue::Float(a),
+                    LiteralValue::Float(b),
+                ],
+            };
+            executor.execute(&ast).unwrap();
+        }
+        executor.engine().flush_all().unwrap();
+
+        let ast = QueryParser::parse("SELECT TS_DTW(a, b) FROM Sensor").unwrap();
+        let result = executor.execute(&ast).unwrap();
+        let rows = match result {
+            QueryResult::Rows(rows) => rows,
+            other => panic!("expected Rows, got {other:?}"),
+        };
+        assert_eq!(rows.len(), 1);
+        // Identical sequences → DTW distance 0.
+        assert_eq!(rows[0]["ts_dtw"].as_f64(), Some(0.0), "got {rows:?}");
     }
 
     // ---- Phase 23: Transaction command tests -----------------------------

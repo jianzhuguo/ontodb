@@ -3056,6 +3056,17 @@ impl QueryParser {
                 "TO_DATE",
                 "DATE_ADD",
                 "DATE_SUB",
+                // Time-series (Phase 2): aggregation over column values.
+                "TS_MEAN",
+                "TS_STDDEV",
+                "TS_MIN",
+                "TS_MAX",
+                "TS_COUNT",
+                "TS_SUM",
+                "TS_MEDIAN",
+                "TS_PERCENTILE",
+                "TS_ANOMALY_DETECT",
+                "TS_DTW",
             ];
             let mut is_builtin = false;
             for func_name in &builtin_funcs {
@@ -5190,6 +5201,17 @@ impl QueryParser {
             "TO_DATE",
             "DATE_ADD",
             "DATE_SUB",
+            // Time-series (Phase 2): aggregation over column values.
+            "TS_MEAN",
+            "TS_STDDEV",
+            "TS_MIN",
+            "TS_MAX",
+            "TS_COUNT",
+            "TS_SUM",
+            "TS_MEDIAN",
+            "TS_PERCENTILE",
+            "TS_ANOMALY_DETECT",
+            "TS_DTW",
         ];
         for func_name in &func_names {
             if starts_with_ignore_ascii_case(input, func_name)
