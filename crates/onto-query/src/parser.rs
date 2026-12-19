@@ -3048,11 +3048,14 @@ impl QueryParser {
                 // Temporal (Phase 1): truncation / extraction / binning.
                 "DATE_TRUNC",
                 "DATE_PART",
+                "EXTRACT",
                 "DATE_BIN",
                 "TIME_BUCKET",
                 "TO_TIMESTAMP",
                 "TO_CHAR",
                 "TO_DATE",
+                "DATE_ADD",
+                "DATE_SUB",
             ];
             let mut is_builtin = false;
             for func_name in &builtin_funcs {
@@ -5149,6 +5152,20 @@ impl QueryParser {
             return Ok(ValueExpr::ScalarSubquery(Box::new(subquery)));
         }
 
+        // Try arithmetic FIRST: `FUNC(a) + INTERVAL '1 h'` and `NOW() - INTERVAL`
+        // must split on the operator, not let the function call swallow the tail.
+        // Operators inside parentheses (the usual case for function args) are
+        // ignored by find_top_level_arithmetic.
+        if let Some((op, pos)) = Self::find_top_level_arithmetic(input) {
+            let left = Self::parse_value_expr(safe_slice(input, 0, pos))?;
+            let right = Self::parse_value_expr(safe_slice_from(input, pos + 1))?;
+            return Ok(ValueExpr::Arithmetic {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+        }
+
         // Built-in function: FUNC(args...)
         let func_names = [
             "COALESCE",
@@ -5165,11 +5182,14 @@ impl QueryParser {
             // Temporal (Phase 1): truncation / extraction / binning.
             "DATE_TRUNC",
             "DATE_PART",
+            "EXTRACT",
             "DATE_BIN",
             "TIME_BUCKET",
             "TO_TIMESTAMP",
             "TO_CHAR",
             "TO_DATE",
+            "DATE_ADD",
+            "DATE_SUB",
         ];
         for func_name in &func_names {
             if starts_with_ignore_ascii_case(input, func_name)
@@ -5195,15 +5215,9 @@ impl QueryParser {
             }
         }
 
-        // Try arithmetic: look for + or - outside parentheses
-        if let Some((op, pos)) = Self::find_top_level_arithmetic(input) {
-            let left = Self::parse_value_expr(safe_slice(input, 0, pos))?;
-            let right = Self::parse_value_expr(safe_slice_from(input, pos + 1))?;
-            return Ok(ValueExpr::Arithmetic {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
+        // INTERVAL '7 days' — duration literal (nanoseconds as Int).
+        if starts_with_ignore_ascii_case(input, "INTERVAL ") {
+            return Ok(ValueExpr::Literal(Self::parse_literal(input)?));
         }
 
         // Literal
@@ -5294,6 +5308,21 @@ impl QueryParser {
         }
         if s.eq_ignore_ascii_case("FALSE") {
             return Ok(LiteralValue::Bool(false));
+        }
+
+        // INTERVAL '7 days' / INTERVAL '1 hour' → duration in nanoseconds.
+        // Stored as Int so timestamp±interval arithmetic rides the integer path.
+        if starts_with_ignore_ascii_case(s, "INTERVAL ") {
+            let rest = s[8..].trim();
+            let inner = if rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2 {
+                safe_slice(rest, 1, rest.len() - 1).replace("''", "'")
+            } else {
+                rest.to_string()
+            };
+            let dur = onto_core::time_series::Duration::parse(&inner).ok_or_else(|| {
+                CoreError::InvalidArgument(format!("invalid INTERVAL literal: {s}"))
+            })?;
+            return Ok(LiteralValue::Int(dur.0));
         }
 
         // String literal (single quotes only - double quotes are identifiers in SQL)

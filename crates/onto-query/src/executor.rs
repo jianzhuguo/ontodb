@@ -246,6 +246,9 @@ fn binary_lit_eq(tag: u8, raw: &[u8], lit: &LiteralValue) -> bool {
                     int_val == n
                 } else if let Ok(f) = s.parse::<f64>() {
                     (int_val as f64) == f
+                } else if let Some(t) = onto_core::time_series::Timestamp::parse_iso(s) {
+                    // Timestamp column (ns i64) vs ISO date/datetime literal.
+                    int_val == t.as_nanos()
                 } else {
                     false
                 }
@@ -321,6 +324,9 @@ fn binary_lit_ord(tag: u8, raw: &[u8], lit: &LiteralValue) -> Option<std::cmp::O
                 Some(int_val.cmp(&n))
             } else if let Ok(f) = s.parse::<f64>() {
                 (int_val as f64).partial_cmp(&f)
+            } else if let Some(t) = onto_core::time_series::Timestamp::parse_iso(s) {
+                // Timestamp column (ns i64) vs ISO date/datetime literal.
+                Some(int_val.cmp(&t.as_nanos()))
             } else {
                 None
             }
@@ -16134,7 +16140,7 @@ impl QueryExecutor {
                                 for (col, assign_val) in assignments {
                                     doc.insert(col.clone(), self.literal_to_json(assign_val));
                                 }
-                                self.validate_document(engine, class, &doc)?;
+                                let doc = self.validate_document(engine, class, &doc)?;
                                 let new_value = doc_to_storage_bytes(&doc);
                                 engine.txn_put(txn_id, key, new_value)?;
                                 return Ok(QueryResult::Success(
@@ -16199,7 +16205,7 @@ impl QueryExecutor {
                                     for (col, assign_val) in assignments {
                                         doc.insert(col.clone(), self.literal_to_json(assign_val));
                                     }
-                                    self.validate_document(engine, class, &doc)?;
+                                    let doc = self.validate_document(engine, class, &doc)?;
                                     let new_value = doc_to_storage_bytes(&doc);
                                     engine.txn_put(txn_id, key, new_value)?;
                                     total += 1;
@@ -16474,7 +16480,7 @@ impl QueryExecutor {
                             let json_val = Self::try_parse_vector(json_val);
                             doc.insert(col.clone(), json_val);
                         }
-                        self.validate_document(engine, class, &doc)?;
+                        let doc = self.validate_document(engine, class, &doc)?;
                         let new_value = doc_to_storage_bytes(&doc);
                         engine.txn_put(txn_id, pk.as_bytes().to_vec(), new_value)?;
                         updated += 1;
@@ -17809,12 +17815,12 @@ impl QueryExecutor {
             doc.insert(col.clone(), json_val);
         }
 
+        // Validate against ontology schema (also normalizes temporal fields).
+        let mut doc = self.validate_document(engine, class, &doc)?;
+
         // Keyed by caller-supplied `id` when present so a re-insert of the same
         // logical row overwrites instead of creating a duplicate physical row.
         let key = self.doc_key_for(class, &doc)?;
-
-        // Validate against ontology schema
-        self.validate_document(engine, class, &doc)?;
 
         // Validate unique constraints
         self.validate_unique_constraints(engine, class, &doc)?;
@@ -18825,6 +18831,8 @@ impl QueryExecutor {
             (Value::Number(n), LiteralValue::String(s)) => {
                 if let Some(i) = n.as_i64() {
                     s.parse::<i64>().map_or(false, |x| x == i)
+                        || onto_core::time_series::Timestamp::parse_iso(s)
+                            .is_some_and(|t| t.as_nanos() == i)
                 } else if let Some(f) = n.as_f64() {
                     s.parse::<f64>().map_or(false, |x| x == f)
                 } else {
@@ -18844,6 +18852,12 @@ impl QueryExecutor {
             (Value::Number(n), LiteralValue::Int(l)) => n.as_i64().is_some_and(|n| n > *l),
             (Value::Number(n), LiteralValue::Float(l)) => n.as_f64().is_some_and(|n| n > *l),
             (Value::String(s), LiteralValue::String(l)) => s.as_str() > l.as_str(),
+            (Value::Number(n), LiteralValue::String(s)) => n.as_i64().is_some_and(|i| {
+                s.parse::<i64>()
+                    .map_or(false, |x| i > x)
+                    || onto_core::time_series::Timestamp::parse_iso(s)
+                        .is_some_and(|t| i > t.as_nanos())
+            }),
             _ => false,
         }
     }
@@ -18854,6 +18868,12 @@ impl QueryExecutor {
             (Value::Number(n), LiteralValue::Int(l)) => n.as_i64().is_some_and(|n| n < *l),
             (Value::Number(n), LiteralValue::Float(l)) => n.as_f64().is_some_and(|n| n < *l),
             (Value::String(s), LiteralValue::String(l)) => s.as_str() < l.as_str(),
+            (Value::Number(n), LiteralValue::String(s)) => n.as_i64().is_some_and(|i| {
+                s.parse::<i64>()
+                    .map_or(false, |x| i < x)
+                    || onto_core::time_series::Timestamp::parse_iso(s)
+                        .is_some_and(|t| i < t.as_nanos())
+            }),
             _ => false,
         }
     }
@@ -19033,6 +19053,8 @@ impl QueryExecutor {
             (Value::Number(n), LiteralValue::String(s)) => {
                 if let Some(i) = n.as_i64() {
                     s.parse::<i64>().map_or(false, |x| x == i)
+                        || onto_core::time_series::Timestamp::parse_iso(s)
+                            .is_some_and(|t| t.as_nanos() == i)
                 } else if let Some(f) = n.as_f64() {
                     s.parse::<f64>().map_or(false, |x| x == f)
                 } else {
@@ -19402,6 +19424,8 @@ impl QueryExecutor {
             (Value::Number(n), LiteralValue::String(s)) => {
                 if let Some(i) = n.as_i64() {
                     s.parse::<i64>().map_or(false, |x| i > x)
+                        || onto_core::time_series::Timestamp::parse_iso(s)
+                            .is_some_and(|t| i > t.as_nanos())
                 } else if let Some(f) = n.as_f64() {
                     s.parse::<f64>().map_or(false, |x| f > x)
                 } else {
@@ -19421,6 +19445,8 @@ impl QueryExecutor {
             (Value::Number(n), LiteralValue::String(s)) => {
                 if let Some(i) = n.as_i64() {
                     s.parse::<i64>().map_or(false, |x| i < x)
+                        || onto_core::time_series::Timestamp::parse_iso(s)
+                            .is_some_and(|t| i < t.as_nanos())
                 } else if let Some(f) = n.as_f64() {
                     s.parse::<f64>().map_or(false, |x| f < x)
                 } else {
@@ -19630,8 +19656,8 @@ impl QueryExecutor {
                     Ok(Value::Null)
                 }
             }
-            "DATE_PART" => {
-                // ---- DATE_PART(unit, ts) -> numeric field of ts (UTC) ----
+            "DATE_PART" | "EXTRACT" => {
+                // ---- DATE_PART(unit, ts) / EXTRACT(unit, ts) -> numeric field ----
                 if args.len() >= 2 {
                     let unit = match &args[0] {
                         Value::String(s) => s.clone(),
@@ -19741,6 +19767,48 @@ impl QueryExecutor {
                     }),
                     None => Ok(Value::Null),
                 }
+            }
+            "DATE_ADD" | "DATE_SUB" => {
+                // ---- DATE_ADD(ts, unit, n) / DATE_SUB(ts, unit, n) -> ts ± n*unit ----
+                // Also accepts DATE_ADD(ts, '1 hour') / DATE_SUB(ts, '7 days') with
+                // a single interval string in place of (unit, n).
+                if args.len() < 2 {
+                    return Ok(Value::Null);
+                }
+                let t = match coerce_timestamp(&args[0]) {
+                    Some(t) => t,
+                    None => return Ok(Value::Null),
+                };
+                let delta_ns = if args.len() >= 3 {
+                    let unit = match &args[1] {
+                        Value::String(s) => s.clone(),
+                        _ => return Ok(Value::Null),
+                    };
+                    let n = match &args[2] {
+                        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+                        Value::String(s) => s.parse::<f64>().unwrap_or(0.0),
+                        _ => return Ok(Value::Null),
+                    };
+                    match unit_duration_ns(&unit) {
+                        Some(unit_ns) => (n * unit_ns as f64) as i64,
+                        None => return Ok(Value::Null),
+                    }
+                } else {
+                    match &args[1] {
+                        Value::String(s) => match onto_core::time_series::Duration::parse(s) {
+                            Some(d) => d.0,
+                            None => return Ok(Value::Null),
+                        },
+                        Value::Number(n) => n.as_i64().unwrap_or(0),
+                        _ => return Ok(Value::Null),
+                    }
+                };
+                let nanos = if name.eq_ignore_ascii_case("DATE_ADD") {
+                    t.as_nanos().wrapping_add(delta_ns)
+                } else {
+                    t.as_nanos().wrapping_sub(delta_ns)
+                };
+                Ok(Value::Number(serde_json::Number::from(nanos)))
             }
             "LENGTH" => {
                 if let Some(Value::String(s)) = args.first() {
@@ -20168,7 +20236,31 @@ impl QueryExecutor {
     }
 
     /// Evaluates arithmetic on two JSON values.
+    ///
+    /// Add/Sub prefer the i64 path so nanosecond timestamps (≈1.7e18) keep
+    /// full precision — f64's 53-bit mantissa rounds those to the microsecond.
+    /// `ts + INTERVAL`, `ts - INTERVAL`, and `ts1 - ts2` (duration ns) all ride
+    /// that integer path. Mul/Div stay on f64.
     fn eval_arithmetic(op: &ArithmeticOp, left: &Value, right: &Value) -> Result<Value> {
+        let as_i64 = |v: &Value| -> Option<i64> {
+            match v {
+                Value::Number(n) => n.as_i64(),
+                Value::String(s) => s.parse::<i64>().ok(),
+                _ => None,
+            }
+        };
+        match op {
+            ArithmeticOp::Add | ArithmeticOp::Sub => {
+                if let (Some(l), Some(r)) = (as_i64(left), as_i64(right)) {
+                    let result = match op {
+                        ArithmeticOp::Add => l.wrapping_add(r),
+                        _ => l.wrapping_sub(r),
+                    };
+                    return Ok(Value::Number(serde_json::Number::from(result)));
+                }
+            }
+            _ => {}
+        }
         let l = match left {
             Value::Number(n) => n.as_f64().unwrap_or(0.0),
             Value::String(s) => s.parse::<f64>().unwrap_or(0.0),
@@ -20280,13 +20372,14 @@ impl QueryExecutor {
     }
 
     /// Checks: class exists, required fields present, type compatibility.
-    /// Returns Ok(()) if valid, Err with a descriptive message if not.
+    /// Returns the document with temporal fields normalized to their canonical
+    /// storage form (Timestamp → ns i64, Date → `YYYY-MM-DD`), Err otherwise.
     fn validate_document(
         &self,
         engine: &LsmEngine,
         class: &str,
         doc: &Map<String, Value>,
-    ) -> Result<()> {
+    ) -> Result<Map<String, Value>> {
         let ontology = self
             .ontology_store
             .find_ontology_for_class_global(engine, class)?;
@@ -20302,21 +20395,25 @@ impl QueryExecutor {
         class: &str,
         doc: &Map<String, Value>,
         ontology: Option<&onto_ontology::Ontology>,
-    ) -> Result<()> {
+    ) -> Result<Map<String, Value>> {
         let Some(ontology) = ontology else {
             // no ontology defines the class: skip validation
-            return Ok(());
+            return Ok(doc.clone());
         };
 
         let class_def = match ontology.classes.get(class) {
             Some(c) => c,
-            None => return Ok(()), // Class not in ontology (shouldn't happen since find succeeded)
+            None => return Ok(doc.clone()), // Class not in ontology (shouldn't happen since find succeeded)
         };
 
         // Collect all properties for this class (including inherited)
         let props = ontology.get_class_properties(class);
         let prop_map: std::collections::HashMap<&str, &onto_ontology::Property> =
             props.iter().map(|p| (p.name.as_str(), *p)).collect();
+
+        // Canonicalize temporal values up front so every gate below (and the
+        // caller's persist) sees Timestamp as ns i64 / Date as YYYY-MM-DD.
+        let doc = Self::normalize_temporal_fields(doc, &prop_map);
 
         // Check required fields
         for prop in &props {
@@ -20329,7 +20426,7 @@ impl QueryExecutor {
         }
 
         // Validate types of provided fields
-        for (field_name, field_value) in doc {
+        for (field_name, field_value) in &doc {
             if field_name == "__class__" {
                 continue;
             }
@@ -20378,7 +20475,7 @@ impl QueryExecutor {
         //   - `EXISTS(Class WHERE ...)`       against rows already stored
         if let Some(Value::String(g)) = doc.get("guard") {
             if let Some(clauses) = Self::parse_guard(g) {
-                if self.eval_guard_clauses(&clauses, doc, engine) == GuardOutcome::Violated {
+                if self.eval_guard_clauses(&clauses, &doc, engine) == GuardOutcome::Violated {
                     return Err(CoreError::InvalidArgument(format!(
                         "guard violation on class '{}': '{}' — precondition does not hold",
                         class, g
@@ -20388,12 +20485,12 @@ impl QueryExecutor {
         }
 
         // Validate OWL restrictions
-        self.validate_restrictions(engine, &ontology, class_def, doc)?;
+        self.validate_restrictions(engine, &ontology, class_def, &doc)?;
 
         // Validate class disjointness
-        self.validate_disjointness(engine, &ontology, class, doc)?;
+        self.validate_disjointness(engine, &ontology, class, &doc)?;
 
-        Ok(())
+        Ok(doc)
     }
 
     /// Validates unique constraints on a document during INSERT.
@@ -21338,6 +21435,56 @@ impl QueryExecutor {
     }
 
     /// Validates that a JSON value is compatible with the expected DataType.
+    /// Coerce temporal values to their canonical storage form:
+    /// `Timestamp` → Unix nanoseconds i64, `Date` → `YYYY-MM-DD` string.
+    /// Non-temporal types pass through unchanged. Unparseable strings are left
+    /// for [`Self::validate_value_type`] to reject.
+    fn normalize_temporal_value(dt: DataType, value: &Value) -> Value {
+        match dt {
+            DataType::Timestamp => match value {
+                Value::String(s) => match onto_core::time_series::Timestamp::parse_iso(s) {
+                    Some(t) => Value::Number(serde_json::Number::from(t.as_nanos())),
+                    None => value.clone(),
+                },
+                _ => value.clone(),
+            },
+            DataType::Date => match value {
+                Value::String(s) => match onto_core::time_series::Timestamp::parse_iso(s) {
+                    Some(t) => Value::String(t.to_date()),
+                    None => value.clone(),
+                },
+                Value::Number(_) => match coerce_timestamp(value) {
+                    Some(t) => Value::String(t.to_date()),
+                    None => value.clone(),
+                },
+                _ => value.clone(),
+            },
+            _ => value.clone(),
+        }
+    }
+
+    /// Returns `doc` with every ontology-declared temporal field normalized.
+    /// Clones only when at least one value actually changes.
+    fn normalize_temporal_fields(
+        doc: &Map<String, Value>,
+        prop_map: &std::collections::HashMap<&str, &onto_ontology::Property>,
+    ) -> Map<String, Value> {
+        let mut out: Option<Map<String, Value>> = None;
+        for (field_name, field_value) in doc {
+            if field_name == "__class__" {
+                continue;
+            }
+            if let Some(prop) = prop_map.get(field_name.as_str()) {
+                let coerced = Self::normalize_temporal_value(prop.range, field_value);
+                if coerced != *field_value {
+                    out.get_or_insert_with(|| doc.clone())
+                        .insert(field_name.clone(), coerced);
+                }
+            }
+        }
+        out.unwrap_or_else(|| doc.clone())
+    }
+
     fn validate_value_type(field_name: &str, value: &Value, expected: DataType) -> Result<()> {
         let valid = match (expected, value) {
             (_, Value::Null) => true, // Null is always acceptable
@@ -21817,6 +21964,22 @@ fn coerce_date_string(v: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Nanoseconds in one `unit` for `DATE_ADD`/`DATE_SUB`. `None` on unknown unit.
+fn unit_duration_ns(unit: &str) -> Option<i64> {
+    let ns = match unit.to_ascii_lowercase().as_str() {
+        "nanosecond" | "nanoseconds" | "ns" => 1,
+        "microsecond" | "microseconds" | "us" | "usec" => 1_000,
+        "millisecond" | "milliseconds" | "ms" | "msec" => 1_000_000,
+        "second" | "seconds" | "s" | "sec" => 1_000_000_000,
+        "minute" | "minutes" | "min" => 60 * 1_000_000_000,
+        "hour" | "hours" | "h" => 3_600 * 1_000_000_000,
+        "day" | "days" | "d" => 86_400 * 1_000_000_000,
+        "week" | "weeks" | "w" => 7 * 86_400 * 1_000_000_000,
+        _ => return None,
+    };
+    Some(ns)
 }
 
 /// Parse a unit name into a numeric field extractor for `DATE_PART`.
@@ -29674,6 +29837,137 @@ mod tests {
         assert!(ok("d", &json!("2024-01-01"), DataType::Date).is_ok());
         assert!(ok("d", &json!("2024-01-01T10:00:00Z"), DataType::Date).is_ok());
         assert!(ok("d", &json!("nope"), DataType::Date).is_err());
+    }
+
+    #[test]
+    fn test_interval_literal_and_arithmetic() {
+        // 2024-06-15T00:00:00Z == 1_718_409_600_000_000_000 ns.
+        let base = 1_718_409_600_000_000_000i64;
+        // ts + INTERVAL
+        let v = eval_scalar("TO_TIMESTAMP('2024-06-15T00:00:00Z') + INTERVAL '1 hour'");
+        assert_eq!(v.as_i64(), Some(base + 3_600_000_000_000));
+        // ts - INTERVAL
+        let v = eval_scalar("TO_TIMESTAMP('2024-06-15T00:00:00Z') - INTERVAL '7 days'");
+        assert_eq!(v.as_i64(), Some(base - 7 * 86_400 * 1_000_000_000));
+        // ts1 - ts2 → duration in nanoseconds.
+        let v = eval_scalar(
+            "TO_TIMESTAMP('2024-06-15T00:00:00Z') - TO_TIMESTAMP('2024-06-14T00:00:00Z')",
+        );
+        assert_eq!(v.as_i64(), Some(86_400 * 1_000_000_000));
+        // NOW() - INTERVAL lands ~1h in the past, still in ns range.
+        let v = eval_scalar("NOW() - INTERVAL '1 hour'");
+        let ns = v.as_i64().expect("NOW()-INTERVAL must be i64 ns");
+        assert!(ns > 1_000_000_000_000_000, "got {ns}");
+        // i64 precision: ns timestamps survive the round trip (f64 would not).
+        let v = eval_scalar("TO_TIMESTAMP('2024-06-15T00:00:00Z') + INTERVAL '1 ns'");
+        assert_eq!(v.as_i64(), Some(base + 1));
+    }
+
+    #[test]
+    fn test_date_add_sub_extract() {
+        let base = 1_718_409_600_000_000_000i64;
+        let v = eval_scalar("DATE_ADD(TO_TIMESTAMP('2024-06-15T00:00:00Z'), 'hour', 1)");
+        assert_eq!(v.as_i64(), Some(base + 3_600_000_000_000));
+        let v = eval_scalar("DATE_SUB(TO_TIMESTAMP('2024-06-15T00:00:00Z'), 'day', 7)");
+        assert_eq!(v.as_i64(), Some(base - 7 * 86_400 * 1_000_000_000));
+        // Single-interval-string form.
+        let v = eval_scalar("DATE_ADD(TO_TIMESTAMP('2024-06-15T00:00:00Z'), '30 minutes')");
+        assert_eq!(v.as_i64(), Some(base + 1_800 * 1_000_000_000));
+        // EXTRACT is DATE_PART.
+        let v = eval_scalar("EXTRACT('year', TO_TIMESTAMP('2024-06-15T00:00:00Z'))");
+        assert_eq!(v.as_f64(), Some(2024.0));
+        let v = eval_scalar("EXTRACT('month', TO_TIMESTAMP('2024-06-15T00:00:00Z'))");
+        assert_eq!(v.as_f64(), Some(6.0));
+        // Unknown unit → NULL, not a panic.
+        assert!(eval_scalar("DATE_ADD(TO_TIMESTAMP('2024-06-15T00:00:00Z'), 'lightyear', 1)").is_null());
+        assert!(eval_scalar("EXTRACT('lightyear', TO_TIMESTAMP('2024-06-15T00:00:00Z'))").is_null());
+    }
+
+    #[test]
+    fn test_where_iso_timestamp_comparison() {
+        let (executor, _dir) = setup();
+        // Store a nanosecond timestamp as a plain int column and compare it
+        // against an ISO date literal — the comparison path must coerce.
+        let ts = 1_718_409_600_000_000_000i64; // 2024-06-15T00:00:00Z
+        let ast = QueryAst::Insert {
+            class: "Product".to_string(),
+            columns: vec!["name".to_string(), "price".to_string()],
+            values: vec![
+                LiteralValue::String("evt".to_string()),
+                LiteralValue::Int(ts),
+            ],
+        };
+        executor.execute(&ast).unwrap();
+        executor.engine().flush_all().unwrap();
+
+        let run = |sql: &str| QueryParser::parse(sql).unwrap();
+        // 2024-06-15 > 2024-01-01 → match
+        let result = executor
+            .execute(&run("SELECT name FROM Product WHERE price > '2024-01-01'"))
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows.len(), 1),
+            other => panic!("expected Rows, got {other:?}"),
+        }
+        // 2024-06-15 < 2024-01-01 → no match
+        let result = executor
+            .execute(&run("SELECT name FROM Product WHERE price < '2024-01-01'"))
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows.len(), 0),
+            other => panic!("expected Rows, got {other:?}"),
+        }
+        // Equality against the exact ISO instant.
+        let result = executor
+            .execute(&run("SELECT name FROM Product WHERE price = '2024-06-15T00:00:00Z'"))
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows.len(), 1),
+            other => panic!("expected Rows, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_temporal_normalize_on_write() {
+        use onto_ontology::DataType;
+        let (executor, _dir) = setup();
+        let ast = QueryParser::parse(
+            "CREATE ONTOLOGY tsdb (CLASS Sensor, PROPERTY ts DOMAIN Sensor RANGE TIMESTAMP, PROPERTY d DOMAIN Sensor RANGE DATE, PROPERTY v DOMAIN Sensor RANGE FLOAT64)",
+        )
+        .unwrap();
+        executor.execute(&ast).unwrap();
+        let ast = QueryParser::parse(
+            "INSERT INTO Sensor (ts, d, v) VALUES ('2024-06-15T13:47:33Z', '2024-06-15', 1.5)",
+        )
+        .unwrap();
+        executor.execute(&ast).unwrap();
+        executor.engine().flush_all().unwrap();
+
+        let ast = QueryParser::parse("SELECT ts, d FROM Sensor").unwrap();
+        let result = executor.execute(&ast).unwrap();
+        let QueryResult::Rows(rows) = result else {
+            panic!("expected Rows");
+        };
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        // Timestamp normalized to ns i64, not left as an ISO string.
+        // 2024-06-15T13:47:33Z == 1_718_459_253_000_000_000 ns.
+        assert_eq!(
+            row.get("ts").and_then(|v| v.as_i64()),
+            Some(1_718_459_253_000_000_000),
+            "ts row value: {:?}",
+            row.get("ts")
+        );
+        // Date normalized to YYYY-MM-DD.
+        assert_eq!(
+            row.get("d").and_then(|v| v.as_str()),
+            Some("2024-06-15"),
+            "d row value: {:?}",
+            row.get("d")
+        );
+        // Sanity: the ontology really typed these fields.
+        let dt = DataType::from_str("TIMESTAMP");
+        assert_eq!(dt, Some(DataType::Timestamp));
     }
 
     // ---- Phase 23: Transaction command tests -----------------------------
