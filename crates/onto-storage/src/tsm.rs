@@ -134,34 +134,186 @@ pub struct TsmIndex {
 }
 
 // ── Timestamp Encoding (Delta + Delta-of-Delta) ──
+// ── Bit Writer / Bit Reader ──
 
-/// Encode timestamps using simple delta encoding.
+/// Simple MSB-first bit writer for Gorilla / delta-of-delta encoding.
+struct BitWriter {
+    buf: Vec<u8>,
+    /// Current byte being filled.
+    current: u8,
+    /// Number of bits written into `current` (0..8).
+    bits_used: u8,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(64),
+            current: 0,
+            bits_used: 0,
+        }
+    }
+
+    /// Write `n` bits from `value` (MSB of the n-bit field first).
+    fn write_bits(&mut self, value: u64, n: u8) {
+        debug_assert!(n <= 64);
+        if n == 0 {
+            return;
+        }
+        let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let mut remaining = n;
+        let v = value & mask;
+        while remaining > 0 {
+            let space = 8 - self.bits_used;
+            let take = space.min(remaining);
+            let shift = remaining - take;
+            let chunk = ((v >> shift) & ((1u64 << take) - 1)) as u8;
+            self.current |= chunk << (space - take);
+            self.bits_used += take;
+            remaining -= take;
+            if self.bits_used == 8 {
+                self.buf.push(self.current);
+                self.current = 0;
+                self.bits_used = 0;
+            }
+        }
+    }
+
+    /// Write a single bit.
+    fn write_bit(&mut self, bit: bool) {
+        self.write_bits(bit as u64, 1);
+    }
+
+    /// Flush any partial byte (padded with zeros) and return the buffer.
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits_used > 0 {
+            self.buf.push(self.current);
+        }
+        self.buf
+    }
+}
+
+/// MSB-first bit reader for decoding.
+struct BitReader<'a> {
+    data: &'a [u8],
+    /// Byte position.
+    pos: usize,
+    /// Bit position within current byte (0..8).
+    bit: u8,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            bit: 0,
+        }
+    }
+
+    /// Read `n` bits (MSB first). Returns None on EOF.
+    fn read_bits(&mut self, n: u8) -> Option<u64> {
+        debug_assert!(n <= 64);
+        if n == 0 {
+            return Some(0);
+        }
+        let mut result: u64 = 0;
+        let mut remaining = n;
+        while remaining > 0 {
+            if self.pos >= self.data.len() {
+                return None;
+            }
+            let space = 8 - self.bit;
+            let take = space.min(remaining);
+            let shift = space - take;
+            let chunk = ((self.data[self.pos] >> shift) & ((1u16 << take) - 1) as u8) as u64;
+            result = (result << take) | chunk;
+            self.bit += take;
+            remaining -= take;
+            if self.bit == 8 {
+                self.pos += 1;
+                self.bit = 0;
+            }
+        }
+        Some(result)
+    }
+
+    /// Read a single bit. Returns None on EOF.
+    fn read_bit(&mut self) -> Option<bool> {
+        self.read_bits(1).map(|v| v != 0)
+    }
+}
+
+// ── Timestamp Encoding (Delta-of-Delta) ──
+
+/// Encode timestamps using delta-of-delta with variable-length groups.
 ///
-/// Stores first timestamp, then deltas as i64 values.
-/// This is simple and correct; production version would use
-/// delta-of-delta with variable-length encoding for better compression.
+/// Layout:
+/// - First timestamp: raw i64 LE (8 bytes)
+/// - Second timestamp: raw delta i64 LE (8 bytes)
+/// - Subsequent: variable-width delta-of-delta groups:
+///   `0`        → dod == 0                          (1 bit)
+///   `10`       → -63 ≤ dod ≤ 64                    (2 + 7 bits)
+///   `110`      → -255 ≤ dod ≤ 256                   (3 + 9 bits)
+///   `1110`     → -2047 ≤ dod ≤ 2048                 (4 + 12 bits)
+///   `1111`     → raw i64                           (4 + 64 bits)
+///
+/// All variable-width fields are written MSB-first via `BitWriter`.
 pub fn encode_timestamps(timestamps: &[i64]) -> Vec<u8> {
     if timestamps.is_empty() {
         return Vec::new();
     }
 
-    let mut buf = Vec::new();
-
-    // Write first timestamp
+    let mut buf = Vec::with_capacity(16 + timestamps.len() * 2);
     buf.extend_from_slice(&timestamps[0].to_le_bytes());
 
-    // Write deltas as fixed-size i64
-    for i in 1..timestamps.len() {
-        let delta = timestamps[i] - timestamps[i - 1];
-        buf.extend_from_slice(&delta.to_le_bytes());
+    if timestamps.len() == 1 {
+        return buf;
     }
 
+    let delta0 = timestamps[1] - timestamps[0];
+    buf.extend_from_slice(&delta0.to_le_bytes());
+
+    if timestamps.len() == 2 {
+        return buf;
+    }
+
+    let mut bw = BitWriter::new();
+    let mut prev_delta = delta0;
+
+    for i in 2..timestamps.len() {
+        let delta = timestamps[i] - timestamps[i - 1];
+        let dod = delta.wrapping_sub(prev_delta);
+
+        if dod == 0 {
+            bw.write_bit(false);
+        } else if (-63..=64).contains(&dod) {
+            bw.write_bits(0b10, 2);
+            bw.write_bits((dod + 63) as u64, 7);
+        } else if (-255..=256).contains(&dod) {
+            bw.write_bits(0b110, 3);
+            bw.write_bits((dod + 255) as u64, 9);
+        } else if (-2047..=2048).contains(&dod) {
+            bw.write_bits(0b1110, 4);
+            bw.write_bits((dod + 2047) as u64, 12);
+        } else {
+            bw.write_bits(0b1111, 4);
+            bw.write_bits(dod as u64, 64);
+        }
+
+        prev_delta = delta;
+    }
+
+    buf.extend_from_slice(&bw.finish());
     buf
 }
 
-/// Decode timestamps from delta encoding.
+/// Decode timestamps from delta-of-delta encoding.
 pub fn decode_timestamps(data: &[u8], count: usize) -> Option<Vec<i64>> {
-    if count == 0 || data.len() < 8 {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if data.len() < 8 {
         return None;
     }
 
@@ -169,11 +321,71 @@ pub fn decode_timestamps(data: &[u8], count: usize) -> Option<Vec<i64>> {
     let first = i64::from_le_bytes(data[0..8].try_into().ok()?);
     timestamps.push(first);
 
-    let mut pos = 8;
-    while timestamps.len() < count && pos + 8 <= data.len() {
-        let delta = i64::from_le_bytes(data[pos..pos + 8].try_into().ok()?);
-        timestamps.push(timestamps.last()? + delta);
-        pos += 8;
+    if count == 1 {
+        return Some(timestamps);
+    }
+
+    if data.len() < 16 {
+        return None;
+    }
+    let delta0 = i64::from_le_bytes(data[8..16].try_into().ok()?);
+    timestamps.push(first + delta0);
+
+    if count == 2 {
+        return Some(timestamps);
+    }
+
+    let mut br = BitReader::new(&data[16..]);
+    let mut prev_delta = delta0;
+
+    while timestamps.len() < count {
+        let bit = br.read_bit()?;
+        if !bit {
+            // dod == 0
+            let delta = prev_delta;
+            timestamps.push(timestamps.last()? + delta);
+            prev_delta = delta;
+            continue;
+        }
+
+        let bit2 = br.read_bit()?;
+        if !bit2 {
+            // 10: 7-bit signed
+            let raw = br.read_bits(7)?;
+            let dod = raw as i64 - 63;
+            let delta = prev_delta.wrapping_add(dod);
+            timestamps.push(timestamps.last()? + delta);
+            prev_delta = delta;
+            continue;
+        }
+
+        let bit3 = br.read_bit()?;
+        if !bit3 {
+            // 110: 9-bit signed
+            let raw = br.read_bits(9)?;
+            let dod = raw as i64 - 255;
+            let delta = prev_delta.wrapping_add(dod);
+            timestamps.push(timestamps.last()? + delta);
+            prev_delta = delta;
+            continue;
+        }
+
+        let bit4 = br.read_bit()?;
+        if !bit4 {
+            // 1110: 12-bit signed
+            let raw = br.read_bits(12)?;
+            let dod = raw as i64 - 2047;
+            let delta = prev_delta.wrapping_add(dod);
+            timestamps.push(timestamps.last()? + delta);
+            prev_delta = delta;
+        } else {
+            // 1111: raw i64 dod
+            let raw = br.read_bits(64)?;
+            let dod = raw as i64;
+            let delta = prev_delta.wrapping_add(dod);
+            timestamps.push(timestamps.last()? + delta);
+            prev_delta = delta;
+        }
     }
 
     Some(timestamps)
@@ -181,47 +393,85 @@ pub fn decode_timestamps(data: &[u8], count: usize) -> Option<Vec<i64>> {
 
 // ── Float Value Encoding (Gorilla) ──
 
-/// Encode float values using Gorilla encoding.
+/// Encode float values using Gorilla XOR encoding (Facebook 2015).
 ///
-/// This achieves excellent compression for slowly-changing float values.
-/// - First value: stored as-is (8 bytes)
-/// - Subsequent values: store only the XOR with previous value
-///   - If XOR is 0: 1 bit
-///   - Otherwise: use leading/trailing zero counts to store fewer bits
+/// - First value: raw f64 LE (8 bytes)
+/// - Subsequent values: XOR with previous, then:
+///   - XOR == 0 → single `0` bit
+///   - XOR ≠ 0 → `1` + control bit:
+///     - `0` → reuse previous leading/trailing zero window
+///     - `1` → new window: 5-bit leading, 6-bit significant length, then bits
+///
+/// Achieves near-1 bit/point for slowly-varying floats.
 pub fn encode_floats(values: &[f64]) -> Vec<u8> {
     if values.is_empty() {
         return Vec::new();
     }
 
-    let mut buf = Vec::new();
-
-    // Write first value
+    let mut buf = Vec::with_capacity(8 + values.len());
     buf.extend_from_slice(&values[0].to_le_bytes());
 
     if values.len() == 1 {
         return buf;
     }
 
-    // For simplicity, use delta encoding for now
-    // Full Gorilla encoding would use bit-level operations
-    let mut prev = values[0];
-    for i in 1..values.len() {
-        let xor = values[i].to_bits() ^ prev.to_bits();
+    let mut bw = BitWriter::new();
+    let mut prev_bits = values[0].to_bits();
+    let mut prev_leading: u8 = 0;
+    let mut prev_trailing: u8 = 0;
+    let mut has_prev_window = false;
+
+    for v in &values[1..] {
+        let cur_bits = v.to_bits();
+        let xor = cur_bits ^ prev_bits;
+
         if xor == 0 {
-            buf.push(0x00); // Same value
+            bw.write_bit(false);
         } else {
-            buf.push(0x01); // Different value
-            buf.extend_from_slice(&xor.to_le_bytes());
+            bw.write_bit(true);
+            // Gorilla spec: clamp leading zeros to 31 (5-bit field).
+            let leading = (xor.leading_zeros() as u8).min(31);
+            let trailing = xor.trailing_zeros() as u8;
+
+            // Can we reuse the previous window?
+            if has_prev_window
+                && leading >= prev_leading
+                && trailing >= prev_trailing
+                && (64 - prev_leading - prev_trailing) <= 64
+            {
+                // Reuse window
+                bw.write_bit(false);
+                let sig_len = 64 - prev_leading - prev_trailing;
+                if sig_len > 0 {
+                    bw.write_bits(xor >> prev_trailing, sig_len as u8);
+                }
+            } else {
+                // New window
+                bw.write_bit(true);
+                let sig_len = 64 - leading - trailing;
+                bw.write_bits(leading as u64, 5);
+                bw.write_bits(sig_len as u64, 6);
+                if sig_len > 0 {
+                    bw.write_bits(xor >> trailing, sig_len as u8);
+                }
+                prev_leading = leading;
+                prev_trailing = trailing;
+            }
+            has_prev_window = true;
         }
-        prev = values[i];
+        prev_bits = cur_bits;
     }
 
+    buf.extend_from_slice(&bw.finish());
     buf
 }
 
-/// Decode float values from Gorilla encoding.
+/// Decode float values from Gorilla XOR encoding.
 pub fn decode_floats(data: &[u8], count: usize) -> Option<Vec<f64>> {
-    if count == 0 || data.len() < 8 {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if data.len() < 8 {
         return None;
     }
 
@@ -233,70 +483,72 @@ pub fn decode_floats(data: &[u8], count: usize) -> Option<Vec<f64>> {
         return Some(values);
     }
 
-    let mut pos = 8;
-    let mut prev = first;
+    let mut br = BitReader::new(&data[8..]);
+    let mut prev_bits = first.to_bits();
+    let mut prev_leading: u8 = 0;
+    let mut prev_trailing: u8 = 0;
+    let mut has_prev_window = false;
 
-    while values.len() < count && pos < data.len() {
-        let flag = data[pos];
-        pos += 1;
+    while values.len() < count {
+        let is_different = br.read_bit()?;
+        if !is_different {
+            values.push(f64::from_bits(prev_bits));
+            continue;
+        }
 
-        if flag == 0x00 {
-            // Same value
-            values.push(prev);
-        } else {
-            // Different value
-            if pos + 8 > data.len() {
+        // Bit convention (matches encoder / Gorilla paper): 0 = reuse window, 1 = new window.
+        let is_new_window = br.read_bit()?;
+        let (_leading, trailing, sig_len) = if !is_new_window {
+            if !has_prev_window {
                 return None;
             }
-            let xor = u64::from_le_bytes(data[pos..pos + 8].try_into().ok()?);
-            pos += 8;
-            let val = f64::from_bits(prev.to_bits() ^ xor);
-            values.push(val);
-            prev = val;
+            let sig_len = 64 - prev_leading - prev_trailing;
+            (prev_leading, prev_trailing, sig_len)
+        } else {
+            let leading = br.read_bits(5)? as u8;
+            let sig_len = br.read_bits(6)? as u8;
+            // sig_len of 0 means 64 significant bits (encoded as 0 in 6-bit field)
+            let sig_len = if sig_len == 0 { 64 } else { sig_len };
+            if leading as u32 + sig_len as u32 > 64 {
+                return None;
+            }
+            let trailing = 64 - leading - sig_len;
+            prev_leading = leading;
+            prev_trailing = trailing;
+            has_prev_window = true;
+            (leading, trailing, sig_len)
+        };
+
+        if sig_len == 0 {
+            // All zero XOR shouldn't reach here (handled by is_different=false),
+            // but guard against it.
+            return None;
         }
+
+        let meaningful = br.read_bits(sig_len)?;
+        let xor = meaningful << trailing;
+        let cur_bits = prev_bits ^ xor;
+        values.push(f64::from_bits(cur_bits));
+        prev_bits = cur_bits;
     }
 
     Some(values)
 }
 
-// ── Integer Value Encoding (Delta) ──
+// ── Integer Value Encoding (Delta-of-Delta) ──
 
-/// Encode integer values using delta encoding.
+/// Encode integer values using delta-of-delta (same scheme as timestamps).
+///
+/// Reuses the variable-width dod groups from `encode_timestamps`.
 pub fn encode_integers(values: &[i64]) -> Vec<u8> {
-    if values.is_empty() {
-        return Vec::new();
-    }
-
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&values[0].to_le_bytes());
-
-    for i in 1..values.len() {
-        let delta = values[i] - values[i - 1];
-        buf.extend_from_slice(&delta.to_le_bytes());
-    }
-
-    buf
+    encode_timestamps(values)
 }
 
-/// Decode integer values from delta encoding.
+/// Decode integer values from delta-of-delta encoding.
 pub fn decode_integers(data: &[u8], count: usize) -> Option<Vec<i64>> {
-    if count == 0 || data.len() < 8 {
-        return None;
-    }
-
-    let mut values = Vec::with_capacity(count);
-    let first = i64::from_le_bytes(data[0..8].try_into().ok()?);
-    values.push(first);
-
-    let mut pos = 8;
-    while values.len() < count && pos + 8 <= data.len() {
-        let delta = i64::from_le_bytes(data[pos..pos + 8].try_into().ok()?);
-        values.push(values.last()? + delta);
-        pos += 8;
-    }
-
-    Some(values)
+    decode_timestamps(data, count)
 }
+
 
 // ── Block Compression ──
 
@@ -477,8 +729,14 @@ impl TsmWriter {
         let block_count = blocks.len().min(u32::MAX as usize) as u32;
         buf.extend_from_slice(&block_count.to_le_bytes());
 
-        // Write each block
+        let mut index = TsmIndex {
+            entries: Vec::with_capacity(blocks.len()),
+        };
+
+        // Write each block, tracking offsets for the footer index
         for block in blocks {
+            let block_offset = buf.len() as u64;
+
             // Encode timestamps
             let ts_encoded = encode_timestamps(&block.timestamps);
 
@@ -535,7 +793,40 @@ impl TsmWriter {
             let val_len = val_compressed.len().min(u32::MAX as usize) as u32;
             buf.extend_from_slice(&val_len.to_le_bytes());
             buf.extend_from_slice(&val_compressed);
+
+            let block_size = (buf.len() as u64) - block_offset;
+            index.entries.push(BlockEntry {
+                series_key: block.series_key.clone(),
+                min_timestamp: block.min_timestamp,
+                max_timestamp: block.max_timestamp,
+                offset: block_offset,
+                size: block_size.min(u32::MAX as u64) as u32,
+            });
         }
+
+        // Sort index by (series_key, min_timestamp) for binary search
+        index.entries.sort_by(|a, b| {
+            a.series_key
+                .cmp(&b.series_key)
+                .then(a.min_timestamp.cmp(&b.min_timestamp))
+        });
+
+        // Write footer: [index entries...] [entry_count:u32] [footer_len:u32] [magic:"TSMI"]
+        let footer_start = buf.len();
+        for entry in &index.entries {
+            let key_len = entry.series_key.len().min(u16::MAX as usize) as u16;
+            buf.extend_from_slice(&key_len.to_le_bytes());
+            buf.extend_from_slice(entry.series_key.as_bytes());
+            buf.extend_from_slice(&entry.min_timestamp.to_le_bytes());
+            buf.extend_from_slice(&entry.max_timestamp.to_le_bytes());
+            buf.extend_from_slice(&entry.offset.to_le_bytes());
+            buf.extend_from_slice(&entry.size.to_le_bytes());
+        }
+        let footer_len = (buf.len() - footer_start) as u32;
+        let entry_count = index.entries.len().min(u32::MAX as usize) as u32;
+        buf.extend_from_slice(&entry_count.to_le_bytes());
+        buf.extend_from_slice(&footer_len.to_le_bytes());
+        buf.extend_from_slice(b"TSMI");
 
         buf
     }
@@ -547,7 +838,7 @@ impl TsmWriter {
 pub struct TsmReader;
 
 impl TsmReader {
-    /// Decode blocks from bytes.
+    /// Decode blocks from bytes (skipping footer if present).
     pub fn decode_blocks(data: &[u8]) -> Option<Vec<TsBlock>> {
         if data.len() < 9 {
             return None;
@@ -565,23 +856,26 @@ impl TsmReader {
             return None;
         }
 
+        // Determine data boundary (before footer if present)
+        let data_end = Self::data_end(data);
+
         let mut blocks = Vec::with_capacity(block_count);
         let mut pos = 9;
 
         for _ in 0..block_count {
-            if pos + 2 > data.len() {
+            if pos + 2 > data_end {
                 return None;
             }
             let key_len = u16::from_le_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
             pos += 2;
 
-            if pos + key_len > data.len() {
+            if pos + key_len > data_end {
                 return None;
             }
             let series_key = String::from_utf8(data[pos..pos + key_len].to_vec()).ok()?;
             pos += key_len;
 
-            if pos + 24 > data.len() {
+            if pos + 24 > data_end {
                 return None;
             }
             let min_timestamp = i64::from_le_bytes(data[pos..pos + 8].try_into().ok()?);
@@ -590,26 +884,26 @@ impl TsmReader {
             pos += 20;
 
             // Read compressed timestamp data
-            if pos + 4 > data.len() {
+            if pos + 4 > data_end {
                 return None;
             }
             let ts_size = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
             pos += 4;
 
-            if pos + ts_size > data.len() {
+            if pos + ts_size > data_end {
                 return None;
             }
             let ts_compressed = &data[pos..pos + ts_size];
             pos += ts_size;
 
             // Read compressed value data
-            if pos + 4 > data.len() {
+            if pos + 4 > data_end {
                 return None;
             }
             let val_size = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
             pos += 4;
 
-            if pos + val_size > data.len() {
+            if pos + val_size > data_end {
                 return None;
             }
             let val_compressed = &data[pos..pos + val_size];
@@ -634,6 +928,82 @@ impl TsmReader {
         }
 
         Some(blocks)
+    }
+
+    /// Determine the end of the block data region (before footer if present).
+    ///
+    /// Returns `data.len()` for legacy files without a footer, or the offset
+    /// where the footer index starts.
+    fn data_end(data: &[u8]) -> usize {
+        // Footer layout (at end): [entries...] [entry_count:u32] [footer_len:u32] [magic:"TSMI"]
+        // Check last 12 bytes for footer magic.
+        if data.len() < 12 {
+            return data.len();
+        }
+        let len = data.len();
+        if &data[len - 4..len] == b"TSMI" {
+            let footer_len = u32::from_le_bytes(data[len - 8..len - 4].try_into().unwrap_or([0; 4])) as usize;
+            let entry_count = u32::from_le_bytes(data[len - 12..len - 8].try_into().unwrap_or([0; 4])) as usize;
+            // Validate: footer should not exceed data size
+            if entry_count <= 1_000_000 && footer_len <= len {
+                return len - 12 - footer_len;
+            }
+        }
+        data.len()
+    }
+
+    /// Decode the footer index from a TSM file. Returns None if no footer.
+    pub fn decode_index(data: &[u8]) -> Option<TsmIndex> {
+        if data.len() < 12 {
+            return None;
+        }
+        let len = data.len();
+        if &data[len - 4..len] != b"TSMI" {
+            return None;
+        }
+        let footer_len = u32::from_le_bytes(data[len - 8..len - 4].try_into().ok()?) as usize;
+        let entry_count = u32::from_le_bytes(data[len - 12..len - 8].try_into().ok()?) as usize;
+
+        if entry_count > 1_000_000 || footer_len > len {
+            return None;
+        }
+
+        let footer_start = len - 12 - footer_len;
+        let mut pos = footer_start;
+        let mut entries = Vec::with_capacity(entry_count);
+
+        for _ in 0..entry_count {
+            if pos + 2 > len - 12 {
+                return None;
+            }
+            let key_len = u16::from_le_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
+            pos += 2;
+
+            if pos + key_len > len - 12 {
+                return None;
+            }
+            let series_key = String::from_utf8(data[pos..pos + key_len].to_vec()).ok()?;
+            pos += key_len;
+
+            if pos + 32 > len - 12 {
+                return None;
+            }
+            let min_timestamp = i64::from_le_bytes(data[pos..pos + 8].try_into().ok()?);
+            let max_timestamp = i64::from_le_bytes(data[pos + 8..pos + 16].try_into().ok()?);
+            let offset = u64::from_le_bytes(data[pos + 16..pos + 24].try_into().ok()?);
+            let size = u32::from_le_bytes(data[pos + 24..pos + 28].try_into().ok()?);
+            pos += 28;
+
+            entries.push(BlockEntry {
+                series_key,
+                min_timestamp,
+                max_timestamp,
+                offset,
+                size,
+            });
+        }
+
+        Some(TsmIndex { entries })
     }
 }
 
@@ -746,6 +1116,20 @@ mod tests {
 
         let blocks = writer.flush();
         assert_eq!(blocks.len(), 2);
+    }
+
+    #[test]
+    fn debug_float_encoding() {
+        let values = vec![1.0f64, 1.1];
+        let encoded = encode_floats(&values);
+        eprintln!("encoded len={}, bytes={:?}", encoded.len(), &encoded[..encoded.len().min(40)]);
+        let decoded = decode_floats(&encoded, values.len());
+        eprintln!("decoded={:?}", decoded);
+        assert!(decoded.is_some(), "decode returned None");
+        let d = decoded.unwrap();
+        assert_eq!(d.len(), 2);
+        assert!((d[0] - 1.0).abs() < 1e-15);
+        assert!((d[1] - 1.1).abs() < 1e-15);
     }
 
     #[test]
