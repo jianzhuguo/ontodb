@@ -40,3 +40,7 @@ harness = false
 [[bench]]
 name = "group_commit_bench"
 harness = false
+
+[[bench]]
+name = "tsm_bench"
+harness = false
