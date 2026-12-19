@@ -202,6 +202,17 @@ pub enum DataType {
     Bytes,
     Array,
     Object,
+    /// UTC point in time, stored as `i64` Unix **nanoseconds**.
+    ///
+    /// Accepts ISO 8601 / RFC 3339 strings on input (`2024-01-01`,
+    /// `2024-01-01T10:00:00Z`, `2024-01-01T18:00:00+08:00`), which are
+    /// normalized to nanoseconds at the write gate.
+    Timestamp,
+    /// Calendar date (no time, no timezone), stored as `YYYY-MM-DD`.
+    ///
+    /// Accepts ISO date or date-time strings on input (time part dropped,
+    /// interpreted as the UTC calendar date).
+    Date,
 }
 
 impl DataType {
@@ -214,6 +225,10 @@ impl DataType {
             "BYTES" | "BINARY" | "BLOB" => Some(DataType::Bytes),
             "ARRAY" | "LIST" => Some(DataType::Array),
             "OBJECT" | "MAP" | "JSON" => Some(DataType::Object),
+            "TIMESTAMP" | "TIMESTAMPTZ" | "DATETIME" | "TIMESTAMP WITH TIME ZONE" => {
+                Some(DataType::Timestamp)
+            }
+            "DATE" => Some(DataType::Date),
             _ => None,
         }
     }
@@ -227,7 +242,14 @@ impl DataType {
             DataType::Bytes => "BYTES",
             DataType::Array => "ARRAY",
             DataType::Object => "OBJECT",
+            DataType::Timestamp => "TIMESTAMP",
+            DataType::Date => "DATE",
         }
+    }
+
+    /// True for the temporal types (`Timestamp`, `Date`).
+    pub fn is_temporal(&self) -> bool {
+        matches!(self, DataType::Timestamp | DataType::Date)
     }
 }
 

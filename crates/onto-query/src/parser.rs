@@ -3045,6 +3045,14 @@ impl QueryParser {
                 "TRIM",
                 "ABS",
                 "ROUND",
+                // Temporal (Phase 1): truncation / extraction / binning.
+                "DATE_TRUNC",
+                "DATE_PART",
+                "DATE_BIN",
+                "TIME_BUCKET",
+                "TO_TIMESTAMP",
+                "TO_CHAR",
+                "TO_DATE",
             ];
             let mut is_builtin = false;
             for func_name in &builtin_funcs {
@@ -5154,6 +5162,14 @@ impl QueryParser {
             "TRIM",
             "ABS",
             "ROUND",
+            // Temporal (Phase 1): truncation / extraction / binning.
+            "DATE_TRUNC",
+            "DATE_PART",
+            "DATE_BIN",
+            "TIME_BUCKET",
+            "TO_TIMESTAMP",
+            "TO_CHAR",
+            "TO_DATE",
         ];
         for func_name in &func_names {
             if starts_with_ignore_ascii_case(input, func_name)

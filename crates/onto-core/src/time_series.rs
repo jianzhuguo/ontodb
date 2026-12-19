@@ -72,23 +72,225 @@ impl Timestamp {
     pub fn add(&self, dur: Duration) -> Timestamp {
         Timestamp(self.0 + dur.0)
     }
+
+    /// Subtract a duration.
+    pub fn sub(&self, dur: Duration) -> Timestamp {
+        Timestamp(self.0 - dur.0)
+    }
+
+    /// Truncate to the start of the given unit (UTC).
+    ///
+    /// Units: `microsecond`, `millisecond`, `second`, `minute`, `hour`,
+    /// `day`, `week` (Monday-anchored), `month`, `year`. Unknown unit
+    /// returns `None` (callers surface that as SQL `NULL`).
+    pub fn truncate(&self, unit: &str) -> Option<Timestamp> {
+        const NS_US: i64 = 1_000;
+        const NS_MS: i64 = 1_000_000;
+        const NS_SEC: i64 = 1_000_000_000;
+        const NS_MIN: i64 = 60 * NS_SEC;
+        const NS_HOUR: i64 = 60 * NS_MIN;
+        const NS_DAY: i64 = 24 * NS_HOUR;
+        let t = self.0;
+        match unit.to_ascii_lowercase().as_str() {
+            "microsecond" | "us" | "usec" => Some(Timestamp(t - t.rem_euclid(NS_US))),
+            "millisecond" | "ms" | "msec" => Some(Timestamp(t - t.rem_euclid(NS_MS))),
+            "second" | "s" | "sec" | "seconds" => Some(Timestamp(t - t.rem_euclid(NS_SEC))),
+            "minute" | "min" | "minutes" => Some(Timestamp(t - t.rem_euclid(NS_MIN))),
+            "hour" | "h" | "hours" => Some(Timestamp(t - t.rem_euclid(NS_HOUR))),
+            "day" | "d" | "days" => Some(Timestamp(t - t.rem_euclid(NS_DAY))),
+            "week" | "w" | "weeks" => {
+                // Monday-anchored: floor to day, then back up to Monday.
+                let day = Timestamp(t - t.rem_euclid(NS_DAY));
+                let days = day.0.div_euclid(NS_DAY);
+                // 1970-01-01 was a Thursday (weekday 4). Monday = weekday 1.
+                let weekday = ((days % 7) + 4).rem_euclid(7); // 0=Sun .. 6=Sat
+                let back = (weekday + 6) % 7; // days since Monday
+                Some(Timestamp(day.0 - back as i64 * NS_DAY))
+            }
+            "month" | "months" => {
+                let (y, m, _) = civil_from_days(self.0.div_euclid(NS_DAY));
+                Some(Timestamp(days_from_civil(y, m, 1) * NS_DAY))
+            }
+            "year" | "years" => {
+                let (y, _, _) = civil_from_days(self.0.div_euclid(NS_DAY));
+                Some(Timestamp(days_from_civil(y, 1, 1) * NS_DAY))
+            }
+            _ => None,
+        }
+    }
+
+    /// Format as RFC 3339 / ISO 8601 UTC: `YYYY-MM-DDTHH:MM:SS.fffffffffZ`.
+    /// Sub-second digits are trimmed of trailing zeros; whole seconds drop the fraction.
+    pub fn to_iso(&self) -> String {
+        let (y, mo, d, h, mi, s, nanos) = self.civil_utc();
+        if nanos == 0 {
+            format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+        } else {
+            let frac = format!("{nanos:09}");
+            let frac = frac.trim_end_matches('0');
+            format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{frac}Z")
+        }
+    }
+
+    /// Format as a calendar date only: `YYYY-MM-DD`.
+    pub fn to_date(&self) -> String {
+        let (y, mo, d, _, _, _, _) = self.civil_utc();
+        format!("{y:04}-{mo:02}-{d:02}")
+    }
+
+    /// Civil UTC calendar breakdown: (year, month, day, hour, minute, second, nanosecond).
+    pub fn civil_utc(&self) -> (i64, u32, u32, u32, u32, u32, u32) {
+        const NS_DAY: i64 = 86_400_000_000_000;
+        let days = self.0.div_euclid(NS_DAY);
+        let rem = self.0.rem_euclid(NS_DAY);
+        let (y, mo, d) = civil_from_days(days);
+        let h = (rem / 3_600_000_000_000) as u32;
+        let mi = (rem % 3_600_000_000_000 / 60_000_000_000) as u32;
+        let s = (rem % 60_000_000_000 / 1_000_000_000) as u32;
+        let nanos = (rem % 1_000_000_000) as u32;
+        (y, mo, d, h, mi, s, nanos)
+    }
+
+    /// Parse an ISO 8601 / RFC 3339 timestamp (UTC).
+    ///
+    /// Accepted forms:
+    /// - `YYYY-MM-DD`                          → midnight UTC
+    /// - `YYYY-MM-DDTHH:MM:SS[.fff…][Z|±HH:MM]`
+    /// - `YYYY-MM-DD HH:MM:SS[.fff…][Z|±HH:MM]` (space separator)
+    ///
+    /// A missing offset is treated as UTC. Offset form is converted to UTC.
+    pub fn parse_iso(s: &str) -> Option<Timestamp> {
+        let s = s.trim();
+        let bytes = s.as_bytes();
+        if bytes.len() < 10 {
+            return None;
+        }
+        let year: i64 = s.get(0..4)?.parse().ok()?;
+        if bytes[4] != b'-' {
+            return None;
+        }
+        let month: u32 = s.get(5..7)?.parse().ok()?;
+        if bytes[7] != b'-' {
+            return None;
+        }
+        let day: u32 = s.get(8..10)?.parse().ok()?;
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        let days = days_from_civil(year, month, day);
+        if s.len() == 10 {
+            return Some(Timestamp(days * 86_400_000_000_000));
+        }
+        // Date-time part.
+        let sep = bytes[10];
+        if sep != b'T' && sep != b't' && sep != b' ' {
+            return None;
+        }
+        if bytes.len() < 19 {
+            return None;
+        }
+        let hour: u32 = s.get(11..13)?.parse().ok()?;
+        if bytes[13] != b':' {
+            return None;
+        }
+        let minute: u32 = s.get(14..16)?.parse().ok()?;
+        if bytes[16] != b':' {
+            return None;
+        }
+        let second: u32 = s.get(17..19)?.parse().ok()?;
+        if hour > 23 || minute > 59 || second > 60 {
+            return None;
+        }
+        let mut nanos: i64 = 0;
+        let mut pos = 19;
+        // Fractional seconds.
+        if pos < bytes.len() && bytes[pos] == b'.' {
+            pos += 1;
+            let start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            let frac = s.get(start..pos)?;
+            // Normalize to 9 digits.
+            let mut padded = frac.to_string();
+            padded.truncate(9);
+            while padded.len() < 9 {
+                padded.push('0');
+            }
+            nanos = padded.parse::<i64>().ok()?;
+        }
+        // Offset: Z / z / ±HH:MM / ±HHMM / ±HH
+        let mut offset_secs: i64 = 0;
+        if pos < bytes.len() {
+            let c = bytes[pos];
+            if c == b'Z' || c == b'z' {
+                pos += 1;
+            } else if c == b'+' || c == b'-' {
+                let sign = if c == b'-' { -1 } else { 1 };
+                pos += 1;
+                if pos + 2 > bytes.len() {
+                    return None;
+                }
+                let oh: i64 = s.get(pos..pos + 2)?.parse().ok()?;
+                pos += 2;
+                let mut om: i64 = 0;
+                if pos < bytes.len() && bytes[pos] == b':' {
+                    pos += 1;
+                }
+                if pos + 2 <= bytes.len() && bytes[pos].is_ascii_digit() {
+                    om = s.get(pos..pos + 2)?.parse().ok()?;
+                    pos += 2;
+                }
+                if oh > 23 || om > 59 {
+                    return None;
+                }
+                offset_secs = sign * (oh * 3600 + om * 60);
+            } else {
+                return None;
+            }
+        }
+        // Trailing junk is rejected.
+        if pos != bytes.len() {
+            return None;
+        }
+        let total_ns = days * 86_400_000_000_000
+            + hour as i64 * 3_600_000_000_000
+            + minute as i64 * 60_000_000_000
+            + second as i64 * 1_000_000_000
+            + nanos
+            - offset_secs * 1_000_000_000;
+        Some(Timestamp(total_ns))
+    }
+}
+
+/// Days since 1970-01-01 → (year, month, day). Howard Hinnant's civil_from_days.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as i64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// (year, month, day) → days since 1970-01-01. Howard Hinnant's days_from_civil.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
 }
 
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secs = self.as_secs();
-        let nanos = (self.0 % 1_000_000_000) as u32;
-        let days = secs / 86400;
-        let remaining = secs % 86400;
-        let hours = remaining / 3600;
-        let minutes = (remaining % 3600) / 60;
-        let seconds = remaining % 60;
-        let year = 1970 + days / 365; // Simplified
-        write!(
-            f,
-            "{}-{:02}:{:02}:{:02}.{:09}",
-            year, hours, minutes, seconds, nanos
-        )
+        f.write_str(&self.to_iso())
     }
 }
 
@@ -117,6 +319,89 @@ impl Duration {
 
     pub fn as_millis(&self) -> f64 {
         self.0 as f64 / 1_000_000.0
+    }
+
+    /// Parse an interval string into a duration (nanoseconds).
+    ///
+    /// Accepts one or more `<number><unit>` pairs, whitespace/comma separated:
+    /// `7 days`, `1 hour`, `30 minutes`, `1h30m`, `90s`, `'7 days'`.
+    /// Units: `ns/us/ms/s/m/h/d/w` and the long `nanosecond(s)/microsecond(s)/
+    /// millisecond(s)/second(s)/minute(s)/hour(s)/day(s)/week(s)`.
+    /// A bare number is interpreted as **seconds** (SQL `INTERVAL '90'` style
+    /// is not used; prefer an explicit unit).
+    pub fn parse(s: &str) -> Option<Duration> {
+        let s = s.trim().trim_matches(|c| c == '\'' || c == '"').trim();
+        if s.is_empty() {
+            return None;
+        }
+        let lower = s.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut total: i128 = 0;
+        let mut i = 0;
+        let mut saw_pair = false;
+        while i < bytes.len() {
+            // Skip separators.
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            // Number (integer or simple decimal).
+            let num_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if num_start == i {
+                return None; // expected a number
+            }
+            let num_str = &lower[num_start..i];
+            let (int_part, frac_1e9) = if let Some(dot) = num_str.find('.') {
+                let ip: i64 = num_str[..dot].parse().ok()?;
+                // Take up to 9 fractional digits as a 1e-9 slice of 1.0.
+                let frac = &num_str[dot + 1..];
+                let mut padded = frac.to_string();
+                padded.truncate(9);
+                while padded.len() < 9 {
+                    padded.push('0');
+                }
+                let fp: i64 = padded.parse().ok()?;
+                (ip, fp)
+            } else {
+                (num_str.parse::<i64>().ok()?, 0)
+            };
+            // Optional whitespace between the number and its unit ("1 week").
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let unit_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let unit = &lower[unit_start..i];
+            let per_unit: i64 = match unit {
+                "" | "s" | "sec" | "secs" | "second" | "seconds" => 1_000_000_000,
+                "ns" | "nanosecond" | "nanoseconds" => 1,
+                "us" | "usec" | "microsecond" | "microseconds" => 1_000,
+                "ms" | "msec" | "millisecond" | "milliseconds" => 1_000_000,
+                "m" | "min" | "mins" | "minute" | "minutes" => 60_000_000_000,
+                "h" | "hr" | "hour" | "hours" => 3_600_000_000_000,
+                "d" | "day" | "days" => 86_400_000_000_000,
+                "w" | "week" | "weeks" => 7 * 86_400_000_000_000,
+                _ => return None,
+            };
+            // The fraction scales the unit: `0.5h` = 30min. i128 keeps
+            // `frac_1e9 * per_unit` (up to ~6e23) from overflowing.
+            let nanos = (int_part as i128) * (per_unit as i128)
+                + (frac_1e9 as i128 * per_unit as i128) / 1_000_000_000;
+            total = total.checked_add(nanos)?;
+            saw_pair = true;
+        }
+        if saw_pair && total >= i64::MIN as i128 && total <= i64::MAX as i128 {
+            Some(Duration(total as i64))
+        } else {
+            None
+        }
     }
 }
 
@@ -373,6 +658,123 @@ mod tests {
         let t2 = Timestamp::from_secs(1001);
         let dur = t2.duration_since(&t1);
         assert!((dur.as_secs() - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_parse_iso_date_only() {
+        let t = Timestamp::parse_iso("2024-01-01").expect("parse");
+        assert_eq!(t.to_date(), "2024-01-01");
+        assert_eq!(t.as_nanos(), 1_704_067_200_000_000_000);
+    }
+
+    #[test]
+    fn test_parse_iso_datetime_utc() {
+        let t = Timestamp::parse_iso("2024-01-01T10:00:00Z").expect("parse");
+        assert_eq!(t.to_iso(), "2024-01-01T10:00:00Z");
+    }
+
+    #[test]
+    fn test_parse_iso_datetime_no_offset_is_utc() {
+        let t = Timestamp::parse_iso("2024-01-01 10:00:00").expect("parse");
+        assert_eq!(t.to_iso(), "2024-01-01T10:00:00Z");
+    }
+
+    #[test]
+    fn test_parse_iso_fractional() {
+        let t = Timestamp::parse_iso("2024-01-01T10:00:00.123456789Z").expect("parse");
+        assert_eq!(t.to_iso(), "2024-01-01T10:00:00.123456789Z");
+        let t2 = Timestamp::parse_iso("2024-01-01T10:00:00.5Z").expect("parse");
+        assert_eq!(t2.to_iso(), "2024-01-01T10:00:00.5Z");
+    }
+
+    #[test]
+    fn test_parse_iso_offset_converts_to_utc() {
+        // +08:00 → subtract 8 hours
+        let t = Timestamp::parse_iso("2024-01-01T18:00:00+08:00").expect("parse");
+        assert_eq!(t.to_iso(), "2024-01-01T10:00:00Z");
+        let t2 = Timestamp::parse_iso("2024-01-01T02:00:00-08:00").expect("parse");
+        assert_eq!(t2.to_iso(), "2024-01-01T10:00:00Z");
+    }
+
+    #[test]
+    fn test_parse_iso_rejects_garbage() {
+        assert!(Timestamp::parse_iso("").is_none());
+        assert!(Timestamp::parse_iso("not-a-date").is_none());
+        assert!(Timestamp::parse_iso("2024-13-01").is_none());
+        assert!(Timestamp::parse_iso("2024-01-01T25:00:00Z").is_none());
+        assert!(Timestamp::parse_iso("2024-01-01T10:00:00Zjunk").is_none());
+        assert!(Timestamp::parse_iso("2024-01-01x").is_none());
+    }
+
+    #[test]
+    fn test_roundtrip_iso() {
+        for s in [
+            "2024-01-01",
+            "2024-01-01T10:00:00Z",
+            "2024-12-31T23:59:59Z",
+            "1970-01-01T00:00:00Z",
+            "2000-02-29T12:34:56.789Z",
+        ] {
+            let t = Timestamp::parse_iso(s).expect(s);
+            let out = t.to_iso();
+            let t2 = Timestamp::parse_iso(&out).expect(&out);
+            assert_eq!(t, t2, "roundtrip failed for {s} -> {out}");
+        }
+    }
+
+    #[test]
+    fn test_civil_dates() {
+        // 1970-01-01 = day 0
+        let t = Timestamp::from_nanos(0);
+        assert_eq!(t.to_date(), "1970-01-01");
+        // Leap day
+        let t = Timestamp::parse_iso("2024-02-29").unwrap();
+        assert_eq!(t.to_date(), "2024-02-29");
+        // 2000-02-29 (divisible by 400, is leap)
+        let t = Timestamp::parse_iso("2000-02-29").unwrap();
+        assert_eq!(t.to_date(), "2000-02-29");
+        // 1900-03-01 (1900 not leap)
+        let t = Timestamp::parse_iso("1900-03-01").unwrap();
+        assert_eq!(t.to_date(), "1900-03-01");
+    }
+
+    #[test]
+    fn test_truncate() {
+        let t = Timestamp::parse_iso("2024-06-15T13:47:33.123456789Z").unwrap();
+        assert_eq!(t.truncate("year").unwrap().to_iso(), "2024-01-01T00:00:00Z");
+        assert_eq!(t.truncate("month").unwrap().to_iso(), "2024-06-01T00:00:00Z");
+        assert_eq!(t.truncate("day").unwrap().to_iso(), "2024-06-15T00:00:00Z");
+        assert_eq!(t.truncate("hour").unwrap().to_iso(), "2024-06-15T13:00:00Z");
+        assert_eq!(t.truncate("minute").unwrap().to_iso(), "2024-06-15T13:47:00Z");
+        assert_eq!(t.truncate("second").unwrap().to_iso(), "2024-06-15T13:47:33Z");
+        assert_eq!(
+            t.truncate("millisecond").unwrap().to_iso(),
+            "2024-06-15T13:47:33.123Z"
+        );
+        assert_eq!(
+            t.truncate("microsecond").unwrap().to_iso(),
+            "2024-06-15T13:47:33.123456Z"
+        );
+        // 2024-06-15 is a Saturday; week → Monday 2024-06-10
+        assert_eq!(t.truncate("week").unwrap().to_iso(), "2024-06-10T00:00:00Z");
+        // Unknown unit → None (SQL NULL upstream).
+        assert!(t.truncate("lightyear").is_none());
+    }
+
+    #[test]
+    fn test_duration_parse() {
+        assert_eq!(Duration::parse("7 days"), Some(Duration::from_secs(7 * 86400)));
+        assert_eq!(Duration::parse("1 hour"), Some(Duration::from_secs(3600)));
+        assert_eq!(Duration::parse("30 minutes"), Some(Duration::from_secs(1800)));
+        assert_eq!(Duration::parse("90s"), Some(Duration::from_secs(90)));
+        assert_eq!(Duration::parse("1h30m"), Some(Duration::from_secs(5400)));
+        assert_eq!(Duration::parse("'2 hours'"), Some(Duration::from_secs(7200)));
+        assert_eq!(Duration::parse("500ms"), Some(Duration::from_millis(500)));
+        assert_eq!(Duration::parse("100ns"), Some(Duration::from_nanos(100)));
+        assert_eq!(Duration::parse("1 week"), Some(Duration::from_secs(7 * 86400)));
+        assert!(Duration::parse("").is_none());
+        assert!(Duration::parse("days").is_none());
+        assert!(Duration::parse("5 lightyears").is_none());
     }
 
     #[test]

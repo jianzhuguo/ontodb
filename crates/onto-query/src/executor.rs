@@ -19605,11 +19605,142 @@ impl QueryExecutor {
                 }
             }
             "NOW" => {
+                // Unix nanoseconds — matches `onto_core::time_series::Timestamp`
+                // and `DataType::Timestamp`'s canonical storage unit.
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
-                    .as_secs();
+                    .as_nanos()
+                    .min(i64::MAX as u128) as i64;
                 Ok(Value::Number(serde_json::Number::from(now)))
+            }
+            // ── Temporal (Phase 1): truncation / extraction / binning ──
+            "DATE_TRUNC" => {
+                // ---- DATE_TRUNC(unit, ts) -> ts truncated to unit (UTC) ----
+                if args.len() >= 2 {
+                    let unit = match &args[0] {
+                        Value::String(s) => s.clone(),
+                        _ => return Ok(Value::Null),
+                    };
+                    match coerce_timestamp(&args[1]).and_then(|t| t.truncate(&unit)) {
+                        Some(t) => Ok(Value::Number(serde_json::Number::from(t.as_nanos()))),
+                        None => Ok(Value::Null),
+                    }
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            "DATE_PART" => {
+                // ---- DATE_PART(unit, ts) -> numeric field of ts (UTC) ----
+                if args.len() >= 2 {
+                    let unit = match &args[0] {
+                        Value::String(s) => s.clone(),
+                        _ => return Ok(Value::Null),
+                    };
+                    match coerce_timestamp(&args[1]) {
+                        Some(t) => Ok(date_part_value(&unit, t).unwrap_or(Value::Null)),
+                        None => Ok(Value::Null),
+                    }
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            "TIME_BUCKET" => {
+                // ---- TIME_BUCKET(width, ts) -> start of the width-sized
+                //      bucket containing ts. width is '1 minute' / '5s' or
+                //      an integer number of nanoseconds. Origin is Unix epoch.
+                if args.len() >= 2 {
+                    let width_ns = match &args[0] {
+                        Value::String(s) => onto_core::time_series::Duration::parse(s).map(|d| d.0),
+                        Value::Number(n) => n.as_i64(),
+                        _ => None,
+                    };
+                    let width = match width_ns {
+                        Some(w) if w > 0 => w,
+                        _ => return Ok(Value::Null),
+                    };
+                    match coerce_timestamp(&args[1]) {
+                        Some(t) => {
+                            let bucket = t.as_nanos().div_euclid(width) * width;
+                            Ok(Value::Number(serde_json::Number::from(bucket)))
+                        }
+                        None => Ok(Value::Null),
+                    }
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            "DATE_BIN" => {
+                // ---- DATE_BIN(width, ts [, origin_ts]) -> start of the
+                //      width-aligned bin containing ts, anchored at origin
+                //      (default Unix epoch). PostgreSQL-compatible.
+                if args.len() >= 2 {
+                    let width_ns = match &args[0] {
+                        Value::String(s) => onto_core::time_series::Duration::parse(s).map(|d| d.0),
+                        Value::Number(n) => n.as_i64(),
+                        _ => None,
+                    };
+                    let width = match width_ns {
+                        Some(w) if w > 0 => w,
+                        _ => return Ok(Value::Null),
+                    };
+                    let (Some(t), origin) = (
+                        coerce_timestamp(&args[1]),
+                        args.get(2)
+                            .and_then(|v| coerce_timestamp(v))
+                            .map(|o| o.as_nanos())
+                            .unwrap_or(0),
+                    ) else {
+                        return Ok(Value::Null);
+                    };
+                    let offset = t.as_nanos() - origin;
+                    let bin = origin + offset.div_euclid(width) * width;
+                    Ok(Value::Number(serde_json::Number::from(bin)))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            "TO_TIMESTAMP" => {
+                // ---- TO_TIMESTAMP(x) -> ns i64. Accepts ISO string or a
+                //      number already in s/ms/ns (see coerce_timestamp).
+                match args.first() {
+                    Some(v) => match coerce_timestamp(v) {
+                        Some(t) => Ok(Value::Number(serde_json::Number::from(t.as_nanos()))),
+                        None => Ok(Value::Null),
+                    },
+                    None => Ok(Value::Null),
+                }
+            }
+            "TO_CHAR" => {
+                // ---- TO_CHAR(ts [, 'date']) -> ISO 8601 string (or date-only
+                //      when the 2nd arg is 'date'). A 2nd arg of 'iso'/'datetime'
+                //      gives the full form.
+                if let Some(v) = args.first() {
+                    let fmt = args
+                        .get(1)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("iso")
+                        .to_ascii_lowercase();
+                    match coerce_timestamp(v) {
+                        Some(t) => Ok(Value::String(match fmt.as_str() {
+                            "date" | "day" => t.to_date(),
+                            _ => t.to_iso(),
+                        })),
+                        None => Ok(Value::Null),
+                    }
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            "TO_DATE" => {
+                // ---- TO_DATE(x) -> YYYY-MM-DD string ----
+                match args.first() {
+                    Some(v) => Ok(match coerce_date_string(v) {
+                        Some(s) => Value::String(s),
+                        None => Value::Null,
+                    }),
+                    None => Ok(Value::Null),
+                }
             }
             "LENGTH" => {
                 if let Some(Value::String(s)) = args.first() {
@@ -21218,6 +21349,19 @@ impl QueryExecutor {
             (DataType::Object, Value::Object(_)) => true,
             (DataType::Bytes, Value::String(_)) => true, // bytes stored as base64 string
             (DataType::Bytes, Value::Array(_)) => true, // vector columns hold unpacked arrays too (try_parse_vector)
+            // Timestamp: canonical i64 Unix nanoseconds, or an ISO 8601
+            // string (normalized at write). Also accept any finite number
+            // so existing ns/s literals keep working.
+            (DataType::Timestamp, Value::Number(n)) => n.as_i64().is_some() || n.as_f64().is_some(),
+            (DataType::Timestamp, Value::String(s)) => {
+                onto_core::time_series::Timestamp::parse_iso(s).is_some()
+            }
+            // Date: canonical `YYYY-MM-DD` string, or a Timestamp-compatible
+            // number (truncated to the UTC calendar date on read).
+            (DataType::Date, Value::String(s)) => {
+                onto_core::time_series::Timestamp::parse_iso(s).is_some()
+            }
+            (DataType::Date, Value::Number(n)) => n.as_i64().is_some() || n.as_f64().is_some(),
             _ => false,
         };
         if !valid {
@@ -21624,6 +21768,100 @@ fn parse_geometry_from_value(val: &Value) -> Option<onto_core::geo::Geometry> {
         }
         _ => None,
     }
+}
+
+/// Coerce a JSON value into a UTC `Timestamp`.
+///
+/// Accepts:
+/// - `Value::Number` — interpreted as Unix **nanoseconds** when the magnitude
+///   is ≥ 1e15 (a plausible ns value around 2001+), as Unix **seconds** when
+///   it is a plausible second count (|n| < 1e12), otherwise as Unix
+///   **milliseconds**. This heuristic keeps `NOW()`-style second literals and
+///   ns column values working side by side.
+/// - `Value::String` — ISO 8601 via `Timestamp::parse_iso`.
+fn coerce_timestamp(v: &Value) -> Option<onto_core::time_series::Timestamp> {
+    use onto_core::time_series::Timestamp;
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                let abs = i.unsigned_abs();
+                if abs >= 1_000_000_000_000_000 {
+                    // ≥ 1e15 → nanoseconds
+                    Some(Timestamp::from_nanos(i))
+                } else if abs < 1_000_000_000_000 {
+                    // < 1e12 → seconds
+                    Some(Timestamp::from_secs(i))
+                } else {
+                    // 1e12 ..= 1e15 → milliseconds
+                    Some(Timestamp::from_millis(i))
+                }
+            } else {
+                n.as_f64().map(|f| Timestamp::from_nanos(f as i64))
+            }
+        }
+        Value::String(s) => Timestamp::parse_iso(s),
+        _ => None,
+    }
+}
+
+/// Coerce a JSON value into a `Date` string (`YYYY-MM-DD`).
+fn coerce_date_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let t = onto_core::time_series::Timestamp::parse_iso(s)?;
+            Some(t.to_date())
+        }
+        Value::Number(_) => {
+            let t = coerce_timestamp(v)?;
+            Some(t.to_date())
+        }
+        _ => None,
+    }
+}
+
+/// Parse a unit name into a numeric field extractor for `DATE_PART`.
+///
+/// Returns `None` for unknown units. Field extraction is done directly on the
+/// civil-UTC breakdown, so no intermediate enum is needed.
+fn date_part_value(unit: &str, t: onto_core::time_series::Timestamp) -> Option<Value> {
+    let (y, mo, d, h, mi, s, nanos) = t.civil_utc();
+    let days = t.as_nanos().div_euclid(86_400_000_000_000);
+    let v = match unit.to_ascii_lowercase().as_str() {
+        "year" | "years" | "y" => y as f64,
+        "quarter" | "q" => ((mo - 1) / 3 + 1) as f64,
+        "month" | "months" | "mon" => mo as f64,
+        "week" | "weeks" | "w" => {
+            // ISO week number, Monday-anchored, 1..=53.
+            let weekday = ((days % 7) + 4).rem_euclid(7); // 0=Sun..6=Sat
+            let weekday_iso = if weekday == 0 { 7 } else { weekday }; // 1=Mon..7=Sun
+            let jan1 = onto_core::time_series::Timestamp::parse_iso(&format!("{y:04}-01-01"))?;
+            let doy = (t.truncate("day")?.as_nanos() - jan1.as_nanos())
+                .div_euclid(86_400_000_000_000)
+                + 1;
+            (((doy - weekday_iso + 10).div_euclid(7)).clamp(1, 53)) as f64
+        }
+        "day" | "days" | "d" => d as f64,
+        "dow" | "dayofweek" | "weekday" => {
+            let weekday = ((days % 7) + 4).rem_euclid(7); // 0=Sun..6=Sat
+            weekday as f64
+        }
+        "doy" | "dayofyear" => {
+            let jan1 = onto_core::time_series::Timestamp::parse_iso(&format!("{y:04}-01-01"))?;
+            ((t.truncate("day")?.as_nanos() - jan1.as_nanos()).div_euclid(86_400_000_000_000) + 1)
+                as f64
+        }
+        "hour" | "hours" | "h" => h as f64,
+        "minute" | "minutes" | "min" | "m" => mi as f64,
+        "second" | "seconds" | "sec" | "s" => s as f64,
+        "millisecond" | "milliseconds" | "ms" => (nanos / 1_000_000) as f64,
+        "microsecond" | "microseconds" | "us" => (nanos / 1_000) as f64,
+        "nanosecond" | "nanoseconds" | "ns" => nanos as f64,
+        "epoch" => t.as_nanos() as f64 / 1_000_000_000.0,
+        _ => return None,
+    };
+    Some(Value::Number(
+        serde_json::Number::from_f64(v).unwrap_or(serde_json::Number::from(0)),
+    ))
 }
 
 /// Parse a GeoJSON object into a Geometry.
@@ -29265,6 +29503,177 @@ mod tests {
             }
             _ => panic!("expected Rows"),
         }
+    }
+
+    // ---- Phase 1: Temporal builtins -------------------------------------
+
+    /// Evaluate a scalar expression against a single dummy row.
+    fn eval_scalar(expr: &str) -> serde_json::Value {
+        let (executor, _dir) = setup();
+        insert_row(&executor, "Product", "iPhone", 999);
+        executor.engine().flush_all().unwrap();
+        let ast = QueryParser::parse(&format!("SELECT {expr} FROM Product")).unwrap();
+        let result = executor.execute(&ast).unwrap();
+        match &result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows.len(), 1);
+                rows[0].values().next().unwrap().clone()
+            }
+            other => panic!("expected Rows for {expr}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_now_returns_nanos() {
+        let v = eval_scalar("NOW()");
+        let ns = v.as_i64().expect("NOW() must be an i64");
+        // Must be nanoseconds: ~1.7e18 in 2026, well above the ms threshold.
+        assert!(
+            ns > 1_000_000_000_000_000,
+            "NOW() expected Unix nanoseconds, got {ns}"
+        );
+    }
+
+    #[test]
+    fn test_date_trunc() {
+        // 2024-06-15T13:47:33Z
+        let t = eval_scalar("TO_TIMESTAMP('2024-06-15T13:47:33Z')");
+        let ns = t.as_i64().unwrap();
+        assert_eq!(
+            eval_scalar("DATE_TRUNC('day', '2024-06-15T13:47:33Z')"),
+            serde_json::json!(ns - (13 * 3600 + 47 * 60 + 33) * 1_000_000_000i64)
+        );
+        assert_eq!(
+            eval_scalar("TO_CHAR(DATE_TRUNC('hour', '2024-06-15T13:47:33Z'))"),
+            serde_json::json!("2024-06-15T13:00:00Z")
+        );
+        assert_eq!(
+            eval_scalar("TO_CHAR(DATE_TRUNC('month', '2024-06-15T13:47:33Z'))"),
+            serde_json::json!("2024-06-01T00:00:00Z")
+        );
+        assert_eq!(
+            eval_scalar("TO_CHAR(DATE_TRUNC('year', '2024-06-15T13:47:33Z'))"),
+            serde_json::json!("2024-01-01T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn test_date_part() {
+        assert_eq!(
+            eval_scalar("DATE_PART('year', '2024-06-15T13:47:33Z')"),
+            serde_json::json!(2024.0)
+        );
+        assert_eq!(
+            eval_scalar("DATE_PART('month', '2024-06-15T13:47:33Z')"),
+            serde_json::json!(6.0)
+        );
+        assert_eq!(
+            eval_scalar("DATE_PART('day', '2024-06-15T13:47:33Z')"),
+            serde_json::json!(15.0)
+        );
+        assert_eq!(
+            eval_scalar("DATE_PART('hour', '2024-06-15T13:47:33Z')"),
+            serde_json::json!(13.0)
+        );
+        assert_eq!(
+            eval_scalar("DATE_PART('dow', '2024-06-15T13:47:33Z')"),
+            serde_json::json!(6.0) // Saturday
+        );
+        assert_eq!(
+            eval_scalar("DATE_PART('doy', '2024-06-15T13:47:33Z')"),
+            serde_json::json!(167.0)
+        );
+        assert_eq!(
+            eval_scalar("DATE_PART('quarter', '2024-06-15T13:47:33Z')"),
+            serde_json::json!(2.0)
+        );
+    }
+
+    #[test]
+    fn test_time_bucket() {
+        // 1-minute buckets.
+        assert_eq!(
+            eval_scalar("TO_CHAR(TIME_BUCKET('1 minute', '2024-06-15T13:47:33Z'))"),
+            serde_json::json!("2024-06-15T13:47:00Z")
+        );
+        // 5-minute buckets.
+        assert_eq!(
+            eval_scalar("TO_CHAR(TIME_BUCKET('5 minutes', '2024-06-15T13:47:33Z'))"),
+            serde_json::json!("2024-06-15T13:45:00Z")
+        );
+        // 1-hour buckets.
+        assert_eq!(
+            eval_scalar("TO_CHAR(TIME_BUCKET('1 hour', '2024-06-15T13:47:33Z'))"),
+            serde_json::json!("2024-06-15T13:00:00Z")
+        );
+    }
+
+    #[test]
+    fn test_date_bin() {
+        // Bin width 5 minutes from epoch.
+        assert_eq!(
+            eval_scalar("TO_CHAR(DATE_BIN('5 minutes', '2024-06-15T13:47:33Z'))"),
+            serde_json::json!("2024-06-15T13:45:00Z")
+        );
+        // With an origin that is 2 minutes past a 5-minute boundary, the
+        // bins shift by 2 minutes: 13:47:33 falls in [13:47, 13:52).
+        assert_eq!(
+            eval_scalar("TO_CHAR(DATE_BIN('5 minutes', '2024-06-15T13:47:33Z', '2024-01-01T00:02:00Z'))"),
+            serde_json::json!("2024-06-15T13:47:00Z")
+        );
+    }
+
+    #[test]
+    fn test_to_timestamp_and_char() {
+        assert_eq!(
+            eval_scalar("TO_CHAR(TO_TIMESTAMP('2024-06-15T13:47:33Z'))"),
+            serde_json::json!("2024-06-15T13:47:33Z")
+        );
+        assert_eq!(
+            eval_scalar("TO_CHAR(TO_TIMESTAMP('2024-06-15'), 'date')"),
+            serde_json::json!("2024-06-15")
+        );
+        assert_eq!(
+            eval_scalar("TO_DATE('2024-06-15T13:47:33Z')"),
+            serde_json::json!("2024-06-15")
+        );
+        // Round-trip: date-only string parses to midnight UTC.
+        assert_eq!(
+            eval_scalar("TO_CHAR(TO_TIMESTAMP('2024-06-15'))"),
+            serde_json::json!("2024-06-15T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn test_temporal_null_propagation() {
+        assert!(eval_scalar("DATE_TRUNC('day', NULL)").is_null());
+        assert!(eval_scalar("DATE_PART('year', NULL)").is_null());
+        assert!(eval_scalar("TIME_BUCKET('1 hour', NULL)").is_null());
+        assert!(eval_scalar("TO_TIMESTAMP(NULL)").is_null());
+        // Unknown unit → NULL, not a panic.
+        assert!(eval_scalar("DATE_TRUNC('lightyear', '2024-06-15T00:00:00Z')").is_null());
+        assert!(eval_scalar("DATE_PART('lightyear', '2024-06-15T00:00:00Z')").is_null());
+        assert!(eval_scalar("TIME_BUCKET('bogus', '2024-06-15T00:00:00Z')").is_null());
+    }
+
+    #[test]
+    fn test_timestamp_value_type_gate() {
+        use onto_ontology::DataType;
+        use serde_json::json;
+        let ok = QueryExecutor::validate_value_type;
+        // Canonical: i64 nanos.
+        assert!(ok("ts", &json!(1_704_067_200_000_000_000i64), DataType::Timestamp).is_ok());
+        // ISO string accepted and normalizable.
+        assert!(ok("ts", &json!("2024-01-01T10:00:00Z"), DataType::Timestamp).is_ok());
+        assert!(ok("ts", &json!("2024-01-01"), DataType::Timestamp).is_ok());
+        // Null is fine.
+        assert!(ok("ts", &json!(null), DataType::Timestamp).is_ok());
+        // Garbage string rejected.
+        assert!(ok("ts", &json!("not-a-date"), DataType::Timestamp).is_err());
+        // Date type.
+        assert!(ok("d", &json!("2024-01-01"), DataType::Date).is_ok());
+        assert!(ok("d", &json!("2024-01-01T10:00:00Z"), DataType::Date).is_ok());
+        assert!(ok("d", &json!("nope"), DataType::Date).is_err());
     }
 
     // ---- Phase 23: Transaction command tests -----------------------------

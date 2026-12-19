@@ -455,6 +455,8 @@ impl TurtleParser {
             "int" | "integer" | "long" | "Int64" => DataType::Int64,
             "float" | "double" | "decimal" | "Float64" => DataType::Float64,
             "boolean" | "bool" | "Bool" => DataType::Bool,
+            "dateTime" | "dateTimeStamp" | "Timestamp" => DataType::Timestamp,
+            "date" | "Date" => DataType::Date,
             _ => DataType::String, // Default to string for unknown types
         }
     }
@@ -722,6 +724,8 @@ fn datatype_to_xsd(dt: &DataType) -> &'static str {
         DataType::Bytes => "base64Binary",
         DataType::Array => "string",
         DataType::Object => "string",
+        DataType::Timestamp => "dateTime",
+        DataType::Date => "date",
     }
 }
 
