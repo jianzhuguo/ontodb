@@ -846,6 +846,29 @@ impl CompactionWorker {
         crate::ptr_guard::checked_vec(value, "compaction entry value", ctx);
     }
 
+    /// SsTableBuilder::build runs zstd compress on a tight workspace —
+    /// the write-site candidate for the 8-byte pointer-slot smash (dump
+    /// 12164 _DB00936 / dump 15828 r14=0x4). Stake the caller stack
+    /// across the call and panic with compress/decompress I/O if it moves.
+        /// SsTableBuilder::build runs zstd compress on a tight workspace.
+    /// Stake the caller stack across the call and panic if it moves.
+    fn build_with_stake(
+        builder: crate::lsm::sstable::SsTableBuilder,
+        sst_path: &std::path::Path,
+    ) -> onto_core::Result<crate::lsm::sstable::SsTable> {
+        let snap = sst_path.as_os_str().len() ^ 0xB17D_51AC;
+        let stake = crate::ptr_guard::StackStake::place(snap);
+        let sst = builder.build(sst_path)?;
+        if let Some(f) = stake.audit("builder.build", snap) {
+            panic!(
+                "{f}; path={sst_path:?} compress_io={:?} decomp_io={:?}",
+                crate::zstd_stable::last_compress_io(),
+                crate::ptr_guard::last_decompress_io(),
+            );
+        }
+        Ok(sst)
+    }
+
     fn compact_level(&mut self, level: usize) -> Result<()> {
         // Step 1: Snapshot SSTables to compact (don't remove from levels yet)
         let (mut ssts_to_compact, compact_min, compact_max, empty_ssts) = {
@@ -1231,7 +1254,7 @@ impl CompactionWorker {
                     .options
                     .data_dir
                     .join(sst_file_name(next_level, sst_id));
-                let sst = builder.build(&sst_path)?;
+                let sst = Self::build_with_stake(builder, &sst_path)?;
 
                 let metadata = fs::metadata(&sst_path)?;
                 new_ssts.push(SsTableInfo {
@@ -1255,7 +1278,7 @@ impl CompactionWorker {
                 .options
                 .data_dir
                 .join(sst_file_name(next_level, sst_id));
-            let sst = builder.build(&sst_path)?;
+            let sst = Self::build_with_stake(builder, &sst_path)?;
 
             let metadata = fs::metadata(&sst_path)?;
             new_ssts.push(SsTableInfo {
@@ -1463,6 +1486,18 @@ impl CompactionWorker {
             entry_count += 1;
             last_key = Some(dedup_key);
 
+            // Periodic stake — same cadence as merge_last_level_batch. L2
+            // self-merge is the shorter, more reliable trigger window
+            // (dump 15828 died ~2min in on sift_up).
+            if entry_count % 256 == 0 {
+                if let Some(hit) = merge_iter.audit() {
+                    let io = crate::zstd_stable::last_compress_io();
+                    tracing::error!(
+                        "HeapEntry stake HIT in merge_self_batch_at: {hit}; last_compress_io={io:?} entries={entry_count}"
+                    );
+                }
+            }
+
             // Mid-stream cut under the same strict-win budget as
             // `merge_last_level_batch`: at most batch_len-2 cuts + tail
             // flush, so a batch of N always ends at ≤ N-1 outputs. The
@@ -1482,7 +1517,13 @@ impl CompactionWorker {
                     .options
                     .data_dir
                     .join(sst_file_name(level, sst_id));
-                let sst = builder.build(&sst_path)?;
+                let sst = Self::build_with_stake(builder, &sst_path)?;
+                if let Some(hit) = merge_iter.audit() {
+                    let io = crate::zstd_stable::last_compress_io();
+                    tracing::error!(
+                        "HeapEntry stake HIT after build (merge_self_batch_at): {hit}; last_compress_io={io:?}"
+                    );
+                }
                 let metadata = fs::metadata(&sst_path)?;
                 new_ssts.push(SsTableInfo {
                     path: sst_path,
@@ -1502,7 +1543,7 @@ impl CompactionWorker {
                 .options
                 .data_dir
                 .join(sst_file_name(level, sst_id));
-            let sst = builder.build(&sst_path)?;
+            let sst = Self::build_with_stake(builder, &sst_path)?;
             let metadata = fs::metadata(&sst_path)?;
             new_ssts.push(SsTableInfo {
                 path: sst_path,
@@ -1797,6 +1838,18 @@ impl CompactionWorker {
             total_entries += 1;
             last_key = Some(dedup_key);
 
+            // Periodic stake: flush_block compresses every ~4KiB of entries
+            // while the merge heap is live — catch an 8-byte foreign write
+            // as soon as it lands, not only at the next key_bytes() panic.
+            if total_entries % 256 == 0 {
+                if let Some(hit) = merge_iter.audit() {
+                    let io = crate::zstd_stable::last_compress_io();
+                    tracing::error!(
+                        "HeapEntry stake HIT in merge loop: {hit}; last_compress_io={io:?} entries={total_entries}"
+                    );
+                }
+            }
+
             // Mid-stream cut, budgeted so the tail flush keeps the total
             // under batch.len(): at most batch.len()-2 cuts here + 1 tail.
             // A batch of 2 thus never splits — its whole content becomes
@@ -1814,6 +1867,13 @@ impl CompactionWorker {
                     .data_dir
                     .join(sst_file_name(level_idx, id));
                 let sst = builder.build(&path)?;
+                // Stake the merge heap immediately after zstd compress.
+                if let Some(hit) = merge_iter.audit() {
+                    let io = crate::zstd_stable::last_compress_io();
+                    tracing::error!(
+                        "HeapEntry stake HIT after build: {hit}; last_compress_io={io:?}"
+                    );
+                }
                 let metadata = fs::metadata(&path)?;
                 new_ssts.push(SsTableInfo {
                     path,

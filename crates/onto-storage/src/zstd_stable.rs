@@ -114,6 +114,15 @@ pub(crate) fn compress_stable(data: &[u8], level: i32) -> Option<Vec<u8>> {
             .compressor
             .compress_to_buffer(s.src.as_slice(), &mut s.dst[..bound]);
 
+        LAST_IO.with(|c| {
+            c.set(Some((
+                s.src.as_ptr() as usize,
+                s.src.len(),
+                s.dst.as_ptr() as usize,
+                bound,
+            )));
+        });
+
         if s.dst[canary_start.saturating_add(ZSTD_WILDCOPY_MARGIN)..alloc] != ZSTD_GUARD_CANARY[..]
         {
             tracing::warn!(
@@ -154,6 +163,17 @@ pub(crate) fn debug_scratch_state() -> Option<(usize, usize, u32, i32)> {
             )
         })
     })
+}
+
+/// Last compress I/O addresses on this thread (write-site forensics).
+/// `(src_ptr, src_len, dst_ptr, dst_len)`.
+pub(crate) fn last_compress_io() -> Option<(usize, usize, usize, usize)> {
+    LAST_IO.with(|c| c.get())
+}
+
+thread_local! {
+    static LAST_IO: std::cell::Cell<Option<(usize, usize, usize, usize)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

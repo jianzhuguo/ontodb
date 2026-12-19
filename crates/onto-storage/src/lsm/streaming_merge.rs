@@ -13,17 +13,45 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// Entry from an SSTable iterator with comparison support for min-heap.
+///
+/// `canary_pre`/`canary_post` stake the in-heap slot so an 8-byte foreign
+/// write (zstd stale-pin family) can be located by offset: if `canary_pre`
+/// is smashed the write hit the allocation start; if only `key.ptr` is
+/// smashed the write was at key-field offset (8 on this layout).
 #[derive(Debug)]
 pub struct HeapEntry {
+    pub canary_pre: u64,
     pub key: Vec<u8>,
     pub value: Vec<u8>,
     pub seq_no: SeqNo,
     pub kind: EntryKind,
     /// Index of the source SSTable (for stable sort)
     pub source_idx: usize,
+    pub canary_post: u64,
 }
 
+/// Stake magic. Distinct from the zstd compress/dst guard canary.
+pub const HEAP_ENTRY_CANARY: u64 = 0xC0FF_EE00_11E7_A001;
+
 impl HeapEntry {
+    pub fn new(
+        key: Vec<u8>,
+        value: Vec<u8>,
+        seq_no: SeqNo,
+        kind: EntryKind,
+        source_idx: usize,
+    ) -> Self {
+        Self {
+            canary_pre: HEAP_ENTRY_CANARY,
+            key,
+            value,
+            seq_no,
+            kind,
+            source_idx,
+            canary_post: HEAP_ENTRY_CANARY,
+        }
+    }
+
     /// Key bytes for `memcmp`, panicking when the entry is incoherent.
     ///
     /// `cmp` must never hand `memcmp` a dangling or garbage pointer. The two
@@ -47,12 +75,82 @@ impl HeapEntry {
             let canonical = matches!(ptr >> 47, 0 | 0x1ffff);
             panic!(
                 "HeapEntry key Vec is corrupt (ptr={ptr:#x} cap={cap} len={len} canonical={canonical}); \
-                 seq_no={:?} source_idx={} kind={:?}",
-                self.seq_no, self.source_idx, self.kind
+                 seq_no={:?} source_idx={} kind={:?} \
+                 stake=({}) \
+                 raw_key_header={:016x} {:016x} {:016x}",
+                self.seq_no,
+                self.source_idx,
+                self.kind,
+                self.stake_summary(),
+                ptr,
+                cap,
+                len
             );
         }
 
         v.as_slice()
+    }
+
+    /// Canary + header stake snapshot for write-site forensics.
+    pub fn stake_summary(&self) -> String {
+        let key_ptr = self.key.as_ptr() as usize;
+        let key_cap = self.key.capacity();
+        let key_len = self.key.len();
+        format!(
+            "pre={:#x} post={:#x} pre_ok={} post_ok={} key_ptr={:#x} key_cap={} key_len={} val_ptr={:#x} val_cap={} val_len={}",
+            self.canary_pre,
+            self.canary_post,
+            self.canary_pre == HEAP_ENTRY_CANARY,
+            self.canary_post == HEAP_ENTRY_CANARY,
+            key_ptr,
+            key_cap,
+            key_len,
+            self.value.as_ptr() as usize,
+            self.value.capacity(),
+            self.value.len()
+        )
+    }
+
+    pub fn canaries_intact(&self) -> bool {
+        self.canary_pre == HEAP_ENTRY_CANARY && self.canary_post == HEAP_ENTRY_CANARY
+    }
+
+    /// Stable fingerprint of every header field. An 8-byte foreign write
+    /// (dump 12164 `_DB00936`, dump 15828 `r14=0x4`) changes this even when
+    /// the canaries survive — those crashes hit a pointer slot, not the
+    /// canary words.
+    pub fn field_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut mix = |x: u64| {
+            h ^= x;
+            h = h.wrapping_mul(0x100_0000_01B3);
+        };
+        mix(self.canary_pre);
+        mix(self.canary_post);
+        mix(self.key.as_ptr() as u64);
+        mix(self.key.capacity() as u64);
+        mix(self.key.len() as u64);
+        mix(self.value.as_ptr() as u64);
+        mix(self.value.capacity() as u64);
+        mix(self.value.len() as u64);
+        mix(self.seq_no);
+        mix(self.source_idx as u64);
+        mix(self.kind as u64);
+        h
+    }
+
+    /// Panic with a full field dump when the fingerprint moved or canaries
+    /// are gone. `prev` is the fingerprint captured before the suspect call.
+    #[track_caller]
+    pub fn audit_fields(&self, tag: &str, prev: u64) {
+        let now = self.field_fingerprint();
+        if now == prev && self.canaries_intact() {
+            return;
+        }
+        panic!(
+            "HeapEntry field smash [{tag}] fp {prev:#x} -> {now:#x}; {}",
+            self.stake_summary()
+        );
     }
 }
 
@@ -88,11 +186,62 @@ impl Ord for HeapEntry {
     /// BinaryHeap is a max-heap. We want: key ascending, seq_no descending (newest first).
     /// To get min-key-first from max-heap, reverse the key comparison.
     /// For same key, we want LARGER seq_no to come out FIRST from max-heap.
+    ///
+    /// Dump 15828: `sift_up` computed `r14=&parent` then called `key_bytes`
+    /// (r15=Gene JSON, parent entry intact) and `memcmp`; by the next
+    /// `[r14+40h]` the register was `0x4` and the caller's saved `rbx` on the
+    /// stack was `0x4` too. The smash window is exactly this key comparison.
+    /// Stake it: canaries around the window, then re-read both entries and
+    /// both references before touching `seq_no`/`source_idx`.
+    #[inline(never)]
     fn cmp(&self, other: &Self) -> Ordering {
+        let self_addr = self as *const Self as usize;
+        let other_addr = other as *const Self as usize;
+        let stake = crate::ptr_guard::StackStake::place(self_addr);
+        let self_fp = self.field_fingerprint();
+        let other_fp = other.field_fingerprint();
+
         // Key: smaller key = higher priority -> reverse for max-heap
-        other
-            .key_bytes()
-            .cmp(self.key_bytes())
+        let key_ord = other.key_bytes().cmp(self.key_bytes());
+
+        // Suspect window closed (key_bytes + memcmp). Catch the 8-byte
+        // foreign write here rather than as a bare AV on [r14+40h].
+        if let Some(hit) = stake.audit("HeapEntry::cmp/key_window", self_addr) {
+            let io = crate::zstd_stable::last_compress_io();
+            let dio = crate::ptr_guard::last_decompress_io();
+            panic!(
+                "{hit}; last_compress_io={io:?} last_decompress_io={dio:?} \
+                 self={} other={}",
+                self.stake_summary(),
+                other.stake_summary()
+            );
+        }
+        let self_addr2 = std::hint::black_box(self as *const Self as usize);
+        let other_addr2 = std::hint::black_box(other as *const Self as usize);
+        if self_addr2 != self_addr || other_addr2 != other_addr {
+            panic!(
+                "HeapEntry ref moved during key cmp: \
+                 self {self_addr:#x}->{self_addr2:#x} other {other_addr:#x}->{other_addr2:#x}; \
+                 last_compress_io={:?}",
+                crate::zstd_stable::last_compress_io()
+            );
+        }
+        if self.field_fingerprint() != self_fp {
+            panic!(
+                "HeapEntry self smashed during key cmp: {}; last_compress_io={:?}",
+                self.stake_summary(),
+                crate::zstd_stable::last_compress_io()
+            );
+        }
+        if other.field_fingerprint() != other_fp {
+            panic!(
+                "HeapEntry other smashed during key cmp: {}; last_compress_io={:?}",
+                other.stake_summary(),
+                crate::zstd_stable::last_compress_io()
+            );
+        }
+
+        key_ord
             // Seq_no: larger seq_no = higher priority -> keep ascending for max-heap
             // (max-heap pops the largest, so larger seq_no comes first)
             .then(self.seq_no.cmp(&other.seq_no))
@@ -129,13 +278,7 @@ impl StreamingMergeIterator {
             let mut iter_box: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>, SeqNo, EntryKind)>> =
                 Box::new(iter);
             if let Some(entry) = iter_box.next() {
-                heap.push(HeapEntry {
-                    key: entry.0,
-                    value: entry.1,
-                    seq_no: entry.2,
-                    kind: entry.3,
-                    source_idx: idx,
-                });
+                heap.push(HeapEntry::new(entry.0, entry.1, entry.2, entry.3, idx));
             }
             sources.push(iter_box);
         }
@@ -159,6 +302,46 @@ impl StreamingMergeIterator {
         self.current.as_ref()
     }
 
+    /// Walk live HeapEntry slots and panic on the first incoherent header or
+    /// smashed canary. Cheap (merge heaps hold <20 entries) and catches the
+    /// 8-byte pointer-slot write before `sift_up` dereferences it.
+    fn audit_live(&self, tag: &str) {
+        if let Some(cur) = self.current.as_ref() {
+            if !cur.canaries_intact() {
+                panic!("HeapEntry current stake smash [{tag}]: {}", cur.stake_summary());
+            }
+            let (ptr, cap, len) = (
+                cur.key.as_ptr() as usize,
+                cur.key.capacity(),
+                cur.key.len(),
+            );
+            if !crate::ptr_guard::vec_header_coherent(ptr, cap, len) {
+                panic!("HeapEntry current key header smash [{tag}]: {}", cur.stake_summary());
+            }
+        }
+        for (i, e) in self.heap.iter().enumerate() {
+            if !e.canaries_intact() {
+                panic!("HeapEntry heap[{i}] stake smash [{tag}]: {}", e.stake_summary());
+            }
+            let (ptr, cap, len) = (
+                e.key.as_ptr() as usize,
+                e.key.capacity(),
+                e.key.len(),
+            );
+            if !crate::ptr_guard::vec_header_coherent(ptr, cap, len) {
+                panic!("HeapEntry heap[{i}] key header smash [{tag}]: {}", e.stake_summary());
+            }
+            let (vptr, vcap, vlen) = (
+                e.value.as_ptr() as usize,
+                e.value.capacity(),
+                e.value.len(),
+            );
+            if !crate::ptr_guard::vec_header_coherent(vptr, vcap, vlen) {
+                panic!("HeapEntry heap[{i}] value header smash [{tag}]: {}", e.stake_summary());
+            }
+        }
+    }
+
     /// Advances to the next entry.
     ///
     /// If a source index is out of bounds (indicating heap corruption of
@@ -168,6 +351,7 @@ impl StreamingMergeIterator {
     /// Panicking here would kill the compaction-worker thread and, on
     /// Windows, escalate to a process-fatal heap-corruption crash (0xc0000374).
     pub fn next(&mut self) -> Option<HeapEntry> {
+        self.audit_live("before-take");
         let result = self.current.take();
 
         // Refill from the source that provided the current entry
@@ -176,13 +360,39 @@ impl StreamingMergeIterator {
             match self.sources.get_mut(source_idx) {
                 Some(source) => {
                     if let Some(new_entry) = source.next() {
-                        self.heap.push(HeapEntry {
-                            key: new_entry.0,
-                            value: new_entry.1,
-                            seq_no: new_entry.2,
-                            kind: new_entry.3,
+                        let fresh = HeapEntry::new(
+                            new_entry.0,
+                            new_entry.1,
+                            new_entry.2,
+                            new_entry.3,
                             source_idx,
-                        });
+                        );
+                        let fp = fresh.field_fingerprint();
+                        // Snapshot every live entry before push: sift_up
+                        // walks them via raw pointers (dump 15828 r14=0x4).
+                        let before: Vec<u64> =
+                            self.heap.iter().map(|e| e.field_fingerprint()).collect();
+                        self.heap.push(fresh);
+                        // Push sifts through HeapEntry pointers; dump 15828
+                        // had r14=0x4 here. The freshly pushed entry must
+                        // still be present with the same fingerprint.
+                        self.audit_live("after-push");
+                        for (i, b) in before.iter().enumerate() {
+                            // Heap order can change, so match by fingerprint set.
+                            let _ = i;
+                            if !self.heap.iter().any(|e| e.field_fingerprint() == *b) {
+                                panic!(
+                                    "HeapEntry vanished during push [after-push] missing fp={b:#x}; heap_len={}",
+                                    self.heap.len()
+                                );
+                            }
+                        }
+                        if !self.heap.iter().any(|e| e.field_fingerprint() == fp) {
+                            panic!(
+                                "HeapEntry lost after push [after-push] fp={fp:#x}; heap_len={}",
+                                self.heap.len()
+                            );
+                        }
                     }
                 }
                 None => {
@@ -203,6 +413,35 @@ impl StreamingMergeIterator {
         self.current = self.heap.pop();
 
         result
+    }
+
+    /// Stake audit: walk the live heap + current entry and report the first
+    /// smashed canary or incoherent Vec header. Used to catch an 8-byte
+    /// foreign write as soon as it lands (before `key_bytes` panics).
+    pub fn audit(&self) -> Option<String> {
+        if let Some(cur) = self.current.as_ref() {
+            if !cur.canaries_intact() {
+                return Some(format!("current entry stake smash: {}", cur.stake_summary()));
+            }
+            let (cap, len, ptr) = (
+                cur.key.capacity(),
+                cur.key.len(),
+                cur.key.as_ptr() as usize,
+            );
+            if !crate::ptr_guard::vec_header_coherent(ptr, cap, len) {
+                return Some(format!("current entry key header smash: {}", cur.stake_summary()));
+            }
+        }
+        for (i, e) in self.heap.iter().enumerate() {
+            if !e.canaries_intact() {
+                return Some(format!("heap[{i}] stake smash: {}", e.stake_summary()));
+            }
+            let (cap, len, ptr) = (e.key.capacity(), e.key.len(), e.key.as_ptr() as usize);
+            if !crate::ptr_guard::vec_header_coherent(ptr, cap, len) {
+                return Some(format!("heap[{i}] key header smash: {}", e.stake_summary()));
+            }
+        }
+        None
     }
 }
 
@@ -256,13 +495,13 @@ mod tests {
     fn test_key_bytes_rejects_sentinel_ptr_header() {
         // Fake the smashed header without owning a real allocation.
         let key: Vec<u8> = unsafe { Vec::from_raw_parts(0x1 as *mut u8, 6, 8) };
-        let entry = std::mem::ManuallyDrop::new(HeapEntry {
+        let entry = std::mem::ManuallyDrop::new(HeapEntry::new(
             key,
-            value: Vec::new(),
-            seq_no: 7,
-            kind: EntryKind::Put,
-            source_idx: 0,
-        });
+            Vec::new(),
+            7,
+            EntryKind::Put,
+            0,
+        ));
         let _ = entry.key_bytes();
     }
 
@@ -294,13 +533,13 @@ mod tests {
         // Build a valid iterator with 1 source
         let mut iter = StreamingMergeIterator::new(&[&path]).unwrap();
         // Poison current with a stale source_idx=4 (simulates Vec header corruption)
-        iter.current = Some(HeapEntry {
-            key: b"keyX".to_vec(),
-            value: b"valX".to_vec(),
-            seq_no: 99,
-            kind: EntryKind::Put,
-            source_idx: 4,
-        });
+        iter.current = Some(HeapEntry::new(
+            b"keyX".to_vec(),
+            b"valX".to_vec(),
+            99,
+            EntryKind::Put,
+            4,
+        ));
         // next() must return the poisoned entry, stop iteration, and not panic
         let entry = iter.next().expect("should return current entry");
         assert_eq!(entry.key, b"keyX");
@@ -313,27 +552,9 @@ mod tests {
     #[test]
     fn test_heap_entry_ordering() {
         // Test: key ascending, seq_no descending (newest first for same key)
-        let entry_a = HeapEntry {
-            key: b"key1".to_vec(),
-            value: b"val1".to_vec(),
-            seq_no: 10,
-            kind: EntryKind::Put,
-            source_idx: 0,
-        };
-        let entry_b = HeapEntry {
-            key: b"key1".to_vec(),
-            value: b"val2".to_vec(),
-            seq_no: 20,
-            kind: EntryKind::Put,
-            source_idx: 1,
-        };
-        let entry_c = HeapEntry {
-            key: b"key2".to_vec(),
-            value: b"val3".to_vec(),
-            seq_no: 5,
-            kind: EntryKind::Put,
-            source_idx: 0,
-        };
+        let entry_a = HeapEntry::new(b"key1".to_vec(), b"val1".to_vec(), 10, EntryKind::Put, 0);
+        let entry_b = HeapEntry::new(b"key1".to_vec(), b"val2".to_vec(), 20, EntryKind::Put, 1);
+        let entry_c = HeapEntry::new(b"key2".to_vec(), b"val3".to_vec(), 5, EntryKind::Put, 0);
 
         // For max-heap: larger value has higher priority
         // entry_b (seq_no=20) should have higher priority than entry_a (seq_no=10) for same key
@@ -353,27 +574,27 @@ mod tests {
         let mut heap = BinaryHeap::new();
 
         // Push entries with same key, different seq_no
-        heap.push(HeapEntry {
-            key: b"key1".to_vec(),
-            value: b"val1".to_vec(),
-            seq_no: 10,
-            kind: EntryKind::Put,
-            source_idx: 0,
-        });
-        heap.push(HeapEntry {
-            key: b"key1".to_vec(),
-            value: b"val2".to_vec(),
-            seq_no: 20,
-            kind: EntryKind::Put,
-            source_idx: 1,
-        });
-        heap.push(HeapEntry {
-            key: b"key2".to_vec(),
-            value: b"val3".to_vec(),
-            seq_no: 5,
-            kind: EntryKind::Put,
-            source_idx: 0,
-        });
+        heap.push(HeapEntry::new(
+            b"key1".to_vec(),
+            b"val1".to_vec(),
+            10,
+            EntryKind::Put,
+            0,
+        ));
+        heap.push(HeapEntry::new(
+            b"key1".to_vec(),
+            b"val2".to_vec(),
+            20,
+            EntryKind::Put,
+            1,
+        ));
+        heap.push(HeapEntry::new(
+            b"key2".to_vec(),
+            b"val3".to_vec(),
+            5,
+            EntryKind::Put,
+            0,
+        ));
 
         // Pop should return: key1/seq20 (newest first for same key), then key1/seq10, then key2/seq5
         let first = heap.pop().unwrap();
@@ -387,6 +608,16 @@ mod tests {
         let third = heap.pop().unwrap();
         assert_eq!(third.key, b"key2");
         assert_eq!(third.seq_no, 5);
+    }
+
+    #[test]
+    fn test_stake_canaries_catch_header_scribble() {
+        let mut e = HeapEntry::new(b"0123456789abcdef".to_vec(), b"v".to_vec(), 1, EntryKind::Put, 0);
+        assert!(e.canaries_intact());
+        // Simulate an 8-byte foreign write at the allocation start (canary_pre).
+        e.canary_pre = 0x0000_0039_3537_3734;
+        assert!(!e.canaries_intact());
+        assert!(e.stake_summary().contains("pre_ok=false"));
     }
 
     #[test]

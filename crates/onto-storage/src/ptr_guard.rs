@@ -128,6 +128,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stack_stake_roundtrip_and_detects_smash() {
+        let s = StackStake::place(0x1234);
+        assert!(s.audit("ok", 0x1234).is_none());
+        let mut smashed = s;
+        smashed.mid = 0x363339303042445f; // `_DB00936`
+        let msg = smashed.audit("smash", 0x1234).expect("must flag");
+        assert!(msg.contains("mid="), "{msg}");
+    }
+
+    #[test]
     fn rejects_small_and_dangling() {
         assert!(!is_plausible_heap_ptr(0x80));
         assert!(!is_plausible_heap_ptr(0x1));
@@ -172,4 +182,102 @@ mod tests {
         // len > cap.
         assert!(!vec_header_coherent(0x16E32D71900, 4, 8));
     }
+}
+
+
+/// Stack-slot stake: a handful of canary qwords + a pointer snapshot placed as
+/// locals around a suspect call. An 8-byte foreign write (the `_DB00936` /
+/// `iptonidd` family) that lands in this frame is caught before the smashed
+/// value is used as a pointer.
+///
+/// Layout is intentionally wide so a single 8-byte hit is unlikely to miss
+/// every slot. Values are distinct so a partial overwrite is identifiable.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct StackStake {
+    pub pre: u64,
+    pub mid: u64,
+    pub post: u64,
+    pub snap: usize,
+    pub end: u64,
+}
+
+pub const STACK_STAKE_PRE: u64 = 0xC0FF_EE00_51AC_E001;
+pub const STACK_STAKE_MID: u64 = 0xA5A5_5A5A_C3C3_3C3C;
+pub const STACK_STAKE_POST: u64 = 0x5A5A_A5A5_3C3C_C3C3;
+pub const STACK_STAKE_END: u64 = 0xDEAD_BEEF_F00D_CAFE;
+
+impl StackStake {
+    #[inline(never)]
+    pub fn place(snap: usize) -> Self {
+        let s = Self {
+            pre: STACK_STAKE_PRE,
+            mid: STACK_STAKE_MID,
+            post: STACK_STAKE_POST,
+            snap,
+            end: STACK_STAKE_END,
+        };
+        // Keep the object address live so LLVM cannot constant-fold it away.
+        std::hint::black_box(&s as *const Self as usize);
+        s
+    }
+
+    /// Returns a forensic string when any canary moved or `snap` drifted.
+    #[inline(never)]
+    pub fn audit(&self, tag: &str, expect_snap: usize) -> Option<String> {
+        std::hint::black_box(self as *const Self as usize);
+        let mut bad = Vec::new();
+        if self.pre != STACK_STAKE_PRE {
+            bad.push(format!("pre={:#x}", self.pre));
+        }
+        if self.mid != STACK_STAKE_MID {
+            bad.push(format!("mid={:#x}", self.mid));
+        }
+        if self.post != STACK_STAKE_POST {
+            bad.push(format!("post={:#x}", self.post));
+        }
+        if self.end != STACK_STAKE_END {
+            bad.push(format!("end={:#x}", self.end));
+        }
+        if self.snap != expect_snap {
+            bad.push(format!("snap={:#x} expect={:#x}", self.snap, expect_snap));
+        }
+        if bad.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "stack stake smash [{tag}] {} raw={:016x} {:016x} {:016x} {:016x} {:016x}",
+                bad.join(","),
+                self.pre,
+                self.mid,
+                self.post,
+                self.snap,
+                self.end
+            ))
+        }
+    }
+}
+
+//  Decompress-side I/O record for write-site forensics (mirrors
+/// `zstd_stable::last_compress_io`).
+/// `(src_ptr, src_len, dst_ptr, dst_cap, out_len)`.
+thread_local! {
+    static LAST_DECOMP_IO: std::cell::Cell<Option<(usize, usize, usize, usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn note_decompress_io(src: &[u8], dst_ptr: usize, dst_cap: usize, out_len: usize) {
+    LAST_DECOMP_IO.with(|c| {
+        c.set(Some((
+            src.as_ptr() as usize,
+            src.len(),
+            dst_ptr,
+            dst_cap,
+            out_len,
+        )))
+    });
+}
+
+pub fn last_decompress_io() -> Option<(usize, usize, usize, usize, usize)> {
+    LAST_DECOMP_IO.with(|c| c.get())
 }

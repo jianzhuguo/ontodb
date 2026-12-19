@@ -249,7 +249,16 @@ fn decompress_limited(src: &[u8], max_out: usize) -> Result<Vec<u8>> {
         let alloc = canary_start.saturating_add(ZSTD_GUARD_CANARY.len());
         let mut buf = vec![0u8; alloc];
         buf[canary_start..].copy_from_slice(&ZSTD_GUARD_CANARY);
-        let written = zstd_decompress_to(&mut buf[..out_cap], src)?;
+        let written = {
+            let r = zstd_decompress_to(&mut buf[..out_cap], src);
+            crate::ptr_guard::note_decompress_io(
+                src,
+                buf.as_ptr() as usize,
+                out_cap,
+                r.as_ref().copied().unwrap_or(0),
+            );
+            r?
+        };
         if buf[canary_start..] != ZSTD_GUARD_CANARY[..] {
             // Corrupt frame wrote past dstCapacity + slack. Refuse the data;
             // the heap may already be damaged, but do not propagate it.
@@ -1148,7 +1157,15 @@ impl SsTable {
         };
 
         // Decompress OUTSIDE the lock — this is the expensive part (CRC + zstd).
+        let stake = crate::ptr_guard::StackStake::place(buf.as_ptr() as usize);
         let block_data = Self::decode_block_payload(&buf, self.compressed, self.block_crc)?;
+        if let Some(f) = stake.audit("read_block_at/decode", buf.as_ptr() as usize) {
+            panic!(
+                "{f}; offset={offset} size={size} raw_ptr={:016x} decomp_io={:?}",
+                buf.as_ptr() as usize,
+                crate::ptr_guard::last_decompress_io(),
+            );
+        }
 
         {
             let mut inner = self.inner.lock();
@@ -1544,10 +1561,33 @@ impl SsTableIterator {
         let index = self.table.block_index();
         let block_offset = index[idx].offset;
         let block_size = index[idx].size;
+        // Stack stake around the suspect I/O path. Dump 12164: an 8-byte
+        // ASCII payload (`_DB00936`) smashed the spilled `SsTable*` during
+        // `read_block_at`, so the post-call use of the pointer AVed. Catch the
+        // write here before any smashed slot is treated as a pointer.
+        let table_ptr = &*self.table as *const SsTable as usize;
+        let stake = crate::ptr_guard::StackStake::place(table_ptr);
         self.block_data = self.table.read_block_at(block_offset, block_size)?;
+        if let Some(f) = stake.audit("load_block/read_block_at", table_ptr) {
+            panic!(
+                "{f}; idx={idx} block_off={block_offset} block_size={block_size} \
+                 table_ptr={table_ptr:#x} decomp_io={:?} compress_io={:?}",
+                crate::ptr_guard::last_decompress_io(),
+                crate::zstd_stable::last_compress_io(),
+            );
+        }
         self.block_idx = idx;
         // Warm the next blocks so sequential scan doesn't wait on disk each hop.
+        let stake2 = crate::ptr_guard::StackStake::place(table_ptr);
         self.table.prefetch_after(idx);
+        if let Some(f) = stake2.audit("load_block/prefetch_after", table_ptr) {
+            panic!(
+                "{f}; idx={idx} block_off={block_offset} block_size={block_size} \
+                 table_ptr={table_ptr:#x} decomp_io={:?} compress_io={:?}",
+                crate::ptr_guard::last_decompress_io(),
+                crate::zstd_stable::last_compress_io(),
+            );
+        }
 
         // Parse restart points
         let data = &self.block_data;

@@ -6603,6 +6603,40 @@ size_t ZSTD_compressStream2_simpleArgs (
     }
 }
 
+/* ONTODB-PATCH: clear the ZSTD_bm_stable caller-pin family.
+ *
+ * ZSTD_compress2 forces inBufferMode/outBufferMode = ZSTD_bm_stable and
+ * then leaves pointers into the caller's src/dst in the CCtx
+ * (expectedInBuffer, stableIn_notConsumed, matchState/ldmState window
+ * derived pointers). ZSTD_CCtx_reset(session_only) — which compress2
+ * already does on entry — does NOT touch these fields.
+ *
+ * When the CCtx is thread-local and recycled across calls, the next
+ * compress2 reads/writes through those dangling pins into freed buffers
+ * (OntoDB HeapEntry Vec-header smash). Plan ②: wipe the pin family at
+ * both ends of compress2 so an idle CCtx never holds caller pointers.
+ *
+ * Also force `initialized = 0` (the lever at :2152/:2312). That makes
+ * the next ZSTD_resetCCtx_internal take ZSTDirp_reset — the ONLY path
+ * that keeps window and hash tables consistent (window_init +
+ * mark_tables_dirty + table re-reserve together). Calling
+ * ZSTD_window_init alone desyncs hash indices from the window and AVs
+ * inside ZSTD_compressBlock_fast_noDict (observed 2026-12-19).
+ *
+ * Do NOT touch the cwksp chain (prevCBlock / nextCBlock / inBuff /
+ * outBuff) — those are workspace-internal.
+ */
+static void ZSTD_clearStablePins(ZSTD_CCtx* cctx)
+{
+    ZSTD_inBuffer empty = { NULL, 0, 0 };
+    if (cctx == NULL) return;
+    cctx->expectedInBuffer = empty;
+    cctx->stableIn_notConsumed = 0;
+    cctx->expectedOutBufferSize = 0;
+    /* Force full index reset on next init (see comment above). */
+    cctx->initialized = 0;
+}
+
 size_t ZSTD_compress2(ZSTD_CCtx* cctx,
                       void* dst, size_t dstCapacity,
                       const void* src, size_t srcSize)
@@ -6611,6 +6645,8 @@ size_t ZSTD_compress2(ZSTD_CCtx* cctx,
     ZSTD_bufferMode_e const originalOutBufferMode = cctx->requestedParams.outBufferMode;
     DEBUGLOG(4, "ZSTD_compress2 (srcSize=%u)", (unsigned)srcSize);
     ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+    /* ONTODB-PATCH: drop any stale caller pins from the previous call. */
+    ZSTD_clearStablePins(cctx);
     /* Enable stable input/output buffers. */
     cctx->requestedParams.inBufferMode = ZSTD_bm_stable;
     cctx->requestedParams.outBufferMode = ZSTD_bm_stable;
@@ -6623,6 +6659,9 @@ size_t ZSTD_compress2(ZSTD_CCtx* cctx,
         /* Reset to the original values. */
         cctx->requestedParams.inBufferMode = originalInBufferMode;
         cctx->requestedParams.outBufferMode = originalOutBufferMode;
+
+        /* ONTODB-PATCH: never leave caller pins in an idle CCtx. */
+        ZSTD_clearStablePins(cctx);
 
         FORWARD_IF_ERROR(result, "ZSTD_compressStream2_simpleArgs failed");
         if (result != 0) {  /* compression not completed, due to lack of output space */

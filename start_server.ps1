@@ -1,3 +1,4 @@
+﻿$env:RUST_BACKTRACE = "1"
 $logDir = "E:\ontodb"
 $exe = "E:\ontodb\target\release\ontodb-server.exe"
 
