@@ -182,8 +182,8 @@ pub struct LsmEngine {
     /// silently dropped (observed as lost UPDATEs/DELETEs under bulk load).
     flush_lock: Mutex<()>,
 
-    /// TSM store for time-series data routed from memtable flush.
-    ts_store: Arc<Mutex<crate::tsm::TsmStore>>,
+    /// Tiered time-series storage (hot → warm → cold).
+    tiered: Arc<Mutex<crate::tiered_storage::TieredStorage>>,
 }
 
 /// Temporary helper for loading WAL + SSTables before spawning the compaction worker.
@@ -517,6 +517,13 @@ impl LsmEngine {
         );
 
         let ts_data_dir = options.data_dir.join("tsm");
+        let _ = ts_data_dir; // TsmStore replaced by TieredStorage
+        let tiered_config = crate::tiered_storage::TieredConfig {
+            data_dir: options.data_dir.join("tiered"),
+            ..Default::default()
+        };
+        let tiered = crate::tiered_storage::TieredStorage::new(tiered_config)
+            .map_err(|e| onto_core::CoreError::Io(std::io::Error::other(e)))?;
         let engine = LsmEngine {
             write_state: Arc::new(FairRwLock::new(pre_engine.write_state)),
             sst_cache,
@@ -538,7 +545,7 @@ impl LsmEngine {
             shutdown: Arc::new(AtomicBool::new(false)),
             wal_sync_handle: Mutex::new(None),
             flush_lock: Mutex::new(()),
-            ts_store: Arc::new(Mutex::new(crate::tsm::TsmStore::new(ts_data_dir))),
+            tiered: Arc::new(Mutex::new(tiered)),
         };
 
         // Spawn background WAL sync thread
@@ -3041,21 +3048,21 @@ impl LsmEngine {
     /// Returns points for `series_key` with timestamps in `[start_ts, end_ts]`
     /// (inclusive), sorted by timestamp.
     pub fn query_ts(&self, series_key: &str, start_ts: i64, end_ts: i64) -> Vec<crate::tsm::TsPoint> {
-        let ts = self.ts_store.lock().unwrap_or_else(|e| e.into_inner());
+        let ts = self.tiered.lock().unwrap_or_else(|e| e.into_inner());
         ts.query(series_key, start_ts, end_ts)
     }
 
-    /// Write a time-series point directly to the TSM store (bypasses memtable).
+    /// Write a time-series point directly to tiered storage (bypasses memtable).
     /// Useful for bulk-loading time-series data without polluting the general KV path.
     pub fn put_ts_point(&self, series_key: &str, timestamp: i64, value: crate::tsm::TsValue) {
-        let mut ts = self.ts_store.lock().unwrap_or_else(|e| e.into_inner());
-        ts.write_point(series_key.to_string(), crate::tsm::TsPoint { timestamp, value });
+        let mut ts = self.tiered.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = ts.write(series_key.to_string(), crate::tsm::TsPoint { timestamp, value });
     }
 
-    /// Flush any pending TSM data to disk.
+    /// Flush any pending tiered time-series data to disk.
     pub fn flush_ts(&self) {
-        let mut ts = self.ts_store.lock().unwrap_or_else(|e| e.into_inner());
-        ts.flush_to_file();
+        let mut ts = self.tiered.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = ts.flush_hot_to_warm();
     }
 
     /// Builds an SST from the current immutable memtable, installs it, clears
@@ -3108,11 +3115,11 @@ impl LsmEngine {
 
         // Route time-series points to the TSM store.
         if !ts_entries.is_empty() {
-            let mut ts = self.ts_store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ts = self.tiered.lock().unwrap_or_else(|e| e.into_inner());
             for (series_key, point) in ts_entries {
-                ts.write_point(series_key, point);
+                let _ = ts.write(series_key, point);
             }
-            ts.flush_to_file();
+            let _ = ts.flush_hot_to_warm();
         }
 
         // Build SST from non-time-series entries. If none remain, skip SST.
@@ -8724,13 +8731,14 @@ mod tests {
         engine.put_ts_point("x", 1, crate::tsm::TsValue::Float(1.0));
         engine.flush_ts();
 
-        let tsm_dir = dir.path().join("tsm");
-        assert!(tsm_dir.exists(), "tsm dir should exist");
-        let files: Vec<_> = std::fs::read_dir(&tsm_dir)
+        // TieredStorage writes to tiered/warm/ after flush_hot_to_warm.
+        let warm_dir = dir.path().join("tiered").join("warm");
+        assert!(warm_dir.exists(), "tiered/warm dir should exist");
+        let files: Vec<_> = std::fs::read_dir(&warm_dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.path().extension().map_or(false, |ext| ext == "tsm"))
             .collect();
-        assert!(!files.is_empty(), "should have at least one .tsm file");
+        assert!(!files.is_empty(), "should have at least one .tsm file in warm tier");
     }
 }

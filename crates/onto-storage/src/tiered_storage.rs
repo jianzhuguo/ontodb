@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::tsm::{TsPoint, TsmWriter};
+use crate::tsm::{TsPoint, TsmReader, TsmWriter};
 
 // ── Configuration ──
 
@@ -70,6 +70,8 @@ pub struct TieredStorage {
     hot_bytes: usize,
     /// Warm tier: TSM writer.
     warm_writer: TsmWriter,
+    /// Monotonic counter making warm-tier file names unique across flushes.
+    file_counter: u64,
     /// Statistics.
     stats: TieredStats,
 }
@@ -98,11 +100,30 @@ impl TieredStorage {
         std::fs::create_dir_all(&warm_dir).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&cold_dir).map_err(|e| e.to_string())?;
 
+        // Seed the counter past existing warm files so a restart never
+        // overwrites a file flushed before the restart.
+        let mut file_counter = 0u64;
+        if let Ok(entries) = std::fs::read_dir(&warm_dir) {
+            for entry in entries.flatten() {
+                if let Some(suffix) = entry
+                    .path()
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.rsplit('_').next())
+                {
+                    if let Ok(n) = suffix.parse::<u64>() {
+                        file_counter = file_counter.max(n + 1);
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             config,
             hot_buffer: HashMap::new(),
             hot_bytes: 0,
             warm_writer: TsmWriter::new(),
+            file_counter,
             stats: TieredStats::default(),
         })
     }
@@ -138,9 +159,69 @@ impl TieredStorage {
             }
         }
 
-        // Query warm tier (TSM files)
-        // In a real implementation, this would read from TSM files on disk
-        // For now, we only have the hot tier implemented
+        // Query warm tier (TSM files on disk)
+        let warm_dir = self.config.data_dir.join("warm");
+        if let Ok(entries) = std::fs::read_dir(&warm_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("tsm") {
+                    continue;
+                }
+                let data = match std::fs::read(&path) {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                };
+                let blocks = match TsmReader::decode_blocks(&data) {
+                    Some(b) => b,
+                    None => continue,
+                };
+                for block in &blocks {
+                    if block.series_key != series_key {
+                        continue;
+                    }
+                    for (ts, val) in block.timestamps.iter().zip(block.values.iter()) {
+                        if *ts >= start && *ts < end {
+                            results.push(TsPoint {
+                                timestamp: *ts,
+                                value: val.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Query cold tier (moved TSM files)
+        let cold_dir = self.config.data_dir.join("cold");
+        if let Ok(entries) = std::fs::read_dir(&cold_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("tsm") {
+                    continue;
+                }
+                let data = match std::fs::read(&path) {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                };
+                let blocks = match TsmReader::decode_blocks(&data) {
+                    Some(b) => b,
+                    None => continue,
+                };
+                for block in &blocks {
+                    if block.series_key != series_key {
+                        continue;
+                    }
+                    for (ts, val) in block.timestamps.iter().zip(block.values.iter()) {
+                        if *ts >= start && *ts < end {
+                            results.push(TsPoint {
+                                timestamp: *ts,
+                                value: val.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
         results.sort_by_key(|p| p.timestamp);
         results
@@ -164,12 +245,14 @@ impl TieredStorage {
         if !blocks.is_empty() {
             let encoded = TsmWriter::encode_blocks(&blocks);
             let tsm_path = self.config.data_dir.join("warm").join(format!(
-                "data_{}.tsm",
+                "data_{}_{:06}.tsm",
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
-                    .as_secs()
+                    .as_secs(),
+                self.file_counter
             ));
+            self.file_counter += 1;
             std::fs::write(&tsm_path, &encoded).map_err(|e| e.to_string())?;
             self.stats.flushes_to_warm += 1;
             self.stats.warm_bytes += encoded.len();
@@ -494,6 +577,148 @@ mod tests {
         assert_eq!(
             ContinuousQueryEngine::aggregate(&values, &AggregationType::Count),
             5.0
+        );
+    }
+
+    #[test]
+    fn test_query_reads_back_from_warm_tier() {
+        let dir = tempfile::tempdir().expect("should be valid");
+        let config = TieredConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mut storage = TieredStorage::new(config).expect("should be valid");
+
+        for i in 0..5 {
+            storage
+                .write(
+                    "cpu.usage".to_string(),
+                    TsPoint {
+                        timestamp: 1000 + i,
+                        value: TsValue::Float(i as f64),
+                    },
+                )
+                .expect("should be valid");
+        }
+        storage.flush_hot_to_warm().expect("should be valid");
+
+        // Hot buffer is drained; all points must come back from the warm tier.
+        let pts = storage.query("cpu.usage", 0, 10_000);
+        assert_eq!(pts.len(), 5, "warm tier should return all flushed points");
+        for (i, p) in pts.iter().enumerate() {
+            assert_eq!(p.timestamp, 1000 + i as i64);
+        }
+    }
+
+    #[test]
+    fn test_query_reads_back_from_cold_tier() {
+        let dir = tempfile::tempdir().expect("should be valid");
+        let config = TieredConfig {
+            data_dir: dir.path().to_path_buf(),
+            warm_to_cold_secs: 0, // migrate everything immediately
+            ..Default::default()
+        };
+        let mut storage = TieredStorage::new(config).expect("should be valid");
+
+        for i in 0..5 {
+            storage
+                .write(
+                    "disk.io".to_string(),
+                    TsPoint {
+                        timestamp: 2000 + i,
+                        value: TsValue::Float(i as f64),
+                    },
+                )
+                .expect("should be valid");
+        }
+        storage.flush_hot_to_warm().expect("should be valid");
+        storage.migrate_warm_to_cold().expect("should be valid");
+
+        // Warm dir must be empty of .tsm after migration.
+        let warm_files: Vec<_> = std::fs::read_dir(dir.path().join("warm"))
+            .expect("should be valid")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().map_or(false, |ext| ext == "tsm"))
+            .collect();
+        assert!(warm_files.is_empty(), "warm tier should be empty after migration");
+
+        // Points must still be readable from the cold tier.
+        let pts = storage.query("disk.io", 0, 10_000);
+        assert_eq!(pts.len(), 5, "cold tier should return all migrated points");
+    }
+
+    #[test]
+    fn test_query_merges_hot_and_warm() {
+        let dir = tempfile::tempdir().expect("should be valid");
+        let config = TieredConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mut storage = TieredStorage::new(config).expect("should be valid");
+
+        // First batch → flushed to warm.
+        for i in 0..3 {
+            storage
+                .write(
+                    "mem.used".to_string(),
+                    TsPoint {
+                        timestamp: 1000 + i * 10,
+                        value: TsValue::Float(1.0),
+                    },
+                )
+                .expect("should be valid");
+        }
+        storage.flush_hot_to_warm().expect("should be valid");
+
+        // Second batch stays in the hot buffer.
+        for i in 0..2 {
+            storage
+                .write(
+                    "mem.used".to_string(),
+                    TsPoint {
+                        timestamp: 1005 + i * 10,
+                        value: TsValue::Float(2.0),
+                    },
+                )
+                .expect("should be valid");
+        }
+
+        let pts = storage.query("mem.used", 0, 10_000);
+        assert_eq!(pts.len(), 5, "query must merge hot and warm points");
+        let ts: Vec<i64> = pts.iter().map(|p| p.timestamp).collect();
+        assert_eq!(ts, vec![1000, 1005, 1010, 1015, 1020], "merged results sorted by timestamp");
+    }
+
+    #[test]
+    fn test_multiple_flushes_preserve_all_points() {
+        // hot_max_bytes tiny so each write auto-flushes; several flushes land
+        // within the same wall-clock second. Every point must survive.
+        let dir = tempfile::tempdir().expect("should be valid");
+        let config = TieredConfig {
+            data_dir: dir.path().to_path_buf(),
+            hot_max_bytes: 100,
+            ..Default::default()
+        };
+        let mut storage = TieredStorage::new(config).expect("should be valid");
+
+        for i in 0..30 {
+            storage
+                .write(
+                    "cpu.usage".to_string(),
+                    TsPoint {
+                        timestamp: 1000 + i,
+                        value: TsValue::Float(i as f64),
+                    },
+                )
+                .expect("should be valid");
+        }
+
+        let pts = storage.query("cpu.usage", 0, 10_000);
+        assert_eq!(
+            pts.len(),
+            30,
+            "points from every flush must survive; got {}",
+            pts.len()
         );
     }
 }
