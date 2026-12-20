@@ -722,57 +722,542 @@ fn aggregate(values: &[f64], agg: &Aggregation) -> f64 {
 
 // ── DTW Distance ──
 
+/// Upper bound on exact-DTW DP cells; larger inputs use FastDTW.
+const EXACT_DTW_MAX_OPS: u64 = 20_000_000;
+/// Largest (n × m) accepted by the path-extracting exact DP (FastDTW base).
+const PATH_MAX_CELLS: usize = 1_000_000;
+
 /// Compute DTW (Dynamic Time Warping) distance between two time series.
-/// Optimized O(n) implementation with Sakoe-Chiba band constraint.
+///
+/// Exact rolling-array DP — O(min(n, m)) memory, two rows — with an optional
+/// Sakoe-Chiba band (`window` = max |i − j|). Inputs too large for exact DP
+/// fall back to FastDTW: recursive dyadic downsampling, then a constrained
+/// DP inside a band projected from the coarse warp path.
 pub fn dtw_distance(a: &[f64], b: &[f64], window: Option<usize>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return f64::INFINITY;
+    }
+    if dtw_ops(a.len(), b.len(), window) <= EXACT_DTW_MAX_OPS {
+        return dtw_band_rolling(a, b, window, None);
+    }
+    fast_dtw(a, b, window, 2)
+}
+
+/// DP cell count for a banded (or full) DTW run.
+fn dtw_ops(n: usize, m: usize, window: Option<usize>) -> u64 {
+    let per_row = match window {
+        Some(w) => (2u64 * w as u64 + 1).min(m as u64),
+        None => m as u64,
+    };
+    n as u64 * per_row
+}
+
+/// Exact DTW with rolling rows. `bands[i]` optionally narrows row `i+1`
+/// (samples consumed from `a`) to an inclusive `j` range in `1..=m`.
+fn dtw_band_rolling(
+    a: &[f64],
+    b: &[f64],
+    window: Option<usize>,
+    bands: Option<&[(usize, usize)]>,
+) -> f64 {
     let n = a.len();
     let m = b.len();
-    if n == 0 || m == 0 {
-        return f64::INFINITY;
-    }
-    // Guard against overflow (n+1)*(m+1) and excessive memory use
-    if n > 100_000 || m > 100_000 {
-        return f64::INFINITY;
-    }
+    let w = window.unwrap_or_else(|| n.max(m));
 
-    let w = window.unwrap_or(n.max(m));
-
-    let mut dtw = vec![vec![f64::INFINITY; m + 1]; n + 1];
-    dtw[0][0] = 0.0;
+    let mut prev = vec![f64::INFINITY; m + 1];
+    let mut cur = vec![f64::INFINITY; m + 1];
+    prev[0] = 0.0;
+    // `prev` holds real values only inside this range (rest is INF/stale).
+    let mut prev_written: (usize, usize) = (0, 0);
 
     for i in 1..=n {
-        let j_start = 1.max(i.saturating_sub(w));
-        let j_end = m.min(i + w);
-        for j in j_start..=j_end {
+        // Sakoe-Chiba window is always applied; projected bands further
+        // narrow (never widen) that range.
+        let mut j_lo = 1.max(i.saturating_sub(w));
+        let mut j_hi = m.min(i.saturating_add(w));
+        if let Some(bands) = bands {
+            if (i - 1) < bands.len() {
+                let (blo, bhi) = bands[i - 1];
+                j_lo = j_lo.max(blo).max(1);
+                j_hi = j_hi.min(bhi).min(m);
+            }
+        }
+        if j_lo > j_hi {
+            // Unreachable row: nothing written; next row fringe-clears.
+            prev_written = (1, 0);
+            std::mem::swap(&mut prev, &mut cur);
+            continue;
+        }
+        // Stale cells from older rows must read as INF inside our read region.
+        let read_lo = j_lo.saturating_sub(1);
+        for j in read_lo..=j_hi {
+            if j < prev_written.0 || j > prev_written.1 {
+                prev[j] = f64::INFINITY;
+            }
+        }
+        cur[j_lo - 1] = f64::INFINITY;
+        for j in j_lo..=j_hi {
             let cost = (a[i - 1] - b[j - 1]).abs();
-            dtw[i][j] = cost + dtw[i - 1][j].min(dtw[i][j - 1]).min(dtw[i - 1][j - 1]);
+            let best = prev[j].min(cur[j - 1]).min(prev[j - 1]);
+            cur[j] = cost + best;
+        }
+        prev_written = (j_lo, j_hi);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    if m >= prev_written.0 && m <= prev_written.1 {
+        prev[m]
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Exact DP that also reconstructs the warp path (DP-cell coordinates).
+/// Only called on inputs with n × m ≤ `PATH_MAX_CELLS`.
+fn dtw_exact_with_path(
+    a: &[f64],
+    b: &[f64],
+    window: Option<usize>,
+) -> (f64, Vec<(usize, usize)>) {
+    let n = a.len();
+    let m = b.len();
+    let w = window.unwrap_or_else(|| n.max(m));
+
+    let mut dist = vec![f64::INFINITY; (n + 1) * (m + 1)];
+    let mut parent = vec![0u8; (n + 1) * (m + 1)]; // 1=from (i-1,j-1), 2=from (i-1,j), 3=from (i,j-1)
+    let idx = |i: usize, j: usize| i * (m + 1) + j;
+    dist[idx(0, 0)] = 0.0;
+
+    for i in 1..=n {
+        let j_lo = 1.max(i.saturating_sub(w));
+        let j_hi = m.min(i.saturating_add(w));
+        for j in j_lo..=j_hi {
+            let cost = (a[i - 1] - b[j - 1]).abs();
+            let diag = dist[idx(i - 1, j - 1)];
+            let up = dist[idx(i - 1, j)];
+            let left = dist[idx(i, j - 1)];
+            let (best, dir) = if diag <= up && diag <= left {
+                (diag, 1u8)
+            } else if up <= left {
+                (up, 2u8)
+            } else {
+                (left, 3u8)
+            };
+            dist[idx(i, j)] = cost + best;
+            parent[idx(i, j)] = dir;
         }
     }
 
-    dtw[n][m]
+    let d = dist[idx(n, m)];
+    let mut path = Vec::new();
+    let (mut i, mut j) = (n, m);
+    if d.is_finite() {
+        while i > 0 || j > 0 {
+            path.push((i, j));
+            match parent[idx(i, j)] {
+                1 => {
+                    i -= 1;
+                    j -= 1;
+                }
+                2 => i -= 1,
+                3 => j -= 1,
+                _ => break,
+            }
+        }
+        path.push((0, 0));
+        path.reverse();
+    }
+    (d, path)
+}
+
+/// Dyadic downsample: pairwise averages, odd tail kept as-is.
+fn downsample_by_2(x: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(x.len() / 2 + 1);
+    let mut i = 0;
+    while i + 1 < x.len() {
+        out.push((x[i] + x[i + 1]) * 0.5);
+        i += 2;
+    }
+    if i < x.len() {
+        out.push(x[i]);
+    }
+    out
+}
+
+/// Expand a coarse warp path into per-row fine-level `j` bands.
+///
+/// Coarse coordinates are mapped to fine ones by **ratio** (not a naive 2×),
+/// so odd lengths and the dyadic tail still cover the full fine grid from
+/// `(0,0)` to `(fine_n, fine_m)`. Each band is widened by `radius`, then
+/// forced 4-connected so a step (i−1, j′) → (i, j) with |j−j′| ≤ 1 always
+/// exists. Start/end columns are pinned so the DP can actually reach `(n, m)`.
+fn project_band(
+    coarse_path: &[(usize, usize)],
+    fine_n: usize,
+    fine_m: usize,
+    radius: usize,
+) -> Vec<(usize, usize)> {
+    if fine_n == 0 {
+        return Vec::new();
+    }
+    if coarse_path.is_empty() {
+        return vec![(1, fine_m.max(1)); fine_n];
+    }
+    let coarse_n = coarse_path.iter().map(|p| p.0).max().unwrap_or(0).max(1);
+    let coarse_m = coarse_path.iter().map(|p| p.1).max().unwrap_or(0).max(1);
+
+    let mut bands = vec![(usize::MAX, 0usize); fine_n];
+    for &(ci, cj) in coarse_path {
+        // Ratio map: coarse index ci on a 0..=coarse_n axis → fine 0..=fine_n.
+        let fi = (ci * fine_n + coarse_n / 2) / coarse_n;
+        let fj = (cj * fine_m + coarse_m / 2) / coarse_m;
+        let i_lo = fi.saturating_sub(radius);
+        let i_hi = (fi + 1 + radius).min(fine_n);
+        let j_lo = fj.saturating_sub(radius).max(1);
+        let j_hi = (fj + 1 + radius).min(fine_m).max(j_lo);
+        if i_lo >= fine_n || j_lo > j_hi {
+            continue;
+        }
+        for b in bands.iter_mut().take(i_hi).skip(i_lo) {
+            b.0 = b.0.min(j_lo);
+            b.1 = b.1.max(j_hi);
+        }
+    }
+
+    // Fill untouched rows from the previous band, then force connectivity
+    // forward so consecutive rows always share a legal step.
+    let mut last = (1usize, fine_m.max(1));
+    for i in 0..fine_n {
+        if bands[i].0 > bands[i].1 {
+            bands[i] = last;
+        }
+        if bands[i].0 > bands[i].1 {
+            bands[i] = (1, fine_m.max(1));
+        }
+        if i > 0 {
+            let (plo, phi) = bands[i - 1];
+            let (lo, hi) = bands[i];
+            let lo2 = lo.min(plo.saturating_sub(1)).max(1);
+            let hi2 = hi.max((phi + 1).min(fine_m));
+            bands[i] = (lo2, hi2.max(lo2));
+        }
+        last = bands[i];
+    }
+
+    // Pin endpoints: row 1 must be able to leave (0,0), last row must reach m.
+    bands[0].0 = 1;
+    bands[0].1 = bands[0].1.max(1);
+    let last_i = fine_n - 1;
+    bands[last_i].1 = fine_m.max(bands[last_i].1);
+    bands[last_i].0 = bands[last_i].0.min(fine_m).min(bands[last_i].1);
+    bands
+}
+
+/// Scale a coarse warp path onto the fine grid by ratio, clamped to the
+/// fine bounds and forced to end at `(fine_n, fine_m)`.
+fn scale_path(coarse_path: &[(usize, usize)], fine_n: usize, fine_m: usize) -> Vec<(usize, usize)> {
+    if coarse_path.is_empty() {
+        return if fine_n == 0 {
+            Vec::new()
+        } else {
+            vec![(fine_n, fine_m)]
+        };
+    }
+    let coarse_n = coarse_path.iter().map(|p| p.0).max().unwrap_or(0).max(1);
+    let coarse_m = coarse_path.iter().map(|p| p.1).max().unwrap_or(0).max(1);
+    let mut out: Vec<(usize, usize)> = coarse_path
+        .iter()
+        .map(|&(ci, cj)| {
+            let fi = ((ci * fine_n + coarse_n / 2) / coarse_n).min(fine_n);
+            let fj = ((cj * fine_m + coarse_m / 2) / coarse_m).min(fine_m);
+            (fi, fj)
+        })
+        .collect();
+    if let Some(last) = out.last_mut() {
+        *last = (fine_n, fine_m);
+    }
+    out
+}
+
+/// FastDTW: recursive dyadic coarse-to-fine with a projected-band refine.
+fn fast_dtw(a: &[f64], b: &[f64], window: Option<usize>, radius: usize) -> f64 {
+    fast_dtw_with_path(a, b, window, radius).0
+}
+
+fn fast_dtw_with_path(
+    a: &[f64],
+    b: &[f64],
+    window: Option<usize>,
+    radius: usize,
+) -> (f64, Vec<(usize, usize)>) {
+    let n = a.len();
+    let m = b.len();
+    if n * m <= PATH_MAX_CELLS {
+        return dtw_exact_with_path(a, b, window);
+    }
+    if n < 2 || m < 2 {
+        return (dtw_band_rolling(a, b, window, None), Vec::new());
+    }
+    let a2 = downsample_by_2(a);
+    let b2 = downsample_by_2(b);
+    let w2 = window.map(|w| (w + 1) / 2);
+    let (_coarse_d, coarse_path) = fast_dtw_with_path(&a2, &b2, w2, radius);
+    let bands = project_band(&coarse_path, n, m, radius);
+    let d = dtw_band_rolling(a, b, window, Some(&bands));
+    let fine_path = scale_path(&coarse_path, n, m);
+    (d, fine_path)
 }
 
 // ── Anomaly Detection ──
 
-/// Detect anomalies using Grubbs' Test (modified for streaming).
-/// Returns indices of anomalous points.
-pub fn detect_anomalies(values: &[f64], _alpha: f64) -> Vec<usize> {
+/// Incremental mean/variance via Welford's online algorithm.
+#[derive(Debug, Clone, Copy)]
+struct Welford {
+    n: u64,
+    mean: f64,
+    m2: f64,
+}
+
+impl Welford {
+    fn new() -> Self {
+        Self {
+            n: 0,
+            mean: 0.0,
+            m2: 0.0,
+        }
+    }
+
+    fn push(&mut self, x: f64) {
+        self.n += 1;
+        let delta = x - self.mean;
+        self.mean += delta / self.n as f64;
+        self.m2 += delta * (x - self.mean);
+    }
+
+    fn mean(&self) -> f64 {
+        self.mean
+    }
+
+    /// Sample standard deviation (n − 1 denominator).
+    fn std_dev(&self) -> f64 {
+        if self.n < 2 {
+            return 0.0;
+        }
+        (self.m2 / (self.n - 1) as f64).sqrt()
+    }
+}
+
+/// Streaming anomaly detector (Welford incremental statistics).
+///
+/// Two modes:
+/// * `AnomalyDetector::new(k)` — flag `|x − mean| > k · std` (`k` = sigma
+///   threshold; this is the `TS_ANOMALY_DETECT` threshold parameter).
+/// * `AnomalyDetector::with_grubbs(alpha)` — flag beyond the Grubbs critical
+///   value at significance `alpha` (t-distribution quantile, re-evaluated as
+///   the sample grows).
+///
+/// `push` judges a point against the statistics of previously seen values
+/// (one-pass live-alerting semantics). Batch comparison over a finished
+/// array uses [`detect_anomalies`] / [`detect_anomalies_grubbs`].
+pub struct AnomalyDetector {
+    welford: Welford,
+    threshold_sigma: f64,
+    grubbs_alpha: Option<f64>,
+}
+
+impl AnomalyDetector {
+    /// Sigma-threshold mode: flag beyond `threshold_sigma` standard deviations.
+    pub fn new(threshold_sigma: f64) -> Self {
+        Self {
+            welford: Welford::new(),
+            threshold_sigma: if threshold_sigma > 0.0 {
+                threshold_sigma
+            } else {
+                2.0
+            },
+            grubbs_alpha: None,
+        }
+    }
+
+    /// Grubbs mode: flag beyond the Grubbs critical value at `alpha`.
+    pub fn with_grubbs(alpha: f64) -> Self {
+        Self {
+            welford: Welford::new(),
+            threshold_sigma: 2.0,
+            grubbs_alpha: Some(if alpha > 0.0 && alpha < 1.0 { alpha } else { 0.05 }),
+        }
+    }
+
+    /// Feed one value; returns its index (0-based push order) when anomalous.
+    ///
+    /// The point is judged against the statistics of previously seen values
+    /// first, then folded in — live-alerting semantics that avoids the
+    /// masking effect of letting a spike inflate its own σ.
+    pub fn push(&mut self, value: f64) -> Option<usize> {
+        let idx = self.welford.n as usize;
+        let mut anomalous = false;
+        if self.welford.n >= 3 {
+            let std = self.welford.std_dev();
+            if std >= 1e-10 {
+                let threshold = match self.grubbs_alpha {
+                    Some(alpha) => grubbs_critical(self.welford.n as usize, alpha) * std,
+                    None => self.threshold_sigma * std,
+                };
+                anomalous = (value - self.welford.mean()).abs() > threshold;
+            }
+        }
+        self.welford.push(value);
+        if anomalous {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    pub fn count(&self) -> u64 {
+        self.welford.n
+    }
+
+    pub fn mean(&self) -> f64 {
+        self.welford.mean()
+    }
+
+    pub fn std_dev(&self) -> f64 {
+        self.welford.std_dev()
+    }
+}
+
+/// Grubbs' critical value G for sample size `n` at significance `alpha`.
+///
+/// `G = ((n−1)/√n) · √(t² / (n−2+t²))` with `t = t_{1−α/(2n), n−2}`.
+fn grubbs_critical(n: usize, alpha: f64) -> f64 {
+    if n < 3 {
+        return f64::INFINITY;
+    }
+    let df = (n - 2) as f64;
+    let t = t_quantile(1.0 - alpha / (2.0 * n as f64), df);
+    let t2 = t * t;
+    ((n - 1) as f64 / (n as f64).sqrt()) * (t2 / (df + t2)).sqrt()
+}
+
+/// Student's t inverse CDF (Cornish–Fisher expansion around the normal).
+fn t_quantile(p: f64, df: f64) -> f64 {
+    if df <= 0.0 {
+        return f64::INFINITY;
+    }
+    let z = norm_quantile(p);
+    let z3 = z * z * z;
+    let z5 = z3 * z * z;
+    let z7 = z5 * z * z;
+    let g1 = (z3 + z) / 4.0;
+    let g2 = (5.0 * z5 + 16.0 * z3 + 3.0 * z) / 96.0;
+    let g3 = (3.0 * z7 + 19.0 * z5 + 17.0 * z3 - 15.0 * z) / 384.0;
+    z + g1 / df + g2 / (df * df) + g3 / (df * df * df)
+}
+
+/// Standard-normal inverse CDF (Acklam's rational approximation).
+fn norm_quantile(p: f64) -> f64 {
+    if p <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if p >= 1.0 {
+        return f64::INFINITY;
+    }
+    const A: [f64; 6] = [
+        -3.969683028665376e+01,
+        2.209460984245205e+02,
+        -2.759285104469687e+02,
+        1.383577518672690e+02,
+        -3.066479806614716e+01,
+        2.506628277459239e+00,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e+01,
+        1.615858368580409e+02,
+        -1.556989798598866e+02,
+        6.680131188771972e+01,
+        -1.328068155288572e+01,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e+00,
+        -2.549732539343734e+00,
+        4.374664141464968e+00,
+        2.938163982698783e+00,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e+00,
+        3.754408661907416e+00,
+    ];
+    const P_LOW: f64 = 0.02425;
+    const P_HIGH: f64 = 1.0 - P_LOW;
+    if p < P_LOW {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= P_HIGH {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5])
+            * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
+}
+
+/// Batch anomaly scan over a finished array: flag indices whose deviation
+/// exceeds `threshold_sigma` standard deviations (Welford statistics).
+///
+/// `threshold_sigma` is the configurable threshold used by
+/// `TS_ANOMALY_DETECT(array, threshold)`; values ≤ 0 fall back to 2.0.
+/// For live alerting use [`AnomalyDetector`].
+pub fn detect_anomalies(values: &[f64], threshold_sigma: f64) -> Vec<usize> {
     if values.len() < 3 {
         return Vec::new();
     }
-
-    let mean = values.iter().sum::<f64>() / values.len() as f64;
-    let std = {
-        let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64;
-        var.sqrt()
+    let k = if threshold_sigma > 0.0 {
+        threshold_sigma
+    } else {
+        2.0
     };
-
+    let mut w = Welford::new();
+    for &v in values {
+        w.push(v);
+    }
+    let std = w.std_dev();
     if std < 1e-10 {
         return Vec::new();
     }
+    let mean = w.mean();
+    values
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| (*v - mean).abs() > k * std)
+        .map(|(i, _)| i)
+        .collect()
+}
 
-    // Simplified Grubbs: flag points > 2*std from mean
-    let threshold = 2.0 * std; // Simplified; real Grubbs uses t-distribution
+/// Batch Grubbs-style scan: threshold from the t-distribution critical
+/// value at significance `alpha` (classic Grubbs' test).
+pub fn detect_anomalies_grubbs(values: &[f64], alpha: f64) -> Vec<usize> {
+    if values.len() < 3 {
+        return Vec::new();
+    }
+    let mut w = Welford::new();
+    for &v in values {
+        w.push(v);
+    }
+    let std = w.std_dev();
+    if std < 1e-10 {
+        return Vec::new();
+    }
+    let mean = w.mean();
+    let threshold = grubbs_critical(values.len(), alpha) * std;
     values
         .iter()
         .enumerate()
@@ -958,6 +1443,137 @@ mod tests {
         let values = vec![1.0, 1.1, 0.9, 1.0, 100.0, 1.1, 0.9];
         let anomalies = detect_anomalies(&values, 0.05);
         assert!(anomalies.contains(&4)); // 100.0 is anomalous
+    }
+
+    #[test]
+    fn test_anomaly_threshold_is_honored() {
+        // The spike sits at ~2.27σ of the batch stats: a 2σ threshold flags it,
+        // a 3σ threshold must not. (Repro for the ignored-threshold defect.)
+        let values = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0];
+        let tight = detect_anomalies(&values, 2.0);
+        let loose = detect_anomalies(&values, 3.0);
+        assert!(tight.contains(&6), "2σ must flag the spike; got {tight:?}");
+        assert!(!loose.contains(&6), "3σ must not flag the spike; got {loose:?}");
+    }
+
+    #[test]
+    fn test_anomaly_detector_streaming() {
+        let mut det = AnomalyDetector::new(3.0);
+        for v in [1.0, 1.1, 0.9, 1.0, 1.05] {
+            assert!(det.push(v).is_none(), "steady values are not anomalies");
+        }
+        assert!(det.push(100.0).is_some(), "spike must be flagged");
+        assert_eq!(det.count(), 6);
+    }
+
+    #[test]
+    fn test_anomaly_grubbs_flags_outlier() {
+        let values = vec![1.0, 1.1, 0.9, 1.0, 0.95, 1.05, 1.0, 100.0];
+        let anomalies = detect_anomalies_grubbs(&values, 0.05);
+        assert!(anomalies.contains(&7), "Grubbs must flag the outlier");
+    }
+
+    #[test]
+    fn test_t_quantile_known_value() {
+        // t_{0.975, 10} = 2.228
+        let t = t_quantile(0.975, 10.0);
+        assert!((t - 2.228).abs() < 0.02, "t_quantile(0.975,10) = {t}");
+    }
+
+    #[test]
+    fn test_dtw_large_series_is_finite() {
+        // 150k points used to return INFINITY from the size guard.
+        let a: Vec<f64> = (0..150_000).map(|i| (i as f64 * 0.01).sin()).collect();
+        let b: Vec<f64> = (0..150_000).map(|i| (i as f64 * 0.01).sin() + 0.01).collect();
+        let d = dtw_distance(&a, &b, Some(16));
+        assert!(d.is_finite(), "large series must produce a finite distance, got {d}");
+        assert!(d > 0.0);
+    }
+
+    #[test]
+    fn test_dtw_rolling_matches_reference_on_medium() {
+        // Identity and a known small case stay exact after the rolling rewrite.
+        let a: Vec<f64> = (0..500).map(|i| (i as f64 * 0.1).sin()).collect();
+        assert_eq!(dtw_distance(&a, &a, None), 0.0);
+        let b: Vec<f64> = (0..500).map(|i| (i as f64 * 0.1).sin() + 1.0).collect();
+        let d = dtw_distance(&a, &b, None);
+        assert!(d.is_finite() && d > 0.0);
+    }
+
+    #[test]
+    fn test_dtw_window_zero_forces_diagonal_l1() {
+        // window = max |i−j|; window=0 pins the path to the diagonal, so the
+        // distance degenerates to L1.
+        let a = vec![1.0, 2.0, 3.0, 4.0];
+        let b = vec![1.5, 2.0, 2.5, 4.0];
+        let d = dtw_distance(&a, &b, Some(0));
+        assert!((d - 1.0).abs() < 1e-9, "L1 = 0.5+0+0.5+0 = 1.0, got {d}");
+    }
+
+    #[test]
+    fn test_dtw_empty_inputs_infinite() {
+        assert!(dtw_distance(&[], &[1.0], None).is_infinite());
+        assert!(dtw_distance(&[1.0], &[], None).is_infinite());
+    }
+
+    #[test]
+    fn test_dtw_fastdtw_identity_is_zero() {
+        // n=5000 ⇒ n² = 25M > EXACT_DTW_MAX_OPS, so this takes the FastDTW path.
+        let a: Vec<f64> = (0..5000).map(|i| (i as f64 * 0.01).sin()).collect();
+        let d = dtw_distance(&a, &a, None);
+        assert!(d.is_finite(), "FastDTW identity must be finite, got {d}");
+        assert!(d.abs() < 1e-6, "identical series must be ~0, got {d}");
+    }
+
+    #[test]
+    fn test_dtw_fastdtw_close_to_exact_on_shift() {
+        // Strictly increasing ramp + constant offset: every off-diagonal
+        // match costs more than the diagonal, so exact DTW = n · δ.
+        // n=5000 takes the FastDTW path (n² = 25M > EXACT_DTW_MAX_OPS).
+        let n = 5000usize;
+        let a: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let b: Vec<f64> = (0..n).map(|i| i as f64 + 0.25).collect();
+        let fast = dtw_distance(&a, &b, None);
+        let exact = n as f64 * 0.25;
+        assert!(fast.is_finite(), "FastDTW must be finite, got {fast}");
+        assert!(
+            (fast - exact).abs() <= exact * 0.05,
+            "FastDTW {fast} must stay within 5% of exact {exact}"
+        );
+    }
+
+    #[test]
+    fn test_anomaly_detector_grubbs_streaming() {
+        let mut det = AnomalyDetector::with_grubbs(0.05);
+        for v in [1.0, 1.05, 0.95, 1.0, 1.02] {
+            assert!(det.push(v).is_none(), "steady values are not anomalies");
+        }
+        assert!(det.push(80.0).is_some(), "spike must be flagged in Grubbs mode");
+        assert_eq!(det.count(), 6);
+    }
+
+    #[test]
+    fn test_anomaly_detector_accessors() {
+        let mut det = AnomalyDetector::new(2.0);
+        for v in [2.0, 4.0, 6.0] {
+            det.push(v);
+        }
+        assert_eq!(det.count(), 3);
+        assert!((det.mean() - 4.0).abs() < 1e-9);
+        assert!((det.std_dev() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_detect_anomalies_flat_series_empty() {
+        assert!(detect_anomalies(&[1.0, 1.0, 1.0, 1.0], 2.0).is_empty());
+        assert!(detect_anomalies(&[1.0, 2.0], 2.0).is_empty(), "n<3 is out of scope");
+        assert!(detect_anomalies_grubbs(&[1.0, 1.0, 1.0], 0.05).is_empty());
+    }
+
+    #[test]
+    fn test_detect_anomalies_grubbs_ignores_inliers() {
+        let values: Vec<f64> = (0..20).map(|i| (i as f64 * 0.1).sin()).collect();
+        assert!(detect_anomalies_grubbs(&values, 0.05).is_empty());
     }
 
     #[test]

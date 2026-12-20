@@ -572,6 +572,32 @@ pub enum QueryAst {
         class_name: String,
         restriction: Restriction,
     },
+
+    /// CREATE RULE <name> AS '<rule_type_json>' [DESCRIPTION '<desc>'] [ENABLED|DISABLED]
+    /// Upserts a STTRL spatio-temporal rule.
+    CreateRule {
+        name: String,
+        rule_json: String,
+        description: String,
+        enabled: bool,
+    },
+
+    /// SHOW RULES — list all STTRL rules.
+    ShowRules,
+
+    /// DROP RULE <name> — remove a STTRL rule.
+    DropRule {
+        name: String,
+    },
+
+    /// EVALUATE ENTITY '<id>' AT <lon>, <lat>, <ts>
+    /// Evaluate all enabled rules against a spatio-temporal event.
+    EvaluateRules {
+        entity_id: String,
+        lon: f64,
+        lat: f64,
+        timestamp: i64,
+    },
 }
 
 /// Column definition for CREATE TABLE.
@@ -827,7 +853,11 @@ impl QueryAst {
             | A::GrantPrivilege { .. }
             | A::RevokePrivilege { .. }
             | A::ShowRoles
-            | A::ShowGrants { .. } => None,
+            | A::ShowGrants { .. }
+            | A::ShowRules
+            | A::CreateRule { .. }
+            | A::DropRule { .. }
+            | A::EvaluateRules { .. } => None,
         }
     }
 
@@ -932,6 +962,12 @@ impl QueryAst {
             // Ontology operations
             QueryAst::DropOntology { .. } => false,
             QueryAst::DropOntologyProperty { .. } => false,
+
+            // STTRL rule management
+            QueryAst::ShowRules => true,
+            QueryAst::EvaluateRules { .. } => true,
+            QueryAst::CreateRule { .. } => false,
+            QueryAst::DropRule { .. } => false,
         }
     }
 
@@ -1415,6 +1451,14 @@ pub enum FilterExpr {
     Not(Box<FilterExpr>),                        // NOT (expr)
     And(Box<FilterExpr>, Box<FilterExpr>),
     Or(Box<FilterExpr>, Box<FilterExpr>),
+    /// `ST_DISTANCE(col, ST_POINT(lon, lat)) < radius_m` (also `<=`, swapped args).
+    /// Spatial-near predicate; the query planner may answer it via STIndex.
+    SpatialNear {
+        column: String,
+        lon: f64,
+        lat: f64,
+        radius_m: f64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1537,6 +1581,14 @@ impl QueryParser {
             Ok(QueryAst::ShowClasses)
         } else if starts_with("SHOW SCHEMAS") {
             Ok(QueryAst::ShowSchemas)
+        } else if starts_with("SHOW RULES") {
+            Ok(QueryAst::ShowRules)
+        } else if starts_with("CREATE RULE") {
+            Self::parse_create_rule(input)
+        } else if starts_with("DROP RULE") {
+            Self::parse_drop_rule(input)
+        } else if starts_with("EVALUATE") {
+            Self::parse_evaluate_rules(input)
         } else if starts_with("SHOW COLUMNS FROM") {
             let rest = input["SHOW COLUMNS FROM".len()..].trim().to_string();
             Ok(QueryAst::Describe { class: rest })
@@ -2058,6 +2110,115 @@ impl QueryParser {
         }
         Ok(QueryAst::ShowGrants {
             role: Some(role.to_string()),
+        })
+    }
+
+    /// `CREATE RULE <name> AS '<rule_type_json>' [DESCRIPTION '<desc>'] [ENABLED|DISABLED]`
+    /// The rule_type_json is serde_json of `onto_core::sttrl::RuleType`.
+    fn parse_create_rule(input: &str) -> Result<QueryAst> {
+        let rest = input["CREATE RULE".len()..].trim();
+        let (name, after_name) = Self::extract_quoted_or_word(rest);
+        if name.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "usage: CREATE RULE <name> AS '<rule_type_json>'".to_string(),
+            ));
+        }
+        let after_name = after_name.trim();
+        if find_ignore_ascii_case(after_name, "AS") != Some(0) {
+            return Err(CoreError::InvalidArgument(
+                "expected AS '<rule_type_json>' after rule name".to_string(),
+            ));
+        }
+        let json_part = after_name[2..].trim();
+        let (rule_json, remaining) = Self::extract_quoted_or_word(json_part);
+        // Validate JSON parses as RuleType
+        if serde_json::from_str::<onto_core::sttrl::RuleType>(&rule_json).is_err() {
+            return Err(CoreError::InvalidArgument(format!(
+                "invalid rule type JSON: {rule_json}"
+            )));
+        }
+        let mut description = String::new();
+        let mut enabled = true;
+        let mut rem = remaining.trim().to_string();
+        while !rem.is_empty() {
+            if find_ignore_ascii_case(&rem, "DESCRIPTION") == Some(0) {
+                let after = rem["DESCRIPTION".len()..].trim().to_string();
+                let (desc, rest2) = Self::extract_quoted_or_word(&after);
+                description = desc;
+                rem = rest2;
+            } else if find_ignore_ascii_case(&rem, "DISABLED") == Some(0) {
+                enabled = false;
+                rem = rem["DISABLED".len()..].trim().to_string();
+            } else if find_ignore_ascii_case(&rem, "ENABLED") == Some(0) {
+                enabled = true;
+                rem = rem["ENABLED".len()..].trim().to_string();
+            } else {
+                return Err(CoreError::InvalidArgument(format!(
+                    "unexpected token in CREATE RULE: {rem}"
+                )));
+            }
+        }
+        Ok(QueryAst::CreateRule {
+            name,
+            rule_json,
+            description,
+            enabled,
+        })
+    }
+
+    /// `DROP RULE <name>`
+    fn parse_drop_rule(input: &str) -> Result<QueryAst> {
+        let rest = input["DROP RULE".len()..].trim();
+        if rest.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "usage: DROP RULE <name>".to_string(),
+            ));
+        }
+        Ok(QueryAst::DropRule {
+            name: rest.to_string(),
+        })
+    }
+
+    /// `EVALUATE ENTITY '<id>' AT <lon>, <lat>, <ts>`
+    fn parse_evaluate_rules(input: &str) -> Result<QueryAst> {
+        let rest = input["EVALUATE".len()..].trim();
+        if find_ignore_ascii_case(rest, "ENTITY") != Some(0) {
+            return Err(CoreError::InvalidArgument(
+                "usage: EVALUATE ENTITY '<id>' AT <lon>, <lat>, <ts>".to_string(),
+            ));
+        }
+        let after_entity = rest["ENTITY".len()..].trim();
+        let (entity_id, after_id) = Self::extract_quoted_or_word(after_entity);
+        if entity_id.is_empty() {
+            return Err(CoreError::InvalidArgument("missing entity id".to_string()));
+        }
+        let after_id = after_id.trim();
+        if find_ignore_ascii_case(after_id, "AT") != Some(0) {
+            return Err(CoreError::InvalidArgument(
+                "expected AT <lon>, <lat>, <ts>".to_string(),
+            ));
+        }
+        let coords = after_id[2..].trim();
+        let parts: Vec<&str> = coords.split(',').map(|s| s.trim()).collect();
+        if parts.len() != 3 {
+            return Err(CoreError::InvalidArgument(
+                "expected 3 values: lon, lat, timestamp".to_string(),
+            ));
+        }
+        let lon: f64 = parts[0].parse().map_err(|_| {
+            CoreError::InvalidArgument(format!("invalid lon: {}", parts[0]))
+        })?;
+        let lat: f64 = parts[1].parse().map_err(|_| {
+            CoreError::InvalidArgument(format!("invalid lat: {}", parts[1]))
+        })?;
+        let timestamp: i64 = parts[2].parse().map_err(|_| {
+            CoreError::InvalidArgument(format!("invalid timestamp: {}", parts[2]))
+        })?;
+        Ok(QueryAst::EvaluateRules {
+            entity_id,
+            lon,
+            lat,
+            timestamp,
         })
     }
 
@@ -4421,6 +4582,13 @@ impl QueryParser {
             }
         }
 
+        // ST_DISTANCE(col, ST_POINT(lon, lat)) < radius  — spatial-near
+        if starts_with_ignore_ascii_case(input, "ST_DISTANCE") {
+            if let Some((expr, rest)) = Self::parse_spatial_near(input)? {
+                return Self::wrap_chain(expr, &rest);
+            }
+        }
+
         // Symbol operators: find the leftmost operator to handle AND/OR correctly.
         // We check all operators and pick the one with the smallest position.
         let operators: &[(&str, fn(String, LiteralValue) -> FilterExpr)] = &[
@@ -4522,8 +4690,153 @@ impl QueryParser {
 
     /// Parse a single atom: a comparison, parenthesized expression, NOT, etc.
     /// Does NOT consume trailing AND/OR — that's handled by `wrap_chain` / `parse_where_and`.
+    /// `ST_DISTANCE(col, ST_POINT(lon, lat)) < radius` (also `<=`, args swapped).
+    /// Returns `None` when the text is ST_DISTANCE-shaped but not this pattern,
+    /// so the caller can fall through to other syntax (or error later).
+    fn parse_spatial_near(input: &str) -> Result<Option<(FilterExpr, String)>> {
+        // Find the closing paren of ST_DISTANCE(...)
+        let paren_start = match input.find('(') {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+        let mut depth = 0i32;
+        let mut close_pos = None;
+        for (i, c) in input[paren_start..].char_indices() {
+            let abs = paren_start + i;
+            if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    close_pos = Some(abs);
+                    break;
+                }
+            }
+        }
+        let close = match close_pos {
+            Some(c) => c,
+            None => return Ok(None),
+        };
+        let inner = safe_slice(input, paren_start + 1, close).trim();
+        let rest = safe_slice_from(input, close + 1).trim();
+
+        // Comparison: < or <= radius
+        let (op, after_op) = if let Some(r) = rest.strip_prefix("<=") {
+            ("<=", r.trim_start())
+        } else if let Some(r) = rest.strip_prefix('<') {
+            ("<", r.trim_start())
+        } else {
+            return Ok(None);
+        };
+        let (radius_tok, remaining) = Self::extract_quoted_or_word(after_op);
+        let radius = match Self::parse_literal(&radius_tok)? {
+            LiteralValue::Int(n) => n as f64,
+            LiteralValue::Float(n) => n,
+            _ => return Ok(None),
+        };
+        if radius < 0.0 {
+            return Ok(None);
+        }
+        let _ = op; // both < and <= become SpatialNear; exact predicate is
+                    // re-checked after STIndex prefilter (conservative).
+
+        // Split args at the top-level comma.
+        let mut depth2 = 0i32;
+        let mut comma = None;
+        for (i, c) in inner.char_indices() {
+            match c {
+                '(' => depth2 += 1,
+                ')' => depth2 -= 1,
+                ',' if depth2 == 0 => {
+                    comma = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let comma = match comma {
+            Some(c) => c,
+            None => return Ok(None),
+        };
+        let a = safe_slice(inner, 0, comma).trim();
+        let b = safe_slice_from(inner, comma + 1).trim();
+
+        let (column, lon, lat) = match (
+            Self::try_parse_st_point(a),
+            Self::try_parse_st_point(b),
+        ) {
+            (None, Some((lon, lat))) => {
+                // ST_DISTANCE(col, ST_POINT(lon, lat))
+                let col = Self::strip_identifier_quotes(a);
+                if col.is_empty() {
+                    return Ok(None);
+                }
+                (col, lon, lat)
+            }
+            (Some((lon, lat)), None) => {
+                // ST_DISTANCE(ST_POINT(lon, lat), col)
+                let col = Self::strip_identifier_quotes(b);
+                if col.is_empty() {
+                    return Ok(None);
+                }
+                (col, lon, lat)
+            }
+            _ => return Ok(None),
+        };
+
+        Ok(Some((
+            FilterExpr::SpatialNear {
+                column,
+                lon,
+                lat,
+                radius_m: radius,
+            },
+            remaining.to_string(),
+        )))
+    }
+
+    /// Parse `ST_POINT(lon, lat)` → `(lon, lat)`. Returns None if not that shape.
+    fn try_parse_st_point(s: &str) -> Option<(f64, f64)> {
+        let s = s.trim();
+        if !starts_with_ignore_ascii_case(s, "ST_POINT") {
+            return None;
+        }
+        let open = s.find('(')?;
+        let close = s.rfind(')')?;
+        if close <= open {
+            return None;
+        }
+        let inner = safe_slice(s, open + 1, close);
+        let mut parts = inner.split(',');
+        let lon_tok = parts.next()?.trim();
+        let lat_tok = parts.next()?.trim();
+        if parts.next().is_some() {
+            return None;
+        }
+        let lon = Self::parse_literal(lon_tok).ok()?;
+        let lat = Self::parse_literal(lat_tok).ok()?;
+        let lon = match lon {
+            LiteralValue::Int(n) => n as f64,
+            LiteralValue::Float(n) => n,
+            _ => return None,
+        };
+        let lat = match lat {
+            LiteralValue::Int(n) => n as f64,
+            LiteralValue::Float(n) => n,
+            _ => return None,
+        };
+        Some((lon, lat))
+    }
+
     fn parse_where_atom(input: &str) -> Result<(Option<FilterExpr>, String)> {
         let input = input.trim();
+
+        // ST_DISTANCE(col, ST_POINT(lon, lat)) < radius  — spatial-near
+        if starts_with_ignore_ascii_case(input, "ST_DISTANCE") {
+            if let Some((expr, rest)) = Self::parse_spatial_near(input)? {
+                return Ok((Some(expr), rest));
+            }
+        }
 
         // Handle parenthesized expressions: (expr)
         if input.starts_with('(') {

@@ -13,6 +13,17 @@ use std::collections::HashMap;
 /// A dense vector representation (embedding).
 pub type Embedding = Vec<f64>;
 
+/// Similarity / distance flavor used when ranking embeddings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SimilarityMetric {
+    /// Cosine similarity (higher = more similar). Default.
+    #[default]
+    Cosine,
+    /// DTW distance on the embedding treated as a sequence
+    /// (lower = more similar; returned score is negated so higher still wins).
+    Dtw,
+}
+
 /// Embedding configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmbeddingConfig {
@@ -74,13 +85,30 @@ impl NodeEmbeddings {
 
     /// Compute cosine similarity between two vertices.
     pub fn similarity(&self, a: &str, b: &str) -> Option<f64> {
+        self.similarity_with(a, b, SimilarityMetric::Cosine)
+    }
+
+    /// Compute similarity between two vertices under `metric`.
+    ///
+    /// Both flavors return **higher = more similar** (DTW distance is negated).
+    pub fn similarity_with(&self, a: &str, b: &str, metric: SimilarityMetric) -> Option<f64> {
         let emb_a = self.embeddings.get(a)?;
         let emb_b = self.embeddings.get(b)?;
-        Some(cosine_similarity(emb_a, emb_b))
+        Some(embedding_score(emb_a, emb_b, metric))
     }
 
     /// Find k most similar vertices to a query vertex.
     pub fn most_similar(&self, query: &str, k: usize) -> Vec<(String, f64)> {
+        self.most_similar_with(query, k, SimilarityMetric::Cosine)
+    }
+
+    /// Find k most similar vertices to a query vertex under `metric`.
+    pub fn most_similar_with(
+        &self,
+        query: &str,
+        k: usize,
+        metric: SimilarityMetric,
+    ) -> Vec<(String, f64)> {
         let query_emb = match self.embeddings.get(query) {
             Some(emb) => emb,
             None => return Vec::new(),
@@ -90,7 +118,7 @@ impl NodeEmbeddings {
             .embeddings
             .iter()
             .filter(|(id, _)| *id != query)
-            .map(|(id, emb)| (id.clone(), cosine_similarity(query_emb, emb)))
+            .map(|(id, emb)| (id.clone(), embedding_score(query_emb, emb, metric)))
             .collect();
 
         similarities.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -353,6 +381,21 @@ fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
+/// Ranking score under `metric`; always **higher = more similar**.
+fn embedding_score(a: &[f64], b: &[f64], metric: SimilarityMetric) -> f64 {
+    match metric {
+        SimilarityMetric::Cosine => cosine_similarity(a, b),
+        SimilarityMetric::Dtw => {
+            let d = onto_core::time_series::dtw_distance(a, b, None);
+            if d.is_finite() {
+                -d
+            } else {
+                f64::NEG_INFINITY
+            }
+        }
+    }
+}
+
 /// ReLU activation function.
 fn relu(x: f64) -> f64 {
     x.max(0.0)
@@ -584,5 +627,29 @@ mod tests {
         assert_eq!(weights[0][0].len(), 16); // hidden_dim
         assert_eq!(weights[1].len(), 16); // hidden_dim
         assert_eq!(weights[1][0].len(), 8); // output_dim
+    }
+
+    #[test]
+    fn test_similarity_with_dtw_prefers_matching_shape() {
+        let mut emb = NodeEmbeddings::new(6);
+        emb.embeddings
+            .insert("A".to_string(), vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+        emb.embeddings
+            .insert("B".to_string(), vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+        emb.embeddings
+            .insert("C".to_string(), vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+
+        let score_b = emb
+            .similarity_with("A", "B", SimilarityMetric::Dtw)
+            .expect("A~B");
+        let score_c = emb
+            .similarity_with("A", "C", SimilarityMetric::Dtw)
+            .expect("A~C");
+        // Negated DTW: identical must rank higher than inverted.
+        assert!(score_b > score_c, "B={score_b} C={score_c}");
+        assert_eq!(score_b, 0.0);
+
+        let ranked = emb.most_similar_with("A", 2, SimilarityMetric::Dtw);
+        assert_eq!(ranked[0].0, "B");
     }
 }

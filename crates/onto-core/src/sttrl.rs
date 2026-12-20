@@ -425,7 +425,7 @@ impl Rule {
 }
 
 /// Rule evaluation result.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RuleResult {
     /// Rule was triggered.
     Triggered {
@@ -496,6 +496,41 @@ impl RuleEngine {
     /// Get the number of rules.
     pub fn rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    /// Registered rules, in registration order.
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    /// Number of events retained as evaluation history.
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Drop retained event history (rule definitions are kept).
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
+    /// Enable or disable a rule by name. Returns whether the rule was found.
+    pub fn set_enabled(&mut self, name: &str, enabled: bool) -> bool {
+        match self.rules.iter_mut().find(|r| r.name == name) {
+            Some(rule) => {
+                rule.enabled = enabled;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remove a rule by name. Returns the removed rule, if any.
+    pub fn remove_rule(&mut self, name: &str) -> Option<Rule> {
+        if let Some(pos) = self.rules.iter().position(|r| r.name == name) {
+            Some(self.rules.remove(pos))
+        } else {
+            None
+        }
     }
 }
 

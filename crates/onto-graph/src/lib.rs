@@ -100,7 +100,7 @@ pub use analytics::{
 
 pub use distributed::{DistributedGraph, GlobalStats};
 
-pub use gnn::{GcnModel, NodeEmbeddings};
+pub use gnn::{GcnModel, NodeEmbeddings, SimilarityMetric};
 
 pub use reasoning::{Reasoner, Triple};
 

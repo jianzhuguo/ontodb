@@ -98,6 +98,7 @@ mod tests {
         assert!(should_normalize(&DistanceMetric::Cosine));
         assert!(!should_normalize(&DistanceMetric::L2));
         assert!(!should_normalize(&DistanceMetric::InnerProduct));
+        assert!(!should_normalize(&DistanceMetric::Dtw));
     }
 
     #[test]

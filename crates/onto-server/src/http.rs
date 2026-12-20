@@ -346,6 +346,8 @@ pub struct AppState {
     pub raft_node_id: Option<u64>,
     pub data_dir: std::path::PathBuf,
     pub alerts: Option<crate::alerts::SharedAlertManager>,
+    /// STTRL rule engine (Phase 6.1).
+    pub sttrl: crate::sttrl_api::SharedSttrlService,
 }
 
 /// SQL query request.
@@ -773,6 +775,17 @@ pub fn build_router(state: AppState, cors_origins: &str) -> Router {
         // Export / Import
         .route("/api/export", post(export_data))
         .route("/api/import", post(import_data))
+        // STTRL spatio-temporal rules (Phase 6.1)
+        .route("/api/sttrl/rules", get(crate::sttrl_api::list_rules))
+        .route("/api/sttrl/rule", post(crate::sttrl_api::upsert_rule))
+        .route(
+            "/api/sttrl/rule/:name",
+            delete(crate::sttrl_api::delete_rule),
+        )
+        .route(
+            "/api/sttrl/evaluate",
+            post(crate::sttrl_api::evaluate_event),
+        )
         // Digital Twin layout persistence
         .route(
             "/api/digital-twin/layout",
@@ -1007,6 +1020,17 @@ pub fn build_router_with_auth(
         // Export / Import
         .route("/api/export", post(export_data))
         .route("/api/import", post(import_data))
+        // STTRL spatio-temporal rules (Phase 6.1)
+        .route("/api/sttrl/rules", get(crate::sttrl_api::list_rules))
+        .route("/api/sttrl/rule", post(crate::sttrl_api::upsert_rule))
+        .route(
+            "/api/sttrl/rule/:name",
+            delete(crate::sttrl_api::delete_rule),
+        )
+        .route(
+            "/api/sttrl/evaluate",
+            post(crate::sttrl_api::evaluate_event),
+        )
         // Digital Twin layout persistence
         .route(
             "/api/digital-twin/layout",

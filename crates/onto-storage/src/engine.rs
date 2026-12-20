@@ -4042,6 +4042,7 @@ impl LsmEngine {
                     "InnerProduct" => crate::vector::DistanceMetric::InnerProduct,
                     "Tanimoto" | "Jaccard" => crate::vector::DistanceMetric::Tanimoto,
                     "Hamming" => crate::vector::DistanceMetric::Hamming,
+                    "Dtw" | "DTW" | "dtw" => crate::vector::DistanceMetric::Dtw,
                     _ => crate::vector::DistanceMetric::Cosine,
                 };
                 let m = meta["m"].as_u64().unwrap_or(8) as usize;

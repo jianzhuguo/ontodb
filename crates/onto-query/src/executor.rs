@@ -210,6 +210,8 @@ fn eval_binary_filter(row: &BinaryRow, expr: &FilterExpr) -> Option<bool> {
         }
         // ---- Subqueries need engine accesscant evaluate here -----------------
         FilterExpr::InSubquery(..) | FilterExpr::Exists(..) | FilterExpr::NotExists(..) => None,
+        // ---- SpatialNear needs geometry parsingdefer to Map path -----------
+        FilterExpr::SpatialNear { .. } => None,
     }
 }
 
@@ -572,6 +574,10 @@ pub struct QueryExecutor {
     audit_log: Option<Mutex<std::fs::File>>,
     /// RBAC policy service (M1): PDP + durable store. None = RBAC inactive.
     policy: Option<Arc<onto_ontology::policy_store::PolicyService>>,
+    /// STTRL rule engine (Phase 6.3): process-memory rule store for
+    /// CREATE RULE / SHOW RULES / DROP RULE / EVALUATE. Shared via RwLock
+    /// so concurrent queries can read rules while a DDL statement writes.
+    sttrl: std::sync::RwLock<onto_core::sttrl::RuleEngine>,
 }
 
 /// Identity of a query caller, used for namespace scoping and audit records.
@@ -1063,6 +1069,7 @@ impl QueryExecutor {
             row_count_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
             audit_log: None,
             policy: None,
+            sttrl: std::sync::RwLock::new(onto_core::sttrl::RuleEngine::new()),
         }
     }
 
@@ -1539,6 +1546,7 @@ impl QueryExecutor {
             }
             F::InSubquery(c, _) => out.push(c.clone()),
             F::Exists(_) | F::NotExists(_) => {}
+            F::SpatialNear { column, .. } => out.push(column.clone()),
             F::Not(inner) => Self::filter_columns(inner, out),
             F::And(a, b) | F::Or(a, b) => {
                 Self::filter_columns(a, out);
@@ -4848,6 +4856,28 @@ impl QueryExecutor {
             ),
             QueryAst::ShowClasses => self.execute_show_classes(engine),
             QueryAst::ShowSchemas => self.execute_show_schemas(engine),
+            QueryAst::ShowRules => {
+                let guard = self.sttrl.read().unwrap_or_else(|e| e.into_inner());
+                let rules = guard.rules();
+                let rows: Vec<Map<String, Value>> = rules
+                    .iter()
+                    .map(|r| {
+                        let mut m = Map::new();
+                        m.insert("name".to_string(), Value::String(r.name.clone()));
+                        m.insert(
+                            "rule_type".to_string(),
+                            Value::String(format!("{:?}", r.rule_type)),
+                        );
+                        m.insert(
+                            "description".to_string(),
+                            Value::String(r.description.clone()),
+                        );
+                        m.insert("enabled".to_string(), Value::Bool(r.enabled));
+                        m
+                    })
+                    .collect();
+                Ok(QueryResult::Rows(rows))
+            }
             QueryAst::Describe { class } => self.execute_describe(engine, class),
             _ => Err(CoreError::Custom(
                 "unexpected query type in read path".to_string(),
@@ -5182,6 +5212,28 @@ impl QueryExecutor {
             }
             QueryAst::ShowClasses => self.execute_show_classes(engine),
             QueryAst::ShowSchemas => self.execute_show_schemas(engine),
+            QueryAst::ShowRules => {
+                let guard = self.sttrl.read().unwrap_or_else(|e| e.into_inner());
+                let rules = guard.rules();
+                let rows: Vec<Map<String, Value>> = rules
+                    .iter()
+                    .map(|r| {
+                        let mut m = Map::new();
+                        m.insert("name".to_string(), Value::String(r.name.clone()));
+                        m.insert(
+                            "rule_type".to_string(),
+                            Value::String(format!("{:?}", r.rule_type)),
+                        );
+                        m.insert(
+                            "description".to_string(),
+                            Value::String(r.description.clone()),
+                        );
+                        m.insert("enabled".to_string(), Value::Bool(r.enabled));
+                        m
+                    })
+                    .collect();
+                Ok(QueryResult::Rows(rows))
+            }
             QueryAst::Describe { class } => self.execute_describe(engine, class),
             QueryAst::CreateVectorIndex {
                 class,
@@ -5200,6 +5252,7 @@ impl QueryExecutor {
                     }
                     "tanimoto" | "jaccard" => onto_storage::DistanceMetric::Tanimoto,
                     "hamming" => onto_storage::DistanceMetric::Hamming,
+                    "dtw" => onto_storage::DistanceMetric::Dtw,
                     _ => onto_storage::DistanceMetric::Cosine,
                 };
                 engine.create_vector_index(
@@ -5516,6 +5569,80 @@ impl QueryExecutor {
                 Ok(QueryResult::Success(
                     "MemTable flushed to SSTable".to_string(),
                 ))
+            }
+            QueryAst::CreateRule {
+                name,
+                rule_json,
+                description,
+                enabled,
+            } => {
+                let rule_type: onto_core::sttrl::RuleType =
+                    serde_json::from_str(rule_json).map_err(|e| {
+                        CoreError::InvalidArgument(format!("invalid rule type JSON: {e}"))
+                    })?;
+                let mut rule = onto_core::sttrl::Rule::new(name, rule_type);
+                if !description.is_empty() {
+                    rule = rule.with_description(description);
+                }
+                rule.enabled = *enabled;
+                self.sttrl.write().unwrap_or_else(|e| e.into_inner()).add_rule(rule);
+                Ok(QueryResult::Success(format!("Rule '{name}' created")))
+            }
+            QueryAst::DropRule { name } => {
+                let removed = self
+                    .sttrl
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_rule(name);
+                if removed.is_some() {
+                    Ok(QueryResult::Success(format!("Rule '{name}' dropped")))
+                } else {
+                    Err(CoreError::InvalidArgument(format!(
+                        "rule '{name}' not found"
+                    )))
+                }
+            }
+            QueryAst::EvaluateRules {
+                entity_id,
+                lon,
+                lat,
+                timestamp,
+            } => {
+                let event = onto_core::sttrl::SpatioTemporalEvent {
+                    entity_id: entity_id.clone(),
+                    lon: *lon,
+                    lat: *lat,
+                    timestamp: *timestamp,
+                    properties: std::collections::HashMap::new(),
+                };
+                let results = self
+                    .sttrl
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .evaluate(&event);
+                let rows: Vec<Map<String, Value>> = results
+                    .iter()
+                    .filter_map(|r| match r {
+                        onto_core::sttrl::RuleResult::Triggered {
+                            rule_name,
+                            entity_id: eid,
+                            message,
+                            severity,
+                        } => {
+                            let mut m = Map::new();
+                            m.insert("rule_name".to_string(), Value::String(rule_name.clone()));
+                            m.insert("entity_id".to_string(), Value::String(eid.clone()));
+                            m.insert("message".to_string(), Value::String(message.clone()));
+                            m.insert(
+                                "severity".to_string(),
+                                Value::String(format!("{:?}", severity)),
+                            );
+                            Some(m)
+                        }
+                        onto_core::sttrl::RuleResult::NotTriggered => None,
+                    })
+                    .collect();
+                Ok(QueryResult::Rows(rows))
             }
             QueryAst::SystemActivate { entity, reason } => {
                 // Parse entity: "Class::pk" format
@@ -6039,6 +6166,29 @@ impl QueryExecutor {
                 query_vector,
                 *top_k,
                 *ef_search,
+                filter,
+            ),
+            PlanNode::StIndexScan {
+                table,
+                geom_col,
+                center_lon,
+                center_lat,
+                radius_m,
+                ts_col,
+                min_time,
+                max_time,
+                filter,
+                ..
+            } => self.plan_st_index_scan(
+                engine,
+                table,
+                geom_col,
+                *center_lon,
+                *center_lat,
+                *radius_m,
+                ts_col,
+                *min_time,
+                *max_time,
                 filter,
             ),
             PlanNode::Filter {
@@ -7286,6 +7436,62 @@ impl QueryExecutor {
         Ok(Vec::new())
     }
 
+    /// Spatio-temporal index scan: build/use STIndex for radius + time prefilter,
+    /// then verify candidates with the full filter.
+    fn plan_st_index_scan(
+        &self,
+        engine: &LsmEngine,
+        table: &str,
+        geom_col: &str,
+        center_lon: f64,
+        center_lat: f64,
+        radius_m: f64,
+        ts_col: &str,
+        min_time: i64,
+        max_time: i64,
+        filter: &Option<FilterExpr>,
+    ) -> Result<Vec<Map<String, Value>>> {
+        // Scan all rows once to build the STIndex.
+        let scan_engine = self.engine.engine_for_class(table);
+        let all_rows = self.plan_seq_scan(&scan_engine, table, None, &None, None)?;
+
+        // Build STIndex: parse geometry → lon/lat, timestamp → raw i64.
+        let mut st_index = onto_core::spatiotemporal::STIndex::world();
+        for (i, row) in all_rows.iter().enumerate() {
+            let geom_val = row.get(geom_col);
+            let ts_val = row.get(ts_col);
+            if let (Some(gv), Some(tv)) = (geom_val, ts_val) {
+                if let (Some(geom), Some(ts_raw)) = (parse_geometry_from_value(gv), raw_i64(tv)) {
+                    if let onto_core::geo::Geometry::Point(coord) = geom {
+                        st_index.insert(onto_core::spatiotemporal::STPoint {
+                            id: i.to_string(),
+                            lon: coord.x,
+                            lat: coord.y,
+                            timestamp: ts_raw,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Get candidate row indices from STIndex.
+        let candidates =
+            st_index.radius_query(center_lon, center_lat, radius_m, min_time, max_time);
+        let candidate_indices: std::collections::HashSet<usize> = candidates
+            .iter()
+            .filter_map(|p| p.id.parse::<usize>().ok())
+            .collect();
+
+        // Return candidate rows that pass the full filter (safety net).
+        let mut rows = Vec::new();
+        for (i, row) in all_rows.into_iter().enumerate() {
+            if candidate_indices.contains(&i) && self.matches_filter(engine, &row, filter) {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
     /// Plan-driven vector search.
     fn plan_vector_search(
         &self,
@@ -7699,6 +7905,7 @@ impl QueryExecutor {
                 | PlanNode::IndexScan { .. }
                 | PlanNode::IndexLookup { .. }
                 | PlanNode::VectorSearch { .. }
+                | PlanNode::StIndexScan { .. }
         )
     }
 
@@ -10232,6 +10439,32 @@ impl QueryExecutor {
                     query_vector,
                     *top_k,
                     *ef_search,
+                    filter,
+                )?;
+                Ok(Self::slim_rows(rows, needed))
+            }
+            PlanNode::StIndexScan {
+                table,
+                geom_col,
+                center_lon,
+                center_lat,
+                radius_m,
+                ts_col,
+                min_time,
+                max_time,
+                filter,
+                ..
+            } => {
+                let rows = self.plan_st_index_scan(
+                    engine,
+                    table,
+                    geom_col,
+                    *center_lon,
+                    *center_lat,
+                    *radius_m,
+                    ts_col,
+                    *min_time,
+                    *max_time,
                     filter,
                 )?;
                 Ok(Self::slim_rows(rows, needed))
@@ -15764,6 +15997,13 @@ impl QueryExecutor {
                 self.eval_filter_read(engine, doc, left)
                     || self.eval_filter_read(engine, doc, right)
             }
+            FilterExpr::SpatialNear {
+                column,
+                lon,
+                lat,
+                radius_m,
+            } => Self::resolve_column_value_raw(doc, column)
+                .is_some_and(|v| Self::spatial_near_matches(v, *lon, *lat, *radius_m)),
             _ => true, // Subquery filters (EXISTS, IN subquery) pass through in read path
         }
     }
@@ -19598,6 +19838,14 @@ impl QueryExecutor {
                 Self::eval_filter_static_with_hierarchy(doc, left, class_hierarchy)
                     || Self::eval_filter_static_with_hierarchy(doc, right, class_hierarchy)
             }
+            FilterExpr::SpatialNear {
+                column,
+                lon,
+                lat,
+                radius_m,
+            } => resolve_val(column).is_some_and(|v| {
+                Self::spatial_near_matches(v, *lon, *lat, *radius_m)
+            }),
             _ => true, // Complex filters (EXISTS, subqueries) pass through
         }
     }
@@ -19849,7 +20097,23 @@ impl QueryExecutor {
             FilterExpr::Or(left, right) => {
                 self.eval_filter(engine, doc, left) || self.eval_filter(engine, doc, right)
             }
+            FilterExpr::SpatialNear {
+                column,
+                lon,
+                lat,
+                radius_m,
+            } => Self::resolve_column_value_raw(doc, column)
+                .is_some_and(|v| Self::spatial_near_matches(v, *lon, *lat, *radius_m)),
         }
+    }
+
+    /// True when the geometry value is within `radius_m` of `(lon, lat)`.
+    fn spatial_near_matches(v: &Value, lon: f64, lat: f64, radius_m: f64) -> bool {
+        let Some(g) = parse_geometry_from_value(v) else {
+            return false;
+        };
+        let target = onto_core::geo::Geometry::Point(onto_core::geo::Coord::new(lon, lat));
+        onto_core::geo::distance(&g, &target) <= radius_m
     }
 
     fn value_matches(&self, v: &Value, lit: &LiteralValue) -> bool {
@@ -22607,6 +22871,29 @@ fn format_plan_node(node: &crate::optimizer::PlanNode) -> Value {
                 "rows": estimated_rows,
             })
         }
+        PlanNode::StIndexScan {
+            table,
+            geom_col,
+            center_lon,
+            center_lat,
+            radius_m,
+            ts_col,
+            min_time,
+            max_time,
+            estimated_rows,
+            ..
+        } => {
+            json!({
+                "type": "StIndexScan",
+                "table": table,
+                "geom_col": geom_col,
+                "center": [center_lon, center_lat],
+                "radius_m": radius_m,
+                "ts_col": ts_col,
+                "time_range": [min_time, max_time],
+                "rows": estimated_rows,
+            })
+        }
         PlanNode::Filter {
             input,
             estimated_rows,
@@ -22790,6 +23077,16 @@ fn parse_geometry_from_value(val: &Value) -> Option<onto_core::geo::Geometry> {
             // Try GeoJSON
             parse_geojson(map)
         }
+        _ => None,
+    }
+}
+
+/// Extract raw i64 from a value without timestamp coercion.
+/// Used by STIndex to keep the same unit as `BETWEEN` literal bounds.
+fn raw_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.parse::<i64>().ok(),
         _ => None,
     }
 }
@@ -29900,6 +30197,52 @@ mod tests {
     }
 
     #[test]
+    fn test_vector_index_dtw_metric_roundtrip() {
+        let (executor, _dir) = setup();
+
+        let ast =
+            QueryParser::parse("CREATE VECTOR INDEX ON Product (embedding) METRIC dtw DIMENSION 3")
+                .unwrap();
+        executor.execute(&ast).unwrap();
+
+        for (name, vec_str) in [
+            ("saw", "[0.0, 1.0, 0.0]"),
+            ("twin", "[0.0, 1.0, 0.0]"),
+            ("anti", "[1.0, 0.0, 1.0]"),
+        ] {
+            let ast = QueryAst::Insert {
+                class: "Product".to_string(),
+                columns: vec!["name".to_string(), "embedding".to_string()],
+                values: vec![
+                    LiteralValue::String(name.to_string()),
+                    LiteralValue::String(vec_str.to_string()),
+                ],
+            };
+            executor.execute(&ast).unwrap();
+        }
+        executor.engine().flush_all().unwrap();
+
+        let ast = QueryParser::parse(
+            "VECTOR SEARCH ON Product (embedding) QUERY [0.0, 1.0, 0.0] TOP 3",
+        )
+        .unwrap();
+        let result = executor.execute(&ast).unwrap();
+        match &result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows.len(), 3);
+                // Identical / matching shape ranks first under DTW.
+                let first = rows[0].get("name").unwrap().as_str().unwrap();
+                assert!(
+                    first == "saw" || first == "twin",
+                    "DTW rank-1 should be the matching shape, got {first}"
+                );
+                assert!(rows[0].get("_distance").is_some());
+            }
+            _ => panic!("expected 3 rows from DTW vector search"),
+        }
+    }
+
+    #[test]
     fn test_vector_search_with_filter() {
         let (executor, _dir) = setup();
 
@@ -32923,5 +33266,227 @@ mod tests {
 
         // namespace 不变
         assert_eq!(executor.current_namespace(), "tenant_b");
+    }
+
+    /// Phase 6.2: STIndex prefilter must return the same rows as a full scan.
+    /// Inserts points near/far from a center, inside/outside a time window,
+    /// then asserts the STIndexScan path (planner picks it for
+    /// `WHERE ST_DISTANCE(geom, ST_POINT(lon,lat)) < r AND ts BETWEEN a AND b`)
+    /// yields exactly the rows a brute-force scan would.
+    #[test]
+    fn test_st_index_scan_matches_full_scan() {
+        let (executor, _dir) = setup();
+        let ast = QueryParser::parse(
+            "CREATE ONTOLOGY geo (CLASS Track, \
+             PROPERTY geom DOMAIN Track RANGE STRING, \
+             PROPERTY ts DOMAIN Track RANGE INT64, \
+             PROPERTY name DOMAIN Track RANGE STRING)",
+        )
+        .unwrap();
+        executor.execute(&ast).unwrap();
+
+        // Helper: WKB hex for a point.
+        let wkb = |lon: f64, lat: f64| -> String {
+            hex::encode(
+                &onto_core::geo::Geometry::Point(onto_core::geo::Coord::new(lon, lat)).to_wkb(),
+            )
+        };
+
+        // Rows:
+        //   A: near center, ts=1000  → IN (distance ~0, ts in [0,10000])
+        //   B: near center, ts=5000  → IN (distance ~0, ts in [0,10000])
+        //   C: near center, ts=25000 → OUT (ts outside window)
+        //   D: far away,    ts=1000  → OUT (distance too large)
+        //   E: edge case,   ts=10000 → IN (boundary ts, distance ~100m)
+        let geom_a = wkb(116.4, 39.9);
+        let geom_b = wkb(116.4, 39.9);
+        let geom_c = wkb(116.4, 39.9);
+        let geom_d = wkb(0.0, 0.0);
+        let geom_e = wkb(116.401, 39.9);
+        let rows: Vec<(&str, &str, i64)> = vec![
+            ("A", &geom_a, 1_000),
+            ("B", &geom_b, 5_000),
+            ("C", &geom_c, 25_000),
+            ("D", &geom_d, 1_000),
+            ("E", &geom_e, 10_000),
+        ];
+        for (name, geom, ts) in &rows {
+            let ast = QueryAst::Insert {
+                class: "Track".to_string(),
+                columns: vec!["geom".to_string(), "ts".to_string(), "name".to_string()],
+                values: vec![
+                    LiteralValue::String(geom.to_string()),
+                    LiteralValue::Int(*ts),
+                    LiteralValue::String(name.to_string()),
+                ],
+            };
+            executor.execute(&ast).unwrap();
+        }
+        executor.engine().flush_all().unwrap();
+
+        // Brute-force reference: scan all rows, apply spatial + temporal predicate.
+        let center = onto_core::geo::Geometry::Point(onto_core::geo::Coord::new(116.4, 39.9));
+        let radius_m = 500.0f64;
+        let ts_lo = 0i64;
+        let ts_hi = 10_000i64;
+        let all_rows = run_sql(&executor, "SELECT name, geom, ts FROM Track");
+        let expected: Vec<String> = all_rows
+            .iter()
+            .filter(|r| {
+                let geom_str = r.get("geom").and_then(|v| v.as_str()).unwrap_or("");
+                let ts = r.get("ts").and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
+                if ts < ts_lo || ts > ts_hi {
+                    return false;
+                }
+                if let Some(g) = parse_geometry_from_value(&Value::String(geom_str.to_string())) {
+                    onto_core::geo::distance(&g, &center) <= radius_m
+                } else {
+                    false
+                }
+            })
+            .filter_map(|r| r.get("name").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+
+        // STIndexScan path: planner should pick StIndexScan for this shape.
+        let sql = "SELECT name FROM Track \
+                   WHERE ST_DISTANCE(geom, ST_POINT(116.4, 39.9)) < 500 \
+                   AND ts BETWEEN 0 AND 10000";
+        let index_rows = run_sql(&executor, sql);
+        let mut actual: Vec<String> = index_rows
+            .iter()
+            .filter_map(|r| r.get("name").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        actual.sort();
+        let mut expected = expected;
+        expected.sort();
+
+        assert_eq!(
+            actual, expected,
+            "STIndexScan results must match brute-force scan"
+        );
+        // Sanity: A and B are in, C and D are out.
+        assert!(actual.contains(&"A".to_string()));
+        assert!(actual.contains(&"B".to_string()));
+        assert!(!actual.contains(&"C".to_string()));
+        assert!(!actual.contains(&"D".to_string()));
+    }
+
+    // ── Phase 6.3: STTRL rule SQL management surface ──────────────────
+
+    /// Helper: build a GeofenceEnter rule_type JSON for CREATE RULE.
+    fn geofence_rule_json(lon: f64, lat: f64, radius_m: f64) -> String {
+        serde_json::json!({
+            "GeofenceEnter": {
+                "region": {
+                    "Circle": {
+                        "center_lon": lon,
+                        "center_lat": lat,
+                        "radius_m": radius_m
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    /// CREATE RULE → SHOW RULES → DROP RULE → SHOW RULES (empty).
+    #[test]
+    fn test_sttrl_create_show_drop_rule() {
+        let (executor, _dir) = setup();
+
+        // CREATE RULE
+        let sql = format!(
+            "CREATE RULE geofence_hq AS '{}' DESCRIPTION 'HQ geofence' ENABLED",
+            geofence_rule_json(116.4, 39.9, 500.0)
+        );
+        let ast = QueryParser::parse(&sql).unwrap();
+        match executor.execute(&ast).unwrap() {
+            QueryResult::Success(msg) => assert!(msg.contains("geofence_hq"), "msg={msg}"),
+            other => panic!("expected Success, got {other:?}"),
+        }
+
+        // SHOW RULES — one rule
+        let rows = run_sql(&executor, "SHOW RULES");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "geofence_hq");
+        assert_eq!(rows[0]["enabled"], true);
+        assert_eq!(rows[0]["description"], "HQ geofence");
+
+        // DROP RULE
+        let ast = QueryParser::parse("DROP RULE geofence_hq").unwrap();
+        match executor.execute(&ast).unwrap() {
+            QueryResult::Success(msg) => assert!(msg.contains("dropped"), "msg={msg}"),
+            other => panic!("expected Success, got {other:?}"),
+        }
+
+        // SHOW RULES — empty
+        let rows = run_sql(&executor, "SHOW RULES");
+        assert!(rows.is_empty(), "expected 0 rules after DROP, got {}", rows.len());
+    }
+
+    /// DROP RULE on a nonexistent rule must error.
+    #[test]
+    fn test_sttrl_drop_nonexistent_rule_errors() {
+        let (executor, _dir) = setup();
+        let ast = QueryParser::parse("DROP RULE no_such_rule").unwrap();
+        assert!(executor.execute(&ast).is_err(), "DROP nonexistent must error");
+    }
+
+    /// EVALUATE inside a geofence triggers the rule.
+    #[test]
+    fn test_sttrl_evaluate_triggers_geofence() {
+        let (executor, _dir) = setup();
+        let sql = format!(
+            "CREATE RULE geofence_hq AS '{}' DESCRIPTION 'HQ'",
+            geofence_rule_json(116.4, 39.9, 500.0)
+        );
+        let ast = QueryParser::parse(&sql).unwrap();
+        executor.execute(&ast).unwrap();
+
+        // Point at the center — must trigger.
+        let rows = run_sql(&executor, "EVALUATE ENTITY 'truck_1' AT 116.4, 39.9, 1700000000000000000");
+        assert_eq!(rows.len(), 1, "geofence must fire, got {rows:?}");
+        assert_eq!(rows[0]["rule_name"], "geofence_hq");
+        assert_eq!(rows[0]["entity_id"], "truck_1");
+    }
+
+    /// EVALUATE outside the geofence returns empty (no trigger).
+    #[test]
+    fn test_sttrl_evaluate_no_trigger_outside() {
+        let (executor, _dir) = setup();
+        let sql = format!(
+            "CREATE RULE geofence_hq AS '{}'",
+            geofence_rule_json(116.4, 39.9, 500.0)
+        );
+        let ast = QueryParser::parse(&sql).unwrap();
+        executor.execute(&ast).unwrap();
+
+        // Far away — must not trigger.
+        let rows = run_sql(&executor, "EVALUATE ENTITY 'truck_1' AT 0.0, 0.0, 1700000000000000000");
+        assert!(rows.is_empty(), "outside geofence must not fire, got {rows:?}");
+    }
+
+    /// CREATE RULE DISABLED — EVALUATE must not fire.
+    #[test]
+    fn test_sttrl_evaluate_disabled_rule_no_fire() {
+        let (executor, _dir) = setup();
+        let sql = format!(
+            "CREATE RULE geofence_hq AS '{}' DISABLED",
+            geofence_rule_json(116.4, 39.9, 500.0)
+        );
+        let ast = QueryParser::parse(&sql).unwrap();
+        executor.execute(&ast).unwrap();
+
+        // Inside the geofence, but rule is disabled.
+        let rows = run_sql(&executor, "EVALUATE ENTITY 'truck_1' AT 116.4, 39.9, 1700000000000000000");
+        assert!(rows.is_empty(), "disabled rule must not fire, got {rows:?}");
+    }
+
+    /// CREATE RULE with invalid JSON must error at parse time.
+    #[test]
+    fn test_sttrl_create_rule_invalid_json_errors() {
+        let (executor, _dir) = setup();
+        let result = QueryParser::parse("CREATE RULE bad AS 'not-a-rule-type'");
+        assert!(result.is_err(), "invalid rule JSON must fail at parse");
     }
 }

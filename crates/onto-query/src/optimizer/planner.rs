@@ -54,6 +54,22 @@ pub enum PlanNode {
         estimated_rows: u64,
     },
 
+    /// Spatio-temporal index scan: radius + time-window prefilter via STIndex.
+    /// Emitted when WHERE combines `ST_DISTANCE(col, ST_POINT(lon,lat)) < r`
+    /// with `ts BETWEEN a AND b`.
+    StIndexScan {
+        table: String,
+        geom_col: String,
+        center_lon: f64,
+        center_lat: f64,
+        radius_m: f64,
+        ts_col: String,
+        min_time: i64,
+        max_time: i64,
+        filter: Option<FilterExpr>,
+        estimated_rows: u64,
+    },
+
     /// Filter (WHERE clause).
     Filter {
         input: Box<PlanNode>,
@@ -252,6 +268,19 @@ impl ExecutionPlan {
                 output.push_str(&format!(
                     "{}VectorSearch on {}.{} top {} (rows: {})\n",
                     indent, table, column, top_k, estimated_rows
+                ));
+            }
+            PlanNode::StIndexScan {
+                table,
+                geom_col,
+                radius_m,
+                ts_col,
+                estimated_rows,
+                ..
+            } => {
+                output.push_str(&format!(
+                    "{}StIndexScan on {}.{} radius {}m ts:{} (rows: {})\n",
+                    indent, table, geom_col, radius_m, ts_col, estimated_rows
                 ));
             }
             PlanNode::Filter {
@@ -849,6 +878,29 @@ impl QueryPlanner {
                         candidates.push(index_plan);
                     }
                 }
+            }
+        }
+
+        // Candidate 2b: STIndex scan when WHERE is spatial-near + time window.
+        if let Some(filter_expr) = &main_filter {
+            if let Some((geom_col, lon, lat, radius_m, ts_col, min_time, max_time)) =
+                crate::st_index::extract_spatial_temporal(filter_expr)
+            {
+                let est = (stats.row_count / 20).max(1);
+                let node = PlanNode::StIndexScan {
+                    table: from.to_string(),
+                    geom_col,
+                    center_lon: lon,
+                    center_lat: lat,
+                    radius_m,
+                    ts_col,
+                    min_time,
+                    max_time,
+                    filter: Some(filter_expr.clone()),
+                    estimated_rows: est,
+                };
+                let cost = self.cost_model.seq_scan_cost(&stats);
+                candidates.push(ExecutionPlan::new(node, cost).with_index());
             }
         }
 

@@ -511,6 +511,12 @@ impl CostModel {
                     index_column: None, // OR typically can't use single index
                 }
             }
+            // Spatial-near: conservative low selectivity (spatial queries are selective).
+            crate::parser::FilterExpr::SpatialNear { .. } => FilterSelectivity {
+                selectivity: 0.05,
+                can_use_index: true,
+                index_column: None,
+            },
         }
     }
 

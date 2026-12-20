@@ -41,6 +41,7 @@ mod rbac;
 pub mod security_audit;
 #[cfg_attr(not(feature = "enterprise"), allow(dead_code))]
 mod semantic;
+mod sttrl_api;
 pub mod tls;
 
 use auth::{AuthConfig, AuthState, Permission};
@@ -998,6 +999,7 @@ async fn run_http_server(
         raft_node_id,
         data_dir,
         alerts: Some(alert_manager),
+        sttrl: std::sync::Arc::new(sttrl_api::SttrlService::new()),
     };
     let auth_state = AuthState::new(&auth_config)
         .with_metrics(state.metrics.clone())

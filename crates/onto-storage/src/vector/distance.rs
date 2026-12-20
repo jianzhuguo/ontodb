@@ -18,6 +18,10 @@ pub enum DistanceMetric {
     /// Tanimoto distance (1 - Jaccard) on bit-packed binary vectors.
     /// The standard metric for chemical fingerprints. Lower is more similar.
     Tanimoto,
+    /// Dynamic Time Warping distance treating each vector as a sequence.
+    /// Lower is more similar. Shape-sensitive; not L2-normalized.
+    /// Uses Sakoe-Chiba band + FastDTW fallback (see `onto_core::time_series`).
+    Dtw,
 }
 
 /// Computes the distance between two vectors using the given metric.
@@ -33,6 +37,17 @@ pub fn distance(a: &[f32], b: &[f32], metric: DistanceMetric) -> f32 {
         DistanceMetric::InnerProduct => inner_product_distance(a, b),
         // Fallback: treat 0/1 f32 bits via L2 (equals Hamming for binary data).
         DistanceMetric::Hamming | DistanceMetric::Tanimoto => l2_distance(a, b),
+        DistanceMetric::Dtw => {
+            // Vectors are fixed-length sequences; full-band DTW (no window).
+            let af: Vec<f64> = a.iter().map(|&x| x as f64).collect();
+            let bf: Vec<f64> = b.iter().map(|&x| x as f64).collect();
+            let d = onto_core::time_series::dtw_distance(&af, &bf, None);
+            if d.is_finite() {
+                d as f32
+            } else {
+                f32::INFINITY
+            }
+        }
     }
 }
 
@@ -185,5 +200,33 @@ mod tests {
         let b = [4.0, 5.0, 6.0];
         let d = distance(&a, &b, DistanceMetric::InnerProduct);
         assert!((d - (-32.0)).abs() < 1e-6); // -(1*4 + 2*5 + 3*6) = -32
+    }
+
+    #[test]
+    fn test_dtw_distance_identical_is_zero() {
+        let a = [1.0, 2.0, 3.0, 4.0];
+        let d = distance(&a, &a, DistanceMetric::Dtw);
+        assert_eq!(d, 0.0);
+    }
+
+    #[test]
+    fn test_dtw_distance_constant_offset_positive() {
+        // Constant-offset ramp: distance is finite, positive, and at most
+        // the diagonal L1 cost (warping may only lower it).
+        let a: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        let b: Vec<f32> = (0..8).map(|i| i as f32 + 1.5).collect();
+        let d = distance(&a, &b, DistanceMetric::Dtw);
+        assert!(d.is_finite() && d > 0.0, "got {d}");
+        assert!(d <= 8.0 * 1.5 + 1e-3, "DTW must not exceed diagonal L1, got {d}");
+    }
+
+    #[test]
+    fn test_dtw_distance_shape_sensitive() {
+        // A phase shift is far under DTW-equal-length alignment cost but
+        // identical series must dominate.
+        let a = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+        let b = [1.0, 0.0, 1.0, 0.0, 1.0, 0.0];
+        let d = distance(&a, &b, DistanceMetric::Dtw);
+        assert!(d > 0.0 && d.is_finite());
     }
 }

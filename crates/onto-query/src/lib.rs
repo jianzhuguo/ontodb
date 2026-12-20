@@ -34,6 +34,7 @@ pub mod parser;
 pub mod parser_util;
 pub mod semantic_cache;
 pub mod sparql;
+pub mod st_index;
 
 #[cfg(test)]
 mod binary_row_bench;
