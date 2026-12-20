@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 // ── Configuration ──
 
 /// Maximum block size (number of entries per block).
-const MAX_BLOCK_SIZE: usize = 1000;
+pub(crate) const MAX_BLOCK_SIZE: usize = 1000;
 
 /// TSM file header magic bytes.
 const TSM_MAGIC: &[u8; 4] = b"TSM1";

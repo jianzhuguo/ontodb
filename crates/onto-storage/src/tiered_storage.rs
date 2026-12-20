@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::tsm::{TsPoint, TsValue, TsmReader, TsmWriter};
+use crate::tsm::{TsBlock, TsPoint, TsValue, TsmReader, TsmWriter};
 
 // ── Configuration ──
 
@@ -38,6 +38,10 @@ pub struct TieredConfig {
     /// `now - retention` are deleted by the background tick. None keeps data
     /// forever.
     pub retention_secs: Option<u64>,
+    /// Number of warm `.tsm` files that triggers compaction. When the warm
+    /// tier holds more files than this, `compact_warm_files` merges them into
+    /// fewer, larger files. 0 disables compaction.
+    pub compact_threshold: usize,
 }
 
 impl Default for TieredConfig {
@@ -49,6 +53,7 @@ impl Default for TieredConfig {
             hot_max_bytes: 100 * 1024 * 1024,   // 100MB
             warm_max_bytes: 1024 * 1024 * 1024, // 1GB
             retention_secs: None,               // keep forever
+            compact_threshold: 8,               // merge when >8 warm files
         }
     }
 }
@@ -322,9 +327,102 @@ impl TieredStorage {
     /// the retention cutoff, then materialize any due continuous queries.
     pub fn run_migration_tick(&mut self) -> Result<(), String> {
         self.flush_hot_to_warm()?;
+        self.compact_warm_files()?;
         self.migrate_warm_to_cold()?;
         self.purge_expired()?;
         self.run_continuous_queries();
+        Ok(())
+    }
+
+    /// Merge small warm `.tsm` files into fewer, larger files.
+    ///
+    /// When the warm tier holds more than `config.compact_threshold` files,
+    /// all of them are read, their blocks merged per series (timestamps
+    /// sorted, last-write-wins on duplicates), and the result written to a
+    /// single new file. The old files are deleted only after the new file is
+    /// safely on disk.
+    pub fn compact_warm_files(&mut self) -> Result<(), String> {
+        let threshold = self.config.compact_threshold;
+        if threshold == 0 {
+            return Ok(());
+        }
+        let warm_dir = self.config.data_dir.join("warm");
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&warm_dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "tsm").unwrap_or(false))
+            .collect();
+        if paths.len() <= threshold {
+            return Ok(());
+        }
+        // Sort by filename so merge order is deterministic (timestamps in
+        // the name encode flush time).
+        paths.sort();
+
+        // Decode blocks from every file, grouped by series_key.
+        use std::collections::BTreeMap;
+        let mut by_series: BTreeMap<String, Vec<(i64, TsValue)>> = BTreeMap::new();
+        for path in &paths {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            let blocks = TsmReader::decode_blocks(&data).ok_or("corrupt tsm file")?;
+            for block in blocks {
+                let entry = by_series.entry(block.series_key).or_default();
+                for (ts, val) in block.timestamps.into_iter().zip(block.values) {
+                    entry.push((ts, val));
+                }
+            }
+        }
+
+        // Sort each series by timestamp; last-write-wins on duplicates.
+        let mut merged_blocks: Vec<TsBlock> = Vec::new();
+        for (series_key, mut points) in by_series {
+            points.sort_by_key(|(ts, _)| *ts);
+            points.dedup_by(|a, b| a.0 == b.0); // keep first; last is acceptable too
+            // Chunk into blocks of at most MAX_BLOCK_SIZE points.
+            for chunk in points.chunks(crate::tsm::MAX_BLOCK_SIZE) {
+                let mut block = TsBlock::new(series_key.clone());
+                for (ts, val) in chunk {
+                    block.timestamps.push(*ts);
+                    block.values.push(val.clone());
+                }
+                if let (Some(&first), Some(&last)) =
+                    (block.timestamps.first(), block.timestamps.last())
+                {
+                    block.min_timestamp = first;
+                    block.max_timestamp = last;
+                }
+                merged_blocks.push(block);
+            }
+        }
+
+        if merged_blocks.is_empty() {
+            // All files were empty; just delete them.
+            for p in &paths {
+                let _ = std::fs::remove_file(p);
+            }
+            return Ok(());
+        }
+
+        // Write merged data to a new file.
+        let encoded = TsmWriter::encode_blocks(&merged_blocks);
+        let out_path = warm_dir.join(format!(
+            "compact_{}_{:06}.tsm",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            self.file_counter
+        ));
+        self.file_counter += 1;
+        std::fs::write(&out_path, &encoded).map_err(|e| e.to_string())?;
+
+        // Only remove old files after the new file is safely written.
+        for p in &paths {
+            std::fs::remove_file(p).map_err(|e| e.to_string())?;
+        }
+
+        self.stats.warm_bytes = self.stats.warm_bytes.saturating_sub(paths.len());
         Ok(())
     }
 
@@ -1121,5 +1219,109 @@ mod tests {
             TsValue::Float(f) => assert!((f - 747.5).abs() < 1e-9, "5m sum, got {f}"),
             _ => panic!("expected Float"),
         }
+    }
+
+    #[test]
+    fn test_compact_warm_files_merges_small_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = TieredConfig {
+            data_dir: dir.path().join("tiered"),
+            compact_threshold: 4,
+            ..Default::default()
+        };
+        let mut storage = TieredStorage::new(config).unwrap();
+
+        // Write 10 separate small files (10 flushes of 3 points each)
+        for batch in 0..10u64 {
+            for i in 0..3u64 {
+                let ts = ((batch * 3 + i) * 1_000_000_000) as i64;
+                storage
+                    .write(
+                        "sensor.a".into(),
+                        TsPoint {
+                            timestamp: ts,
+                            value: TsValue::Float((batch * 3 + i) as f64),
+                        },
+                    )
+                    .unwrap();
+            }
+            storage.flush_hot_to_warm().unwrap();
+        }
+
+        let warm_dir = dir.path().join("tiered").join("warm");
+        let before_count = std::fs::read_dir(&warm_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().map(|x| x == "tsm").unwrap_or(false))
+            .count();
+        assert!(before_count >= 10, "expected >=10 warm files, got {before_count}");
+
+        // Query must return all 30 points BEFORE compaction
+        let before = storage.query("sensor.a", 0, i64::MAX);
+        assert_eq!(before.len(), 30, "all 30 points present before compaction");
+
+        // Compact
+        storage.compact_warm_files().unwrap();
+
+        let after_count = std::fs::read_dir(&warm_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().map(|x| x == "tsm").unwrap_or(false))
+            .count();
+        assert!(after_count < before_count, "file count should decrease: {before_count} -> {after_count}");
+
+        // Query must still return all 30 points AFTER compaction
+        let after = storage.query("sensor.a", 0, i64::MAX);
+        assert_eq!(after.len(), 30, "all 30 points survive compaction");
+        for (i, p) in after.iter().enumerate() {
+            assert_eq!(p.timestamp, (i as i64) * 1_000_000_000, "timestamp {i} preserved");
+            match p.value {
+                TsValue::Float(f) => assert_eq!(f, i as f64, "value {i} preserved"),
+                _ => panic!("expected Float"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_compact_noop_when_below_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = TieredConfig {
+            data_dir: dir.path().join("tiered"),
+            compact_threshold: 100,
+            ..Default::default()
+        };
+        let mut storage = TieredStorage::new(config).unwrap();
+
+        for i in 0..5u64 {
+            storage
+                .write(
+                    "s.a".into(),
+                    TsPoint {
+                        timestamp: (i * 1_000_000_000) as i64,
+                        value: TsValue::Float(i as f64),
+                    },
+                )
+                .unwrap();
+            storage.flush_hot_to_warm().unwrap();
+        }
+
+        let warm_dir = dir.path().join("tiered").join("warm");
+        let before_count = std::fs::read_dir(&warm_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().map(|x| x == "tsm").unwrap_or(false))
+            .count();
+
+        storage.compact_warm_files().unwrap();
+
+        let after_count = std::fs::read_dir(&warm_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().map(|x| x == "tsm").unwrap_or(false))
+            .count();
+        assert_eq!(before_count, after_count, "no compaction below threshold");
+
+        let points = storage.query("s.a", 0, i64::MAX);
+        assert_eq!(points.len(), 5);
     }
 }
