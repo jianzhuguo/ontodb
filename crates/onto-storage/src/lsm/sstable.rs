@@ -2906,4 +2906,56 @@ mod tests {
         let res = SsTable::decode_block_payload(&bad, true, false);
         assert!(res.is_err(), "corrupt legacy zstd must error");
     }
+
+    /// Regression: bloom filter must scale with the expected entry count, not
+    /// produce a fixed ~10MB zero bitmap regardless of actual data volume.
+    /// Catches callers that pass an output-cut-threshold-derived value to
+    /// `with_expected_entries` (e.g. `target_output_size / 32` where
+    /// `target_output_size` is clamped to 256MB minimum).
+    #[test]
+    fn test_bloom_scales_with_entry_count_not_constant() {
+        let dir = tempdir().expect("should be valid");
+
+        // 100 entries, bloom sized for 100 → small file
+        let small_path = dir.path().join("small.sst");
+        let mut builder = SsTableBuilder::with_expected_entries(100);
+        for i in 0..100u32 {
+            builder.add(&Entry::put(
+                format!("key{:04}", i).into_bytes(),
+                vec![0u8; 16],
+                i as u64,
+            ));
+        }
+        builder.build(&small_path).expect("should be valid");
+        let small_size = std::fs::metadata(&small_path).expect("should be valid").len();
+
+        // 100 entries, bloom sized for 2^23 (what 256MB/32 gives) → ~10MB file
+        let big_path = dir.path().join("big.sst");
+        let mut builder = SsTableBuilder::with_expected_entries(1 << 23);
+        for i in 0..100u32 {
+            builder.add(&Entry::put(
+                format!("key{:04}", i).into_bytes(),
+                vec![0u8; 16],
+                i as u64,
+            ));
+        }
+        builder.build(&big_path).expect("should be valid");
+        let big_size = std::fs::metadata(&big_path).expect("should be valid").len();
+
+        // Small bloom: 100 entries at 1% FP ≈ 120 bytes bloom + data + index + footer
+        assert!(
+            small_size < 16 * 1024,
+            "100-entry SST with matching bloom should be <16KB, got {small_size}"
+        );
+        // Oversized bloom: 2^23 entries at 1% FP ≈ 10MB bloom section
+        assert!(
+            big_size > 5 * 1024 * 1024,
+            "2^23-expected bloom should produce >5MB SST (demonstrates the bug), got {big_size}"
+        );
+        // The point: the ratio must be dramatic — bloom dominates when mis-sized
+        assert!(
+            big_size > small_size * 100,
+            "bloom must scale with expected_entries: small={small_size} big={big_size}"
+        );
+    }
 }

@@ -1169,7 +1169,13 @@ impl CompactionWorker {
         // entries (post-cleanup rebalance); 120s aborted those merges and the
         // LSM could never converge.
         const MERGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-        let mut builder = SsTableBuilder::with_expected_entries(target_sst_size as usize / 32);
+        // Size bloom from actual input volume, not the output cut threshold.
+        // `target_sst_size` is a 256MB floor — using it for bloom sizing gives
+        // 256MB/32 = 8M expected entries → ~10MB zero bitmap for tiny batches.
+        let total_input_bytes: u64 = ssts_to_compact.iter().map(|s| s.size).sum::<u64>()
+            + next_level_ssts.iter().map(|s| s.size).sum::<u64>();
+        let bloom_entries = (total_input_bytes as usize * 3 / 32).max(65536);
+        let mut builder = SsTableBuilder::with_expected_entries(bloom_entries);
         builder.set_compression_level(self.options.compression_level);
         let mut new_ssts: Vec<SsTableInfo> = Vec::new();
         let mut current_size = 0usize;
@@ -1444,7 +1450,9 @@ impl CompactionWorker {
                 ))
             })?;
 
-        let mut builder = SsTableBuilder::with_expected_entries(target_sst_size as usize / 32);
+        // Size bloom from actual input volume (est_raw), not the output cut
+        // threshold which is clamped to a 256MB floor.
+        let mut builder = SsTableBuilder::with_expected_entries((est_raw as usize / 32).max(65536));
         builder.set_compression_level(self.options.compression_level);
         let mut new_ssts: Vec<SsTableInfo> = Vec::new();
         let mut current_size = 0usize;
@@ -2050,8 +2058,10 @@ impl CompactionWorker {
         // Stream entries directly into new SSTables with on-the-fly dedup.
         // StreamingMergeIterator returns entries sorted by key, with largest seq_no
         // first for duplicate keys. We keep only the first occurrence of each key.
+        // Size bloom from actual input volume (est_raw), not the output cut
+        // threshold which is clamped to a 256MB floor.
         let mut new_ssts: Vec<SsTableInfo> = Vec::new();
-        let mut builder = SsTableBuilder::with_expected_entries(target_output_size as usize / 32);
+        let mut builder = SsTableBuilder::with_expected_entries((est_raw as usize / 32).max(65536));
         builder.set_compression_level(self.options.compression_level);
         let mut current_size: u64 = 0;
         let mut batch_min_key: Vec<u8> = Vec::new();
