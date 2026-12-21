@@ -1545,6 +1545,8 @@ impl QueryParser {
             Ok(QueryAst::CreateOntology {
                 sql: input.to_string(),
             })
+        } else if starts_with("DROP ONTOLOGY") {
+            Self::parse_drop_ontology(input)
         } else if starts_with("CREATE VECTOR INDEX") {
             Self::parse_create_vector_index(input)
         } else if starts_with("DROP VECTOR INDEX") {
@@ -5531,6 +5533,28 @@ impl QueryParser {
     }
 
     /// Parse DROP MATERIALIZED VIEW <name>
+    /// Parse DROP ONTOLOGY <name>
+    fn parse_drop_ontology(input: &str) -> Result<QueryAst> {
+        if !starts_with_ignore_ascii_case(input, "DROP ONTOLOGY") {
+            return Err(CoreError::InvalidArgument(
+                "expected DROP ONTOLOGY".to_string(),
+            ));
+        }
+        let (name, rest) = Self::split_word(input["DROP ONTOLOGY".len()..].trim())
+            .ok_or_else(|| {
+                CoreError::InvalidArgument("usage: DROP ONTOLOGY <name>".to_string())
+            })?;
+        if !rest.is_empty() {
+            return Err(CoreError::InvalidArgument(format!(
+                "trailing input in DROP ONTOLOGY: {rest}"
+            )));
+        }
+        let name = name.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+        Ok(QueryAst::DropOntology {
+            name: name.to_string(),
+        })
+    }
+
     fn parse_drop_materialized_view(input: &str) -> Result<QueryAst> {
         if !starts_with_ignore_ascii_case(input, "DROP MATERIALIZED VIEW") {
             return Err(CoreError::InvalidArgument(
@@ -6576,6 +6600,32 @@ mod tests {
         let ast = QueryParser::parse("SHOW SCHEMAS").unwrap();
         assert!(matches!(ast, QueryAst::ShowSchemas));
         assert!(ast.is_read_only());
+    }
+
+    #[test]
+    fn test_parse_drop_ontology() {
+        let ast = QueryParser::parse("DROP ONTOLOGY edge_ai").unwrap();
+        match &ast {
+            QueryAst::DropOntology { name } => assert_eq!(name, "edge_ai"),
+            _ => panic!("expected DropOntology"),
+        }
+        assert!(!ast.is_read_only());
+
+        // 引号包裹的名称
+        for sql in [
+            "DROP ONTOLOGY \"tp8901_risk\"",
+            "drop ontology tp8901_risk",
+        ] {
+            let ast = QueryParser::parse(sql).unwrap();
+            match ast {
+                QueryAst::DropOntology { name } => assert_eq!(name, "tp8901_risk"),
+                _ => panic!("expected DropOntology for {sql}"),
+            }
+        }
+
+        // 缺名称 / 多余输入
+        assert!(QueryParser::parse("DROP ONTOLOGY").is_err());
+        assert!(QueryParser::parse("DROP ONTOLOGY a b").is_err());
     }
 
     #[test]
