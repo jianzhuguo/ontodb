@@ -256,16 +256,6 @@ impl PreLoadEngine {
     }
 
     fn load_sstables(&mut self) -> Result<Vec<PathBuf>> {
-        let dir_entries = fs::read_dir(&self.options.data_dir)?;
-        let mut sst_files: Vec<PathBuf> = Vec::new();
-        for entry in dir_entries {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "sst") {
-                sst_files.push(path);
-            }
-        }
-        sst_files.sort();
         // Collect (max_seq, level, path, size, min_key, max_key) so levels load
         // in TRUE age order. The read path does first-seen-wins over
         // `level.iter().rev()` and treats list position as age; sorting by file
@@ -277,62 +267,90 @@ impl PreLoadEngine {
         let mut max_seq = self.seq_counter.load(Ordering::Relaxed);
         let mut old_ssts: Vec<PathBuf> = Vec::new();
         let mut loaded: Vec<(u64, usize, PathBuf, u64, Vec<u8>, Vec<u8>)> = Vec::new();
-        for path in sst_files {
-            let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let level = fname
-                .strip_prefix('L')
-                .and_then(|s| s.split('_').next())
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            if level >= self.levels.len() {
-                continue;
-            }
-            // A concurrent process may retire a file between read_dir and
-            // open (compaction input cleanup). Skip the vanished file; hard
-            // corruption must still fail the open.
-            let sst = match SsTable::open(&path) {
-                Ok(s) => Arc::new(s),
-                Err(onto_core::CoreError::Io(e))
-                    if e.kind() == std::io::ErrorKind::NotFound =>
+        let mut loaded_paths: std::collections::HashSet<PathBuf> = Default::default();
+        // Re-list when a file vanishes mid-load. A peer's compaction retires
+        // inputs *after* publishing the merged output, but that output may
+        // land after our original read_dir — skipping the vanished file
+        // without re-listing leaves a permanent hole in `levels` (TP8901:
+        // intermittent "no ontology defines class Device" on fresh opens).
+        for _round in 0..5 {
+            let mut vanished = false;
+            let mut sst_files: Vec<PathBuf> = Vec::new();
+            for entry in fs::read_dir(&self.options.data_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "sst")
+                    && !loaded_paths.contains(&path)
                 {
+                    sst_files.push(path);
+                }
+            }
+            sst_files.sort();
+            for path in sst_files {
+                let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let level = fname
+                    .strip_prefix('L')
+                    .and_then(|s| s.split('_').next())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if level >= self.levels.len() {
                     continue;
                 }
-                Err(e) => return Err(e),
-            };
-            // Use max_seq_no from SST footer (O(1)) for new files,
-            // fall back to scanning for old files without the footer.
-            let mut sst_max_seq = sst.max_seq_no();
-            if sst_max_seq == 0 {
-                // Old format: scan entries to find max seq_no
-                old_ssts.push(path.clone());
-                if let Ok(iter) = sst.iter() {
-                    let mut sst_iter = iter;
-                    while sst_iter.is_valid() {
-                        sst_max_seq = sst_max_seq.max(sst_iter.seq_no());
-                        max_seq = max_seq.max(sst_iter.seq_no());
-                        sst_iter.next();
+                // A concurrent process may retire a file between read_dir and
+                // open (compaction input cleanup). Skip the vanished file and
+                // re-list above; hard corruption must still fail the open.
+                let sst = match SsTable::open(&path) {
+                    Ok(s) => Arc::new(s),
+                    Err(onto_core::CoreError::Io(e))
+                        if e.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        vanished = true;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                // Use max_seq_no from SST footer (O(1)) for new files,
+                // fall back to scanning for old files without the footer.
+                let mut sst_max_seq = sst.max_seq_no();
+                if sst_max_seq == 0 {
+                    // Old format: scan entries to find max seq_no
+                    old_ssts.push(path.clone());
+                    if let Ok(iter) = sst.iter() {
+                        let mut sst_iter = iter;
+                        while sst_iter.is_valid() {
+                            sst_max_seq = sst_max_seq.max(sst_iter.seq_no());
+                            max_seq = max_seq.max(sst_iter.seq_no());
+                            sst_iter.next();
+                        }
+                    }
+                } else {
+                    max_seq = max_seq.max(sst_max_seq);
+                }
+                let min_key = sst.first_key().unwrap_or_default();
+                let max_key = sst.max_key().to_vec();
+                let metadata = match fs::metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        vanished = true;
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if let Some(id_str) = fname.split('_').nth(1) {
+                    if let Ok(id) = id_str.parse::<u64>() {
+                        let current = self.sst_counter.load(Ordering::Relaxed);
+                        if id >= current {
+                            self.sst_counter.store(id + 1, Ordering::Relaxed);
+                        }
                     }
                 }
-            } else {
-                max_seq = max_seq.max(sst_max_seq);
+                self.sst_cache.insert(path.clone(), sst);
+                loaded_paths.insert(path.clone());
+                loaded.push((sst_max_seq, level, path, metadata.len(), min_key, max_key));
             }
-            let min_key = sst.first_key().unwrap_or_default();
-            let max_key = sst.max_key().to_vec();
-            let metadata = match fs::metadata(&path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-            if let Some(id_str) = fname.split('_').nth(1) {
-                if let Ok(id) = id_str.parse::<u64>() {
-                    let current = self.sst_counter.load(Ordering::Relaxed);
-                    if id >= current {
-                        self.sst_counter.store(id + 1, Ordering::Relaxed);
-                    }
-                }
+            if !vanished {
+                break;
             }
-            self.sst_cache.insert(path.clone(), sst);
-            loaded.push((sst_max_seq, level, path, metadata.len(), min_key, max_key));
         }
         // Oldest first (stable: equal seqs keep name order), so rev() = newest first.
         loaded.sort_by_key(|(seq, _, _, _, _, _)| *seq);
@@ -1499,7 +1517,16 @@ impl LsmEngine {
         for i in missing {
             match self.get_or_open_sst(&paths[i]) {
                 Ok(sst) => handles[i] = Some(sst),
-                Err(e) if Self::is_not_found(&e) => return Ok(None),
+                Err(e) if Self::is_not_found(&e) => {
+                    // A peer's compaction retired this file after our
+                    // snapshot. Its keys live in the peer's merged output,
+                    // which was published *before* the retire — re-read the
+                    // data dir so the caller's retry snapshot adopts it.
+                    // Without this the caller either scans an empty handle
+                    // set or (get) reports a live key absent.
+                    self.refresh_sst_view()?;
+                    return Ok(None);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1514,6 +1541,107 @@ impl LsmEngine {
     fn get_or_open_ssts(&self, paths: &[std::path::PathBuf]) -> Result<Vec<Arc<SsTable>>> {
         self.try_get_or_open_ssts(paths)?
             .ok_or_else(|| onto_core::CoreError::Custom("stale sst snapshot".into()))
+    }
+
+    /// Reconcile `levels` with what is on disk: adopt SSTs published by peer
+    /// processes since our snapshot, and forget files a peer's compaction
+    /// retired. Compaction publishes its merged output *before* retiring
+    /// inputs, so a re-list always sees a complete key set — the missing
+    /// piece when a reader's snapshot races a peer's compaction (observed as
+    /// intermittent `no ontology defines class Device` on TP8901: a fresh
+    /// open skipped a retired file and never adopted its replacement).
+    fn refresh_sst_view(&self) -> Result<()> {
+        let mut on_disk: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&self.options.data_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "sst") {
+                on_disk.push(path);
+            }
+        }
+        on_disk.sort();
+        let disk_set: std::collections::HashSet<&PathBuf> = on_disk.iter().collect();
+
+        let mut loaded: Vec<(u64, usize, SsTableInfo)> = Vec::new();
+        let mut max_seq = self.seq_counter.load(Ordering::Relaxed);
+        let num_levels;
+        {
+            let mut levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
+            num_levels = levels.len();
+            for lvl in levels.iter_mut() {
+                lvl.retain(|s| disk_set.contains(&s.path));
+            }
+            let known: std::collections::HashSet<PathBuf> =
+                levels.iter().flatten().map(|s| s.path.clone()).collect();
+            for path in &on_disk {
+                if known.contains(path) {
+                    continue;
+                }
+                let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let level = fname
+                    .strip_prefix('L')
+                    .and_then(|s| s.split('_').next())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if level >= num_levels {
+                    continue;
+                }
+                let sst = match SsTable::open(path) {
+                    Ok(s) => Arc::new(s),
+                    Err(onto_core::CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let mut sst_max_seq = sst.max_seq_no();
+                if sst_max_seq == 0 {
+                    if let Ok(iter) = sst.iter() {
+                        let mut sst_iter = iter;
+                        while sst_iter.is_valid() {
+                            sst_max_seq = sst_max_seq.max(sst_iter.seq_no());
+                            sst_iter.next();
+                        }
+                    }
+                }
+                max_seq = max_seq.max(sst_max_seq);
+                if let Some(id_str) = fname.split('_').nth(1) {
+                    if let Ok(id) = id_str.parse::<u64>() {
+                        let current = self.sst_counter.load(Ordering::Relaxed);
+                        if id >= current {
+                            self.sst_counter.store(id + 1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                let size = match fs::metadata(path) {
+                    Ok(m) => m.len(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let info = SsTableInfo {
+                    path: path.clone(),
+                    size,
+                    min_key: sst.first_key().unwrap_or_default(),
+                    max_key: sst.max_key().to_vec(),
+                    max_seq: sst_max_seq,
+                };
+                self.sst_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(path.clone(), Arc::clone(&sst));
+                loaded.push((sst_max_seq, level, info));
+            }
+        }
+        if !loaded.is_empty() {
+            loaded.sort_by_key(|(seq, _, _)| *seq);
+            let mut levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, level, info) in loaded {
+                if level < levels.len() {
+                    levels[level].push(info);
+                }
+            }
+        }
+        self.seq_counter.fetch_max(max_seq, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Scans all entries whose key starts with the given prefix.
@@ -2080,6 +2208,11 @@ impl LsmEngine {
         // Step 1: Snapshot SST handles (cache hits under one brief lock;
         // cold opens happen outside it via get_or_open_sst). Retry on stale
         // paths —compaction may delete a snapshotted SST before we open it.
+        // try_get_or_open_ssts refreshes the level view from disk on a
+        // stale snapshot (peer compaction), so a retry adopts the merged
+        // output. Never fall back to an empty handle set: that turns a
+        // transient race into a silently empty scan (the TP8901
+        // `no ontology defines class Device` failure mode).
         let sst_handles: Vec<Arc<SsTable>> = {
             let mut handles = None;
             for _ in 0..3 {
@@ -2111,7 +2244,14 @@ impl LsmEngine {
                     None => continue,
                 }
             }
-            handles.unwrap_or_default()
+            match handles {
+                Some(h) => h,
+                None => {
+                    return Err(onto_core::CoreError::Custom(
+                        "stale sst snapshot after refresh".into(),
+                    ))
+                }
+            }
         };
 
         // Step 2: MemTables FIRST (newest source).
@@ -5973,6 +6113,211 @@ mod tests {
         assert!(LsmEngine::prefix_may_overlap(b"", b"A", b"Z"));
         // prefix entirely before the SST range
         assert!(!LsmEngine::prefix_may_overlap(b"001", b"002", b"005"));
+    }
+
+    /// Regression (TP8901 `no ontology defines class Device`): a reader that
+    /// fresh-opens while a peer compacts must still see every flushed key.
+    /// `load_sstables` used to silently skip an SST that vanished between
+    /// read_dir and open (the peer retired it) and never adopted the peer's
+    /// merged output — the engine opened with a hole exactly where the
+    /// compacted range used to be.
+    #[test]
+    fn test_fresh_open_sees_flushed_keys_across_peer_compaction() {
+        use std::thread;
+        let dir = tempdir().expect("should be valid");
+        let path = dir.path().to_path_buf();
+        let opts = |p: std::path::PathBuf, mem: usize| StorageOptions {
+            data_dir: p,
+            memtable_size_limit: mem,
+            ..Default::default()
+        };
+
+        // Writer "process": park an ontology-like record in an SST...
+        let writer = LsmEngine::open(opts(path.clone(), 32 * 1024)).expect("open writer");
+        writer
+            .put(b"__ontology__edge_ai".to_vec(), vec![b'x'; 512])
+            .expect("put ontology");
+        writer.flush().expect("flush ontology");
+
+        // ...then churn: small flushes + forced compaction so L0 files that
+        // hold (or neighbors of) the record get merged and retired.
+        let writer_h = thread::spawn(move || {
+            for i in 0..200u32 {
+                let key = format!("row::{i:05}");
+                let _ = writer.put(key.into_bytes(), vec![b'v'; 256]);
+                if i % 4 == 0 {
+                    let _ = writer.flush();
+                }
+                if i % 40 == 0 {
+                    let _ = writer.flush_compaction();
+                }
+            }
+            let _ = writer.flush();
+            let _ = writer.flush_compaction();
+            drop(writer);
+        });
+
+        // Reader "process": fresh open + scan must NEVER miss the record.
+        let mut misses = 0u32;
+        for i in 0..60 {
+            let reader = LsmEngine::open(opts(path.clone(), 32 * 1024)).expect("open reader");
+            let got = reader.scan_prefix(b"__ontology__").expect("scan");
+            if got.is_empty() {
+                misses += 1;
+                eprintln!("flushed key invisible at reader iteration {i}");
+            }
+            drop(reader);
+        }
+        writer_h.join().expect("writer thread");
+        assert_eq!(
+            misses, 0,
+            "flushed key invisible in {misses} fresh opens racing compaction"
+        );
+    }
+
+    /// Deterministic sibling of the pressure test above: a level-view SST is
+    /// retired and its replacement sits on disk with the level view unaware.
+    /// The scan/get must see the key through the replacement (cache may mask
+    /// this when handles survive; the wide-window test below covers the
+    /// fresh-open path where no handle is cached).
+    #[test]
+    fn test_scan_and_get_adopt_peer_output_after_retire() {
+        let dir = tempdir().expect("should be valid");
+        let path = dir.path().to_path_buf();
+        let opts = StorageOptions {
+            data_dir: path.clone(),
+            memtable_size_limit: 32 * 1024,
+            ..Default::default()
+        };
+        let engine = LsmEngine::open(opts).expect("open");
+        engine
+            .put(b"__ontology__edge_ai".to_vec(), b"v1".to_vec())
+            .expect("put");
+        engine.flush().expect("flush");
+        assert_eq!(engine.scan_prefix(b"__ontology__").expect("scan").len(), 1);
+
+        // Peer compaction shape: publish the merged output first, retire the
+        // input aside (rename, not unlink) — exactly what compaction_worker
+        // does. The engine's level view still names only the retired path.
+        let ssts: Vec<std::path::PathBuf> = fs::read_dir(&path)
+            .expect("read_dir")
+            .filter_map(|e| {
+                let p = e.ok()?.path();
+                (p.extension().is_some_and(|x| x == "sst")).then_some(p)
+            })
+            .collect();
+        assert!(!ssts.is_empty(), "flush must produce an SST");
+        let output = path.join("L0_999999.sst");
+        fs::copy(&ssts[0], &output).expect("publish output");
+        let retired = ssts[0].with_extension("dead");
+        fs::rename(&ssts[0], &retired).expect("retire input");
+
+        // Drop the surviving handle: a real victim of the race is a FRESH
+        // process whose cache never held the retired path. With the cache
+        // warm the unlinked file stays readable through the open FD and the
+        // bug is masked.
+        engine.sst_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        let got = engine.scan_prefix(b"__ontology__").expect("scan");
+        assert_eq!(
+            got.len(),
+            1,
+            "scan must adopt the peer output, not lose the key"
+        );
+        assert_eq!(
+            engine.get(b"__ontology__edge_ai").expect("get"),
+            Some(b"v1".to_vec()),
+            "get must adopt the peer output, not report absent"
+        );
+    }
+
+    /// Regression (TP8901 `no ontology defines class Device`), wide-window
+    /// variant: a fresh open that takes long enough (many SSTs) for a peer to
+    /// retire the key-bearing SST mid-load. The peer publishes the merged
+    /// output first and retires the input aside — the re-list after a vanished
+    /// open must adopt that output, or the engine opens with a permanent hole.
+    /// The storm is paced like real compaction (finite swaps, stable outputs),
+    /// not a rename spin.
+    #[test]
+    fn test_fresh_open_sees_keys_when_peer_compacts_during_load() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::Arc as StdArc;
+        use std::thread;
+        let dir = tempdir().expect("should be valid");
+        let path = dir.path().to_path_buf();
+        let opts = |p: std::path::PathBuf| StorageOptions {
+            data_dir: p,
+            memtable_size_limit: 128 * 1024,
+            ..Default::default()
+        };
+
+        // Enough small SSTs to give a fresh open a real load window. (The
+        // deterministic cache-cleared test is the hard regression gate; this
+        // one keeps the production shape of paced compaction swaps honest.)
+        let mut key_file: std::path::PathBuf;
+        {
+            let engine = LsmEngine::open(opts(path.clone())).expect("open writer");
+            for i in 0..400u32 {
+                let key = format!("row::{i:05}");
+                engine
+                    .put(key.into_bytes(), vec![b'v'; 64])
+                    .expect("put row");
+                engine.flush().expect("flush row");
+            }
+            engine
+                .put(b"__ontology__edge_ai".to_vec(), b"v1".to_vec())
+                .expect("put ontology");
+            engine.flush().expect("flush ontology");
+            drop(engine);
+            let mut ssts: Vec<std::path::PathBuf> = fs::read_dir(&path)
+                .expect("read_dir")
+                .filter_map(|e| {
+                    let p = e.ok()?.path();
+                    (p.extension().is_some_and(|x| x == "sst")).then_some(p)
+                })
+                .collect();
+            ssts.sort();
+            key_file = ssts.last().expect("at least one sst").clone();
+        }
+
+        // Compaction-shaped swaps of the key-bearing SST: publish the output,
+        // retire the input aside. Each replacement stays stable ~30ms — the
+        // shape of real merge bursts, not an infinite rename spin.
+        let stop = StdArc::new(AtomicBool::new(false));
+        let storm_stop = StdArc::clone(&stop);
+        let storm_path = path.clone();
+        let storm_h = thread::spawn(move || {
+            let mut current = key_file.clone();
+            let mut gen = 0u64;
+            while !storm_stop.load(AtomicOrdering::Relaxed) {
+                gen += 1;
+                let out = storm_path.join(format!("L0_900000{gen}.sst"));
+                let src_copy = current.clone();
+                if fs::copy(src_copy.as_path(), out.as_path()).is_ok() {
+                    let dead = current.with_extension("dead");
+                    let _ = fs::rename(current.as_path(), dead.as_path());
+                    current = out;
+                }
+                thread::sleep(std::time::Duration::from_millis(30));
+            }
+        });
+
+        let mut misses = 0u32;
+        for i in 0..25 {
+            let reader = LsmEngine::open(opts(path.clone())).expect("open reader");
+            let got = reader.scan_prefix(b"__ontology__").expect("scan");
+            if got.is_empty() {
+                misses += 1;
+                eprintln!("flushed key invisible at fresh open #{i}");
+            }
+            drop(reader);
+        }
+        stop.store(true, AtomicOrdering::Relaxed);
+        storm_h.join().expect("storm thread");
+        assert_eq!(
+            misses, 0,
+            "flushed key invisible in {misses} fresh opens racing retire/publish"
+        );
     }
 
     /// count_prefix must agree with scan_prefix().len() and ignore tombstones.
