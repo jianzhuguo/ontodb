@@ -391,6 +391,11 @@ impl LsmEngine {
         const TMP_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
         const DEAD_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
         const WAL_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(86_400);
+        // An empty WAL restores nothing — a dead one-shot's leftover husk.
+        // Live writers heartbeat mtime every ~60s (Wal::touch), so a short
+        // grace cannot reclaim a WAL under an idle-but-alive peer whose
+        // later appends would go to an unlinked fd.
+        const EMPTY_WAL_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
         let now = std::time::SystemTime::now();
         let own_wal = crate::lsm::wal::process_file_name();
         let mut cleaned = 0usize;
@@ -399,11 +404,12 @@ impl LsmEngine {
             let path = entry.path();
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let age = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
+            let meta = entry.metadata().ok();
+            let age = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
                 .and_then(|mtime| now.duration_since(mtime).ok());
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let stale_for = |limit: std::time::Duration| {
                 age.map_or(false, |a| a > limit)
             };
@@ -417,7 +423,9 @@ impl LsmEngine {
 
             let remove = is_build_tmp && stale_for(TMP_STALE_AFTER)
                 || is_dead_sst && stale_for(DEAD_STALE_AFTER)
-                || is_foreign_wal && stale_for(WAL_STALE_AFTER);
+                || is_foreign_wal
+                    && ((size == 0 && stale_for(EMPTY_WAL_STALE_AFTER))
+                        || stale_for(WAL_STALE_AFTER));
             if !remove {
                 continue;
             }
@@ -3159,16 +3167,24 @@ impl Drop for LsmEngine {
         // per run. Index-rebuild writes and peer entries replayed into the
         // memtable don't count — replay skips index Puts (rebuilt separately)
         // and peer entries stay recoverable from their own source WALs.
+        //
+        // A 0-byte file is removed unconditionally: `replayable_entries` is
+        // sticky (a non-empty file at open sets it, and it is never re-derived
+        // after a full flush resets the WAL to empty), so the flag alone
+        // leaked one empty WAL per one-shot run that touched the write path.
+        let own_wal_path = self
+            .options
+            .data_dir
+            .join(crate::lsm::wal::process_file_name());
         let own_wal_empty = self
             .write_state
             .try_write_for(std::time::Duration::from_millis(100))
             .map_or(false, |ws| !ws.wal.has_recoverable_entries());
-        if own_wal_empty {
-            let _ = fs::remove_file(
-                self.options
-                    .data_dir
-                    .join(crate::lsm::wal::process_file_name()),
-            );
+        let own_wal_zero = fs::metadata(&own_wal_path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(false);
+        if own_wal_empty || own_wal_zero {
+            let _ = fs::remove_file(own_wal_path);
         }
     }
 }
@@ -6318,6 +6334,69 @@ mod tests {
             misses, 0,
             "flushed key invisible in {misses} fresh opens racing retire/publish"
         );
+    }
+
+    /// Drop must not leak a per-process WAL husk when it cannot acquire the
+    /// write lock in time (the flag check gives up on lock timeout and used to
+    /// keep the file unconditionally). A 0-byte file has nothing to recover —
+    /// it must go regardless.
+    #[test]
+    fn test_drop_removes_zero_byte_wal_even_when_write_lock_busy() {
+        use std::sync::Arc as StdArc;
+        use std::thread;
+        let dir = tempdir().expect("should be valid");
+        let path = dir.path().to_path_buf();
+        let opts = StorageOptions {
+            data_dir: path.clone(),
+            ..Default::default()
+        };
+        let engine = LsmEngine::open(opts).expect("open");
+        let own_wal = path.join(crate::lsm::wal::process_file_name());
+        assert!(own_wal.exists(), "open creates the per-process WAL");
+
+        // Hold the write lock longer than Drop's 100ms try window.
+        let ws = StdArc::clone(&engine.write_state);
+        let holder = thread::spawn(move || {
+            let _guard = ws.write();
+            thread::sleep(std::time::Duration::from_millis(400));
+        });
+        thread::sleep(std::time::Duration::from_millis(50));
+        drop(engine); // lock busy: flag check gives up, size rule must still fire
+        holder.join().expect("lock holder");
+
+        assert!(
+            !own_wal.exists(),
+            "0-byte WAL must be removed at Drop even when the write lock is busy"
+        );
+    }
+
+    /// Cross-process GC: empty WALs restore nothing and must be reclaimed on
+    /// a short grace (dead one-shot leftovers), while WALs with content keep
+    /// the 24h crash-recovery window.
+    #[test]
+    fn test_cleanup_reclaims_empty_wal_on_short_grace() {
+        use std::fs::FileTimes;
+        let dir = tempdir().expect("should be valid");
+        let path = dir.path().to_path_buf();
+        let set_age = |name: &str, bytes: &[u8], age_s: u64| {
+            let p = path.join(name);
+            fs::write(&p, bytes).expect("write");
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(age_s);
+            let times = FileTimes::new().set_modified(old);
+            let f = std::fs::OpenOptions::new().write(true).open(&p).expect("open");
+            f.set_times(times).expect("set_times");
+        };
+        set_age("wal.111.log", b"", 60 * 30); // empty, 30 min old -> gone
+        set_age("wal.222.log", b"", 30); // empty, fresh -> kept (live writer)
+        set_age("wal.333.log", b"entry", 60 * 30); // content, 30 min -> kept
+        set_age("wal.444.log", b"entry", 60 * 60 * 25); // content, 25h -> gone
+
+        LsmEngine::cleanup_tmp_files(&path).expect("cleanup");
+
+        assert!(!path.join("wal.111.log").exists(), "stale empty WAL reclaimed");
+        assert!(path.join("wal.222.log").exists(), "fresh empty WAL kept");
+        assert!(path.join("wal.333.log").exists(), "non-empty WAL inside 24h kept");
+        assert!(!path.join("wal.444.log").exists(), "25h-old WAL reclaimed");
     }
 
     /// count_prefix must agree with scan_prefix().len() and ignore tombstones.
