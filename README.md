@@ -2,9 +2,9 @@
 
 English | **[中文](README.zh.md)**
 
-**The world's first multi-modal semantic database embedding an OWL reasoning engine in the database kernel.**
+**AI-Ready data infrastructure for the AI / Agent era — the world's first multi-modal semantic database with an OWL reasoning engine embedded in the database kernel.**
 
-Unified storage of 12 data types, 7-step write-on-insert pipeline (build -> key -> validate -> serialize -> semantic-sync(graph+triple+score) -> WAL+MemTable+B-tree/vector/N-gram-indexes -> commit), embedded incremental reasoning 100x faster than external solutions.
+Data that machines can understand and act on: 12 data types unified in one engine, 7-step write-on-insert pipeline (build -> key -> validate -> serialize -> semantic-sync(graph+triple+score) -> WAL+MemTable+B-tree/vector/N-gram-indexes -> commit), embedded incremental reasoning 100x faster than external solutions.
 
 ---
 
@@ -538,7 +538,7 @@ GROUP BY b FILL(PREVIOUS);
 
 ## Use Cases
 
-> **Market positioning: the semantic service layer of the big-data stack.** Big-data pipelines (lakehouse / Spark / Flink) handle cold data and batch analytics; OntoDB handles semantic queries and online services — ontology reasoning, unified multi-modal queries, write-time data-quality gates, and knowledge graphs — connected via CDC / import pipelines.
+> **Market positioning: AI-Ready data infrastructure for the AI / Agent era.** Models and agents need data that is machine-understandable and machine-actionable: 12 modalities in one engine, semantics in the metadata, reasoning at write time. OntoDB is the data layer where AI applications query, infer, and act — without stitching five databases and an ETL pipeline together. It complements rather than replaces the big-data stack: lakehouse / Spark / Flink handle cold batch analytics, OntoDB serves online semantic and AI workloads, connected via CDC / import pipelines.
 
 
 
@@ -585,6 +585,22 @@ Semantic metadata delivers the most value where taxonomies are deep, cross-table
 | Healthcare / FinTech | ★★★★ | ★★★★★ | ★★★★ | **High** |
 | Manufacturing / E-Commerce | ★★★★ | ★★★ | ★★★ | **Medium-High** |
 | Smart City / Government | ★★★★ | ★★★★ | ★★★★ | **Medium** |
+
+---
+
+## Why OntoDB for Physical AI
+
+Physical AI — robots, drones, autonomous vehicles, embodied agents — must fuse what a machine **senses** (time series, position, images), **knows** (task ontology, rules), and **does** (commands, execution state), and decide close to the actuator, in real time, with an auditable trail. Most stacks bolt together a time-series DB, a rules engine, a vector store and an edge gateway. OntoDB is one engine:
+
+| Physical AI Need | OntoDB Answer |
+|------------------|---------------|
+| **Sense** — high-frequency sensor streams | TSM columnar time series (delta-of-delta + Gorilla codec), 3-tier hot/warm/cold storage with retention & rollups |
+| **Locate** — position, trajectory, geofence | Spatial (R-Tree / GeoHash) + STTRL engine — geofence enter/exit/dwell, speed, proximity, stop detection evaluated **in-database**, not in app code |
+| **Act locally** — low power, offline capable | 3-tier edge deployment (ESP32-class MCU → edge server → cloud), unified data model and API; embedded OWL 2 RL reasoning, no external engine round-trip |
+| **Remember** — episodic + semantic memory | Vector + graph + triple + time series in one engine; living-data decay lets short-lived sensor facts age out by value |
+| **Coordinate & audit** — multi-agent, explainable | Raft consensus + sharding + CDC events; namespace-scoped isolation per robot/site; traceable derivation chains and audit trail for replay |
+
+> **In one line**: physical AI needs a data plane where perception, knowledge and action share one model — that is what OntoDB is.
 
 ---
 
