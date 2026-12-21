@@ -201,7 +201,7 @@ OntoDB unifies 12 data types in a single storage engine:
 | **Advanced** | Structured Records | Relational data + transactional semantics |
 | | Graph | Entity-relationship network + traversal |
 | | Vector Index | HNSW semantic similarity search |
-| | Time Series | Sensor/monitoring/log data |
+| | Time Series | Sensor/monitoring/log data; native TIMESTAMP/DATE types + TS_* analytics |
 | | Spatial | R-Tree + GeoHash geographic data |
 | | Semantic Triples | Knowledge graph SPO |
 | **Real-time** | Stream | CDC change capture + continuous queries |
@@ -332,13 +332,15 @@ Traditional TTL: fixed expiry, no value awareness. Living Data: **data lives lik
 
 ### Temporal & Spatial
 
-| # | Innovation | One-liner |
-|---|-----------|-----------|
-| 20 | **TSM Columnar Storage** | Timestamp Delta encoding + float Gorilla encoding, 60%+ storage reduction |
-| 21 | **Spatio-Temporal Joint Index** | Quadtree spatial partition + timeline sort in single data structure |
-| 22 | **Embedded STTRL Engine** | 10+ spatio-temporal rules (geofence/speed/proximity/anomaly) at database level |
-| 23 | **3-Tier Storage** | Hot(memory) -> Warm(SSD) -> Cold(HDD), auto-migration by data temperature |
-| 24 | **Advanced Time Series** | DTW distance, streaming anomaly detection, tumbling/hopping/session windows |
+> Status labels: **Live** = on the production path · **Engine-ready** = real code, not yet wired into server/query · **In development** = library only.
+
+| # | Innovation | One-liner | Status |
+|---|-----------|-----------|--------|
+| 20 | **TSM Columnar Storage** | delta-of-delta timestamps + Gorilla XOR float codec, wired into the engine flush path; measured **0.8%–56%** of raw 16B/point (smooth series save 75%+, noisy/irregular 43–53%; `benches/tsm_bench.rs`) | **Live** |
+| 21 | **Spatio-Temporal Joint Index** | Quadtree spatial partition + timeline sort in single data structure | **In development** (not in query planner yet) |
+| 22 | **Embedded STTRL Engine** | 10 spatio-temporal rules (geofence enter/exit/dwell, proximity, speed, direction, recurring visit, unusual location, stop detection, time anomaly) with real `evaluate()`, SQL management (`CREATE RULE`/`SHOW RULES`/`DROP RULE`/`EVALUATE`), HTTP API | **Live** |
+| 23 | **3-Tier Storage** | Hot (memory) → Warm (TSM files) → Cold (TSM archive), background migration + retention, queries read all tiers | **Live** |
+| 24 | **Advanced Time Series** | DTW distance (`TS_DTW`), anomaly detection (batch 2σ `TS_ANOMALY_DETECT`), SQL windows `TIME_BUCKET`/`ROLLING_*`/`OVER RANGE` + `FILL` | **Live** (SQL); hopping/session windows = library API |
 
 ### Distributed & Scaling
 
@@ -472,7 +474,7 @@ One OntoDB instance serves N tenants/projects: scoped isolation plus explicit sh
 | Vector search | Milvus | ~1ms / 95-99% | **403µs / 100%** | 10K scale |
 | Graph query | Neo4j | ~10ms | **<1ms** | BFS/DFS |
 | OWL reasoning | Apache Jena | ~100ms | **50.8µs** | Incremental fixpoint |
-| Time series | InfluxDB | ~200K ops/s | **1,126K ops/s** | TSM columnar |
+| Time series | InfluxDB | ~200K ops/s (vendor end-to-end) | **3.3M points/s** TSM ingest (measured, codec/ingest layer) | scopes differ: end-to-end vs measured layer (`tsm_bench`) |
 | Rule engine | Drools | ~500µs/10 rules | **34.5µs/10 rules** | DSL syntax |
 
 > See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) · [Semantic Metadata Deep Dive](docs/marketing/SEMANTIC_METADATA.md)
@@ -526,8 +528,10 @@ VECTOR SEARCH ON documents (embedding) QUERY [0.1, 0.2] TOP 10;
 -- Spatial query
 SELECT * FROM devices WHERE ST_Distance(location, ST_Point(116.4, 39.9)) < 1000;
 
--- Time series query
-SELECT * FROM sensor_data WHERE time > '2024-01-01' LIMIT 100;
+-- Time series query (bucketed rollup with gap fill)
+SELECT TIME_BUCKET('1m', ts) b, TS_MEAN(v), RATE(v)
+FROM sensor_data
+GROUP BY b FILL(PREVIOUS);
 ```
 
 ---
@@ -611,3 +615,16 @@ ontodb/
 ## Contributing
 
 Contributions welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## License
+
+Dual-licensed:
+
+- **Community edition** (all crates in this workspace except `onto-enterprise`) — [Apache License 2.0](./LICENSE)
+- **Enterprise edition** (`onto-enterprise` crate and `enterprise`-gated features) — proprietary, see [NOTICE](./NOTICE) and [crates/onto-enterprise/LICENSE](./crates/onto-enterprise/LICENSE)
+
+## Trademarks
+
+"OntoDB", "OntoDB by OntoValue", "OntoValue" and related names/logos are trademarks of Guo Jianzhu (OntoValue). The open-source licenses above do **not** grant trademark rights. See the [Trademark Usage Policy](./TRADEMARK.md) for what you may and may not do with these names.

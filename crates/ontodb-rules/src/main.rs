@@ -1,4 +1,4 @@
-// Copyright (c) 2024-2026 Guo Jianzhu (郭建筑)
+// Copyright (c) 2026 Guo Jianzhu (郭建筑)
 // Licensed under the Apache License, Version 2.0.
 // See LICENSE for details.
 //! SemEBL Rules API Server
@@ -610,7 +610,7 @@ async fn main() {
 
     println!("============================================================");
     println!("OntoDB Rules API v0.1.0");
-    println!("Copyright (c) 2024-2026 Guo Jianzhu (郭建筑). All rights reserved.");
+    println!("Copyright (c) 2026 Guo Jianzhu (郭建筑). All rights reserved.");
     println!("Licensed under Apache-2.0 | https://ontovalue.com");
     println!("============================================================");
     println!("Rules API server listening on 0.0.0.0:{}", port);

@@ -201,7 +201,7 @@ OntoDB 在单一存储引擎中融合 12 种数据类型：
 | **高级** | 结构化记录 | 关系型数据+事务语义 |
 | | 图结构 | 实体关系网络+遍历 |
 | | 向量索引 | HNSW 语义相似性检索 |
-| | 时序数据 | 传感器/监控/日志 |
+| | 时序数据 | 传感器/监控/日志；TIMESTAMP/DATE 原生类型 + TS_* 分析函数 |
 | | 空间数据 | R-Tree+GeoHash 地理信息 |
 | | 语义三元组 | 知识图谱 SPO |
 | **实时** | 流数据 | CDC 变更捕获+连续查询 |
@@ -346,13 +346,15 @@ SELECT * FROM pois WHERE ST_Distance(location, ST_Point(116.4, 39.9)) < 1000;
 
 ### 时序与空间
 
-| # | 创新 | 一句话 |
-|---|------|--------|
-| 20 | **TSM 列式存储** | 时间戳 Delta 编码 + 浮点值 Gorilla 编码，存储空间减少 60%+ |
-| 21 | **时空联合索引** | 四叉树空间分区 + 时间线排序融合在单一数据结构中 |
-| 22 | **嵌入式时空规则引擎** | STTRL 语言，地理围栏/超速/接近/异常位置等 10+ 种规则数据库层执行 |
-| 23 | **三级分层存储** | 热层(内存)→温层(SSD)→冷层(HDD)，按数据温度自动迁移，查询透明 |
-| 24 | **高级时序分析** | DTW 距离、流式异常检测、滚动/跳跃/会话窗口函数 |
+> 状态标注：**已上线** = 生产路径 · **引擎就绪** = 真代码但未接入 server/查询 · **开发中** = 仅库层。
+
+| # | 创新 | 一句话 | 状态 |
+|---|------|--------|------|
+| 20 | **TSM 列式存储** | 时间戳 delta-of-delta + 浮点 Gorilla XOR 位级编码，已挂入引擎 flush 路径；实测为裸存 16B/点的 **0.8%–56%**（平滑序列节省 75%+，噪声/抖动序列 43–53%；`benches/tsm_bench.rs`） | **已上线** |
+| 21 | **时空联合索引** | 四叉树空间分区 + 时间线排序融合在单一数据结构中 | **开发中**（未进查询计划器） |
+| 22 | **嵌入式时空规则引擎** | STTRL 语言，10 种规则（地理围栏进入/退出/停留、接近、超速、方向、重复到访、异常位置、停止检测、时间异常）带真实 `evaluate()`，SQL 管理面（`CREATE RULE`/`SHOW RULES`/`DROP RULE`/`EVALUATE`）+ HTTP API | **已上线** |
+| 23 | **三级分层存储** | 热层(内存)→温层(TSM 文件)→冷层(TSM 归档)，后台迁移+retention，查询透明读全层 | **已上线** |
+| 24 | **高级时序分析** | DTW 距离（`TS_DTW`）、异常检测（批量 2σ `TS_ANOMALY_DETECT`）、SQL 窗口 `TIME_BUCKET`/`ROLLING_*`/`OVER RANGE` + `FILL` | **已上线**（SQL）；跳跃/会话窗口=库 API |
 
 ### 分布式与扩展
 
@@ -486,7 +488,7 @@ OntoDB：  裸类名自动限定到会话命名空间 → 键前缀即作用域�
 | 向量搜索 | Milvus | ~1ms / 95-99% | **403µs / 100%** | 10K规模 |
 | 图查询 | Neo4j | ~10ms | **<1ms** | BFS/DFS |
 | OWL推理 | Apache Jena | ~100ms | **50.8µs** | 增量不动点 |
-| 时序存储 | InfluxDB | ~200K ops/s | **1,126K ops/s** | TSM列式 |
+| 时序存储 | InfluxDB | ~200K ops/s（厂商端到端口径） | **3.3M points/s** TSM 写入实测（codec/ingest 层） | 口径不同：端到端 vs 分层实测（`tsm_bench`） |
 | 规则引擎 | Drools | ~500µs/10条 | **34.5µs/10条** | DSL语法 |
 
 > 详见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) · [语义元数据深度解析](docs/marketing/SEMANTIC_METADATA.md)
@@ -540,8 +542,10 @@ VECTOR SEARCH ON documents (embedding) QUERY [0.1, 0.2] TOP 10;
 -- 空间查询
 SELECT * FROM devices WHERE ST_Distance(location, ST_Point(116.4, 39.9)) < 1000;
 
--- 时序查询
-SELECT * FROM sensor_data WHERE time > '2024-01-01' LIMIT 100;
+-- 时序查询（分桶 rollup + 缺口填充）
+SELECT TIME_BUCKET('1m', ts) b, TS_MEAN(v), RATE(v)
+FROM sensor_data
+GROUP BY b FILL(PREVIOUS);
 ```
 
 ---
@@ -625,3 +629,16 @@ ontodb/
 ## 贡献
 
 欢迎贡献！请查看 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+---
+
+## 许可
+
+双许可模式：
+
+- **社区版**（本工作区除 `onto-enterprise` 外的所有 crate）—— [Apache License 2.0](./LICENSE)
+- **企业版**（`onto-enterprise` crate 及 `enterprise` 特性门控功能）—— 专有许可，见 [NOTICE](./NOTICE) 与 [crates/onto-enterprise/LICENSE](./crates/onto-enterprise/LICENSE)
+
+## 商标
+
+「OntoDB」「OntoDB by OntoValue」「OntoValue」及相关名称/标识为 Guo Jianzhu（OntoValue）的商标。上述开源许可**不授予**商标使用权。名称与标识的使用边界见[商标使用政策](./TRADEMARK.md)。

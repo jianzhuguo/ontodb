@@ -1,4 +1,4 @@
-// Copyright (c) 2024-2026 Guo Jianzhu (郭建筑)
+// Copyright (c) 2026 Guo Jianzhu (郭建筑)
 // Licensed under the Apache License, Version 2.0.
 // See LICENSE for details.
 /// 插件钩子点 — 定义插件在 INSERT/UPDATE/DELETE 管线的哪个阶段执行。

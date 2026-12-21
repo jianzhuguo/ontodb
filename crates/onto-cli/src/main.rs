@@ -17,7 +17,7 @@
 #![allow(clippy::unnecessary_unwrap)]
 #![allow(clippy::result_large_err)]
 #![allow(clippy::doc_lazy_continuation)]
-// Copyright (c) 2024-2026 Guo Jianzhu (郭建筑)
+// Copyright (c) 2026 Guo Jianzhu (郭建筑)
 // Licensed under the Apache License, Version 2.0.
 // See LICENSE for details.
 //! OntoDB CLI - Interactive command-line client for OntoDB server.
@@ -988,7 +988,7 @@ fn handle_meta_command(cmd: &str, stream: &TcpStream) {
 
 fn print_banner(addr: &str) {
     println!(
-        "OntoDB CLI v{} | Copyright (c) 2024-2026 Guo Jianzhu (郭建筑)",
+        "OntoDB CLI v{} | Copyright (c) 2026 Guo Jianzhu (郭建筑)",
         env!("CARGO_PKG_VERSION")
     );
     println!("Connected to {}", addr);

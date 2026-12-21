@@ -1,5 +1,5 @@
 OntoDB
-Copyright (c) 2024-2026 Guo Jianzhu (郭建筑)
+Copyright (c) 2026 Guo Jianzhu (郭建筑)
 
 This product includes software developed by Guo Jianzhu (郭建筑).
 Website: https://ontovalue.com
@@ -14,5 +14,5 @@ See the LICENSE file for the full license text.
 
 The enterprise edition (the onto-enterprise crate and enterprise-only
 features gated behind the "enterprise" feature flags) is proprietary
-and licensed under a separate commercial license. See LICENSE.COMMERCIAL
-or contact 624831343@qq.com for details.
+and licensed under a separate commercial license. See
+crates/onto-enterprise/LICENSE or contact 624831343@qq.com for details.

@@ -1,4 +1,4 @@
-// Copyright (c) 2024-2026 Guo Jianzhu (郭建筑)
+// Copyright (c) 2026 Guo Jianzhu (郭建筑)
 // Licensed under the Apache License, Version 2.0.
 // See LICENSE for details.
 //! RBAC policy model (M1): principals, roles, grants, credentials, and the

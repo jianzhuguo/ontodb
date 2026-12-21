@@ -1,4 +1,4 @@
-// Copyright (c) 2024-2026 Guo Jianzhu (郭建筑)
+// Copyright (c) 2026 Guo Jianzhu (郭建筑)
 // Licensed under the Apache License, Version 2.0.
 // See LICENSE for details.
 //! RBAC M1 api_keys migration (docs/RBAC权限模型详细设计.md §9.2).

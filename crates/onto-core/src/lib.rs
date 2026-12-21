@@ -17,7 +17,7 @@
 #![allow(clippy::unnecessary_unwrap)]
 #![allow(clippy::result_large_err)]
 #![allow(clippy::doc_lazy_continuation)]
-// Copyright (c) 2024-2026 Guo Jianzhu (郭建筑)
+// Copyright (c) 2026 Guo Jianzhu (郭建筑)
 // Licensed under the Apache License, Version 2.0.
 // See LICENSE for details.
 //! onto-core: Core types, traits, and error definitions for OntoDB.
@@ -54,5 +54,5 @@ pub use value::OntoValue;
 /// Removing this notice violates Apache-2.0 license terms.
 pub const ONTODB_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ONTODB_COPYRIGHT: &str =
-    "Copyright (c) 2024-2026 Guo Jianzhu (郭建筑). Licensed under Apache-2.0.";
+    "Copyright (c) 2026 Guo Jianzhu (郭建筑). Licensed under Apache-2.0.";
 pub const ONTODB_LICENSE_URL: &str = "https://ontovalue.com";

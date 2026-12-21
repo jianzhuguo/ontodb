@@ -17,7 +17,7 @@
 #![allow(clippy::unnecessary_unwrap)]
 #![allow(clippy::result_large_err)]
 #![allow(clippy::doc_lazy_continuation)]
-// Copyright (c) 2024-2026 Guo Jianzhu (郭建筑)
+// Copyright (c) 2026 Guo Jianzhu (郭建筑)
 // Licensed under the Apache License, Version 2.0.
 // See LICENSE for details.
 //! OntoDB Server - Main entry point.
@@ -465,7 +465,7 @@ fn main() -> Result<()> {
 
     println!("============================================================");
     println!("OntoDB v{}", env!("CARGO_PKG_VERSION"));
-    println!("Copyright (c) 2024-2026 Guo Jianzhu (郭建筑). All rights reserved.");
+    println!("Copyright (c) 2026 Guo Jianzhu (郭建筑). All rights reserved.");
     println!("Licensed under Apache-2.0 | https://ontovalue.com");
     println!("============================================================");
     println!("Edition: {:?}", tier);
