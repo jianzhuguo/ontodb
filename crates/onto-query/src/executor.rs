@@ -9098,18 +9098,13 @@ impl QueryExecutor {
             ));
         };
 
-        let ontology = match self
-            .ontology_store
-            .find_ontology_for_class_global(engine, class)?
-        {
-            Some(o) => o,
-            None => {
-                return Ok(QueryResult::Rows(vec![Map::from_iter(vec![(
-                    "info".to_string(),
-                    Value::String("No ontology found for this class".to_string()),
-                )])]))
-            }
-        };
+        let ontology = self.get_merged_ontology(engine);
+        if !ontology.classes.contains_key(class) {
+            return Ok(QueryResult::Rows(vec![Map::from_iter(vec![(
+                "info".to_string(),
+                Value::String("No ontology found for this class".to_string()),
+            )])]));
+        }
 
         // Run reasoning
         let reasoner = onto_ontology::Reasoner::new(ontology.clone());
@@ -9221,20 +9216,22 @@ impl QueryExecutor {
         let facts = self.collect_facts_for_reasoning(query, engine)?;
         let class_name = Self::infer_target_class(query);
 
+        // 多本体同名类（如 RiskFact 在 tp8901_risk/tp8901_wh/tp8901_hum 三处
+        // 定义）时，单本体查找返回哪一份取决于哈希/扫描序，Reasoner 类图随之
+        // 漂移，Cax-sco 时灵时不灵。推理语义是「全部已声明公理下的闭包」——
+        // 一律走 merged 类图；仅当目标类完全未定义时报错。
         let ontology = match class_name {
             Some("*") | None => self.get_merged_ontology(engine),
-            Some(c) => match self
-                .ontology_store
-                .find_ontology_for_class_global(engine, c)?
-            {
-                Some(o) => o,
-                None => {
+            Some(c) => {
+                let merged = self.get_merged_ontology(engine);
+                if !merged.classes.contains_key(c) {
                     return Err(CoreError::InvalidArgument(format!(
                         "INFER: no ontology defines class {}",
                         c
-                    )))
+                    )));
                 }
-            },
+                merged
+            }
         };
 
         let reasoner = onto_ontology::Reasoner::new(ontology.clone());
@@ -9361,20 +9358,22 @@ impl QueryExecutor {
         let facts = self.collect_facts_for_reasoning(query, engine)?;
         let class_name = Self::infer_target_class(query);
 
+        // 多本体同名类（如 RiskFact 在 tp8901_risk/tp8901_wh/tp8901_hum 三处
+        // 定义）时，单本体查找返回哪一份取决于哈希/扫描序，Reasoner 类图随之
+        // 漂移，Cax-sco 时灵时不灵。推理语义是「全部已声明公理下的闭包」——
+        // 一律走 merged 类图；仅当目标类完全未定义时报错。
         let ontology = match class_name {
             Some("*") | None => self.get_merged_ontology(engine),
-            Some(c) => match self
-                .ontology_store
-                .find_ontology_for_class_global(engine, c)?
-            {
-                Some(o) => o,
-                None => {
+            Some(c) => {
+                let merged = self.get_merged_ontology(engine);
+                if !merged.classes.contains_key(c) {
                     return Err(CoreError::InvalidArgument(format!(
                         "INFER: no ontology defines class {}",
                         c
-                    )))
+                    )));
                 }
-            },
+                merged
+            }
         };
 
         let reasoner = onto_ontology::Reasoner::new(ontology.clone());
@@ -9509,12 +9508,9 @@ impl QueryExecutor {
         }
 
         // Collect property facts
-        let ontology = if class_name == "*" {
-            Some(self.get_merged_ontology(engine))
-        } else {
-            self.ontology_store
-                .find_ontology_for_class_global(engine, class_name)?
-        };
+        // 属性域匹配需要全量属性表：同名类多本体定义时单本体查找漂移，
+        // 与 INFER 的 merged 语义保持一致。
+        let ontology = Some(self.get_merged_ontology(engine));
         if let Some(onto) = ontology {
             for scan_class in &scan_classes {
                 let prefix = format!("{}::", scan_class);
