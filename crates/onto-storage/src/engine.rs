@@ -2262,9 +2262,23 @@ impl LsmEngine {
             }
         };
 
-        // Step 2: MemTables FIRST (newest source).
+        // Step 2: MemTables FIRST (newest source) — active before immutable:
+        // immutable is OLDER (it is the active memtable awaiting flush).
+        // Scanning it first let a stale version/tombstone win first-seen-wins
+        // over a fresher Put in the active memtable for the whole flush
+        // window (risk_infer's INSERT-after-DELETE resurrection gap).
+        // Same order as get_once and collect_prefix_winners.
         {
             let ws = self.write_state.read();
+            for entry in ws.memtable.scan_prefix(prefix) {
+                note(
+                    entry.key.clone(),
+                    entry.value.clone(),
+                    entry.seq_no,
+                    entry.kind,
+                    &mut seen,
+                );
+            }
             if let Some(ref imm) = ws.immutable_memtable {
                 for entry in imm.scan_prefix(prefix) {
                     note(
@@ -2275,15 +2289,6 @@ impl LsmEngine {
                         &mut seen,
                     );
                 }
-            }
-            for entry in ws.memtable.scan_prefix(prefix) {
-                note(
-                    entry.key.clone(),
-                    entry.value.clone(),
-                    entry.seq_no,
-                    entry.kind,
-                    &mut seen,
-                );
             }
         }
 
@@ -2615,6 +2620,25 @@ impl LsmEngine {
             // must be the pass-1 winner (same order as collect_prefix_winners).
             {
                 let ws = self.write_state.read();
+                // Active before immutable (newest first) — must match the
+                // pass-1 winner order in collect_prefix_winners, otherwise
+                // pass-2 evaluates the stale immutable value against the
+                // active-version winner mark.
+                for entry in ws.memtable.scan_prefix(prefix) {
+                    if pending_puts == 0 {
+                        break;
+                    }
+                    try_count(
+                        &mut winners,
+                        &mut pending_puts,
+                        &mut matched_live,
+                        &mut passes,
+                        &entry.key,
+                        entry.seq_no,
+                        entry.kind,
+                        &entry.value,
+                    )?;
+                }
                 if let Some(ref imm) = ws.immutable_memtable {
                     for entry in imm.scan_prefix(prefix) {
                         if pending_puts == 0 {
@@ -2631,21 +2655,6 @@ impl LsmEngine {
                             &entry.value,
                         )?;
                     }
-                }
-                for entry in ws.memtable.scan_prefix(prefix) {
-                    if pending_puts == 0 {
-                        break;
-                    }
-                    try_count(
-                        &mut winners,
-                        &mut pending_puts,
-                        &mut matched_live,
-                        &mut passes,
-                        &entry.key,
-                        entry.seq_no,
-                        entry.kind,
-                        &entry.value,
-                    )?;
                 }
             }
 
@@ -4189,8 +4198,8 @@ impl LsmEngine {
         )> = Vec::new();
         for (_key, val_bytes) in &meta_entries {
             if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(val_bytes) {
-                let class = meta["class"].as_str().unwrap_or("").to_string();
-                let column = meta["column"].as_str().unwrap_or("").to_string();
+                let class = meta["class"].as_str().unwrap_or("").trim().trim_end_matches(',').trim().to_string();
+                let column = meta["column"].as_str().unwrap_or("").trim().trim_end_matches(',').trim().to_string();
                 let dimension = meta["dimension"].as_u64().unwrap_or(0) as usize;
                 let metric_str = meta["metric"].as_str().unwrap_or("Cosine");
                 let metric = match metric_str {
@@ -4539,6 +4548,8 @@ impl LsmEngine {
 
     /// Builds the LSM key for vector index metadata.
     fn make_vec_meta_key(class: &str, column: &str) -> Vec<u8> {
+        let class = class.trim().trim_end_matches(',').trim();
+        let column = column.trim().trim_end_matches(',').trim();
         let mut key = Vec::new();
         key.extend_from_slice(b"__vec_meta__");
         key.extend_from_slice(class.as_bytes());
@@ -5468,6 +5479,8 @@ impl LsmEngine {
         ef_construction: usize,
         ef_search: usize,
     ) -> Result<()> {
+        let class = class.trim().trim_end_matches(',').trim();
+        let column = column.trim().trim_end_matches(',').trim();
         self.vector_index_manager
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -7086,6 +7099,96 @@ mod tests {
             rows[0].1, b"new",
             "newest version must win after reload, got {:?}",
             rows[0].1
+        );
+    }
+
+    /// Regression (TP8901 risk_infer gap, 2026-12-24): during a flush window
+    /// the stale versions sit in the immutable memtable while fresh writes
+    /// land in the new active memtable. `scan_prefix` must pick the ACTIVE
+    /// version — immutable-first first-seen-wins shadowed fresh Puts with the
+    /// stale version/tombstone until the flush landed.
+    #[test]
+    fn test_scan_prefix_active_put_beats_immutable_put() {
+        let dir = tempdir().expect("should be valid");
+        let options = StorageOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = LsmEngine::open(options).expect("open");
+        let key = b"RiskFact::RF-DEV".to_vec();
+
+        // stale Put, then rotate active -> immutable (flush-in-progress state)
+        engine.put(key.clone(), b"stale".to_vec()).expect("put");
+        {
+            let mut ws = engine.write_state.write();
+            let old = std::mem::take(&mut ws.memtable);
+            ws.immutable_memtable = Some(old);
+        }
+        // fresh Put lands in the new active memtable
+        engine.put(key.clone(), b"fresh".to_vec()).expect("put");
+
+        let rows = engine.scan_prefix(b"RiskFact::").expect("scan");
+        assert_eq!(rows.len(), 1, "exactly one live version");
+        assert_eq!(
+            rows[0].1, b"fresh",
+            "active memtable version must win over immutable"
+        );
+    }
+
+    #[test]
+    fn test_scan_prefix_active_tombstone_beats_immutable_put() {
+        let dir = tempdir().expect("should be valid");
+        let options = StorageOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = LsmEngine::open(options).expect("open");
+        let key = b"RiskFact::RF-DEV".to_vec();
+
+        engine.put(key.clone(), b"stale".to_vec()).expect("put");
+        {
+            let mut ws = engine.write_state.write();
+            let old = std::mem::take(&mut ws.memtable);
+            ws.immutable_memtable = Some(old);
+        }
+        engine.delete(key.clone()).expect("delete");
+
+        let rows = engine.scan_prefix(b"RiskFact::").expect("scan");
+        assert!(
+            rows.is_empty(),
+            "active tombstone must win: stale put resurrected: {:?}",
+            rows
+        );
+    }
+
+    /// The exact gateway failure shape: DELETE (then rotated into immutable)
+    /// followed by a fresh INSERT into the new active memtable was read back
+    /// as deleted — INFER's fact scan never saw the re-created row until the
+    /// flush landed.
+    #[test]
+    fn test_scan_prefix_active_put_beats_immutable_tombstone() {
+        let dir = tempdir().expect("should be valid");
+        let options = StorageOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = LsmEngine::open(options).expect("open");
+        let key = b"RiskFact::RF-DEV".to_vec();
+
+        engine.put(key.clone(), b"v1".to_vec()).expect("put");
+        engine.delete(key.clone()).expect("delete");
+        {
+            let mut ws = engine.write_state.write();
+            let old = std::mem::take(&mut ws.memtable);
+            ws.immutable_memtable = Some(old);
+        }
+        engine.put(key.clone(), b"v2".to_vec()).expect("put");
+
+        let rows = engine.scan_prefix(b"RiskFact::").expect("scan");
+        assert_eq!(rows.len(), 1, "fresh re-insert must be visible at once");
+        assert_eq!(
+            rows[0].1, b"v2",
+            "active Put must beat the immutable tombstone"
         );
     }
 
