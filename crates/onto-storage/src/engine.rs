@@ -196,6 +196,10 @@ struct PreLoadEngine {
     options: StorageOptions,
     seq_counter: AtomicU64,
     sst_counter: Arc<AtomicU64>,
+    /// Foreign WALs replayed during `recover()` — (path, mtime, size).
+    /// `open()` persists the recovered memtable then reclaims aged ones so a
+    /// SIGKILL'd one-shot does not pin a replayable file for 24h.
+    recovered_foreign_wals: Vec<(PathBuf, std::time::SystemTime, u64)>,
 }
 
 impl PreLoadEngine {
@@ -216,9 +220,14 @@ impl PreLoadEngine {
         if wal_files.is_empty() {
             return Ok(());
         }
+        let own_wal_name = crate::lsm::wal::process_file_name();
         let mut max_seq = 0u64;
         let mut skipped_index_entries = 0u64;
         for wal_path in wal_files {
+            let is_foreign = wal_path
+                .file_name()
+                .map(|n| n.to_string_lossy() != own_wal_name)
+                .unwrap_or(true);
             for entry in wal::replay_wal(&wal_path)? {
                 // Skip index Puts during WAL replay —indexes are rebuilt
                 // separately by rebuild_indexes() after the engine is loaded.
@@ -243,6 +252,17 @@ impl PreLoadEngine {
                         .delete_with_seq(entry.key, entry.seq_no),
                 }
                 max_seq = max_seq.max(entry.seq_no);
+            }
+            // Remember foreign WALs so open() can reclaim them after the
+            // recovered memtable has been persisted (see WAL_STALE_AFTER).
+            if is_foreign {
+                let meta = fs::metadata(&wal_path).ok();
+                let mtime = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                self.recovered_foreign_wals.push((wal_path, mtime, size));
             }
         }
         if skipped_index_entries > 0 {
@@ -390,7 +410,14 @@ impl LsmEngine {
         // the full 10 minutes (~100MB sawtooth observed).
         const TMP_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
         const DEAD_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
-        const WAL_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(86_400);
+        // Foreign non-empty WALs: keep only long enough for a live writer's
+        // 60s mtime heartbeat plus margin. The old 24h crash-recovery window
+        // piled up thousands of `wal.{nonce}.log` orphans under CLI one-shots
+        // killed by OOM/timeout — every open then replayed the whole set and
+        // the death spiral fed itself. Crash recovery is preserved by
+        // `open()` flushing the replayed memtable to SST before this GC runs
+        // on the next pass (see `reclaim_replayed_foreign_wals`).
+        const WAL_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(900);
         // An empty WAL restores nothing — a dead one-shot's leftover husk.
         // Live writers heartbeat mtime every ~60s (Wal::touch), so a short
         // grace cannot reclaim a WAL under an idle-but-alive peer whose
@@ -441,6 +468,57 @@ impl LsmEngine {
         Ok(())
     }
 
+    /// After `recover()` has folded foreign WALs into the memtable, persist
+    /// that memtable to SST and unlink foreign WALs old enough that their
+    /// writer cannot still be live (live engines `touch()` mtime every ~60s).
+    ///
+    /// Without this, SIGKILL/OOM orphans survived for WAL_STALE_AFTER while
+    /// every open replayed them. Order matters: flush first so the data is in
+    /// an SST before the only other copy is unlinked.
+    fn reclaim_replayed_foreign_wals(
+        engine: &LsmEngine,
+        recovered: &[(PathBuf, std::time::SystemTime, u64)],
+    ) {
+        // Must exceed the 60s Wal::touch heartbeat with margin.
+        const ORPHAN_RECLAIM_AFTER: std::time::Duration = std::time::Duration::from_secs(180);
+        let now = std::time::SystemTime::now();
+        let reclaimable: Vec<&(PathBuf, std::time::SystemTime, u64)> = recovered
+            .iter()
+            .filter(|(_, mtime, size)| {
+                // Empty husks restore nothing — reclaim on a short grace.
+                // Non-empty wait out the live-writer heartbeat window.
+                let limit = if *size == 0 {
+                    std::time::Duration::from_secs(60)
+                } else {
+                    ORPHAN_RECLAIM_AFTER
+                };
+                now.duration_since(*mtime).map_or(false, |age| age > limit)
+            })
+            .collect();
+        if reclaimable.is_empty() {
+            return;
+        }
+        // Fold recovered entries into an SST so unlinking the peer WALs is safe.
+        if let Err(e) = engine.flush_memtable() {
+            tracing::warn!("reclaim_replayed_foreign_wals: flush failed, keeping WALs: {}", e);
+            return;
+        }
+        let mut removed = 0usize;
+        for (path, _, _) in reclaimable {
+            match fs::remove_file(path) {
+                Ok(()) => removed += 1,
+                Err(e) => tracing::warn!("Failed to reclaim replayed WAL {:?}: {}", path, e),
+            }
+        }
+        if removed > 0 {
+            tracing::info!(
+                removed,
+                total_replayed = recovered.len(),
+                "Reclaimed replayed foreign WALs after flush"
+            );
+        }
+    }
+
     /// Opens or creates an LSM engine at the given directory.
     pub fn open(options: StorageOptions) -> Result<Self> {
         fs::create_dir_all(&options.data_dir)?;
@@ -466,8 +544,10 @@ impl LsmEngine {
             options: options.clone(),
             seq_counter: AtomicU64::new(0),
             sst_counter: sst_counter.clone(),
+            recovered_foreign_wals: Vec::new(),
         };
         pre_engine.recover()?;
+        let recovered_foreign_wals = std::mem::take(&mut pre_engine.recovered_foreign_wals);
         // Stale-file GC runs AFTER WAL recovery: a dead process's WAL must be
         // replayed into the memtable before age-based GC may delete it.
         Self::cleanup_tmp_files(&options.data_dir)?;
@@ -578,6 +658,16 @@ impl LsmEngine {
             flush_lock: Mutex::new(()),
             tiered: Arc::new(Mutex::new(tiered)),
         };
+
+        // Persist memtable (recovered peer entries included) then drop aged
+        // foreign WALs. Without this, a SIGKILL'd one-shot left a replayable
+        // `wal.{nonce}.log` that every subsequent open re-read for up to
+        // WAL_STALE_AFTER — the CLI cold-start death spiral on small devices.
+        // Younger foreign WALs are left for a live writer's 60s mtime
+        // heartbeat (grace > that interval).
+        if !recovered_foreign_wals.is_empty() {
+            LsmEngine::reclaim_replayed_foreign_wals(&engine, &recovered_foreign_wals);
+        }
 
         // Spawn background WAL sync thread
         // Every 100ms, flush WAL buffer to OS cache and fsync if dirty
@@ -6384,8 +6474,9 @@ mod tests {
     }
 
     /// Cross-process GC: empty WALs restore nothing and must be reclaimed on
-    /// a short grace (dead one-shot leftovers), while WALs with content keep
-    /// the 24h crash-recovery window.
+    /// a short grace (dead one-shot leftovers), while non-empty WALs are kept
+    /// only past the live-writer heartbeat window (15 min safety net; `open`
+    /// reclaims most far sooner via flush+unlink).
     #[test]
     fn test_cleanup_reclaims_empty_wal_on_short_grace() {
         use std::fs::FileTimes;
@@ -6401,15 +6492,69 @@ mod tests {
         };
         set_age("wal.111.log", b"", 60 * 30); // empty, 30 min old -> gone
         set_age("wal.222.log", b"", 30); // empty, fresh -> kept (live writer)
-        set_age("wal.333.log", b"entry", 60 * 30); // content, 30 min -> kept
-        set_age("wal.444.log", b"entry", 60 * 60 * 25); // content, 25h -> gone
+        set_age("wal.333.log", b"entry", 60 * 30); // content, 30 min -> gone (past 15 min)
+        set_age("wal.444.log", b"entry", 60 * 20); // content, 20 min -> gone (past 15 min)
+        set_age("wal.555.log", b"entry", 60 * 5); // content, 5 min -> kept (heartbeat window)
 
         LsmEngine::cleanup_tmp_files(&path).expect("cleanup");
 
         assert!(!path.join("wal.111.log").exists(), "stale empty WAL reclaimed");
         assert!(path.join("wal.222.log").exists(), "fresh empty WAL kept");
-        assert!(path.join("wal.333.log").exists(), "non-empty WAL inside 24h kept");
-        assert!(!path.join("wal.444.log").exists(), "25h-old WAL reclaimed");
+        assert!(!path.join("wal.333.log").exists(), "30 min non-empty WAL reclaimed");
+        assert!(!path.join("wal.444.log").exists(), "20 min non-empty WAL reclaimed");
+        assert!(path.join("wal.555.log").exists(), "5 min non-empty WAL kept for crash recovery");
+    }
+
+    /// A foreign WAL replayed at open must become reclaimable once its writer
+    /// is gone: flush the memtable to SST, then unlink. SIGKILL orphans used
+    /// to pile up for 24h while every open replayed them.
+    #[test]
+    fn test_open_reclaims_aged_foreign_wal_after_flush() {
+        use std::fs::FileTimes;
+        let dir = tempdir().expect("should be valid");
+        let path = dir.path().to_path_buf();
+
+        // Peer WAL with one Put, aged past the 180s orphan grace.
+        let peer = path.join("wal.999000111.log");
+        {
+            let tmp = path.join("wal.111000222.log");
+            let mut w = crate::lsm::wal::Wal::open(&tmp).expect("open wal");
+            w.append(&Entry::put(
+                b"SensorSample::orphan".to_vec(),
+                b"v".to_vec(),
+                42,
+            ))
+            .expect("append");
+            w.flush_buf().expect("flush");
+            drop(w);
+            fs::rename(&tmp, &peer).expect("rename");
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&peer)
+            .expect("open");
+        f.set_times(FileTimes::new().set_modified(old))
+            .expect("set_times");
+        drop(f);
+
+        let opts = StorageOptions {
+            data_dir: path.clone(),
+            ..Default::default()
+        };
+        let engine = LsmEngine::open(opts).expect("open");
+        // Recovered value must be visible (replay ran)…
+        assert_eq!(
+            engine.get(b"SensorSample::orphan").expect("get").as_deref(),
+            Some(&b"v"[..]),
+            "foreign WAL must be replayed before reclaim"
+        );
+        // …and the aged peer WAL must already be gone (flush + unlink).
+        assert!(
+            !peer.exists(),
+            "aged foreign WAL should be reclaimed after open flush"
+        );
+        drop(engine);
     }
 
     /// count_prefix must agree with scan_prefix().len() and ignore tombstones.
